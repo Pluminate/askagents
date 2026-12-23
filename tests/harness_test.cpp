@@ -1022,7 +1022,7 @@ private slots:
         if (!AiRunner::detectInstalledClis(true).contains(CliAgent::Agy)) QSKIP("agy CLI not installed");
 
         const QStringList questions = {
-            QStringLiteral("Read-only, do not edit files. In pluminate-harness/harness/WorktreeManager.cpp what does commitContext return for a commit? One sentence."),
+            QStringLiteral("Read-only, do not edit files. In pluminate-ai/harness/WorktreeManager.cpp what does commitContext return for a commit? One sentence."),
             QStringLiteral("Read-only. In HarnessOrchestrator.cpp, how does handleProcessFinished record per-phase tokens? One sentence."),
             QStringLiteral("Read-only. In ContextPacketBuilder.cpp when does buildForProvider return an empty packet? One sentence."),
             QStringLiteral("Read-only. What does ScopeContext::excerpt do when given a symbol? One sentence."),

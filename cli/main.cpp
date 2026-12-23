@@ -1,9 +1,10 @@
-// pluminate-harness: the AI harness from a terminal. It drives the same engine as the IDE and
+// pluminate-ai: Pluminate AI from a terminal. It drives the same engine as the IDE and
 // shares its settings and sessions, which is why it takes the IDE's application names.
 
 #include "harness/HarnessOrchestrator.h"
 #include "harness/HarnessSessionStore.h"
 #include "harness/InstructionComposer.h"
+#include "AiModelRouter.h"
 #include "Composer.h"
 #include "Term.h"
 
@@ -62,6 +63,7 @@ const QList<Term::Command> chatCommands = {
     {"model", "[id|auto]", "show or choose the model"},
     {"effort", "[level|auto]", "low, medium, high, xhigh or max"},
     {"status", "", "what this session is using"},
+    {"agents", "[name on|off]", "switch agents on or off"},
     {"options", "[id on|off]", "turn review, verify and more on or off"},
     {"help", "", "commands and keys"},
     {"exit", "", "leave (also Ctrl-D)"},
@@ -260,7 +262,7 @@ public:
             if (code != Ok) return code;
         }
         if (m_orch->config().orchestratorMode == OrchestratorMode::Suggest && !m_req.yes && !m_interactive) {
-            err(QStringLiteral("The harness asks before running a route. Pass --yes when there is no terminal."));
+            err(QStringLiteral("Pluminate AI asks before running a route. Pass --yes when there is no terminal."));
             cleanUp();
             return Usage;
         }
@@ -307,7 +309,9 @@ private:
         m_box.onAnswer = [this](bool yes) { answer(yes ? QStringLiteral("y") : QStringLiteral("n")); };
         m_box.onEscape = [this] {
             if (m_state != State::Idle) interrupted(SIGINT);
+            else m_showAgents = false; // hands the mouse back to the terminal
         };
+        m_box.buttons = [this] { return agentsShown() ? agentButtons() : QList<Term::Button>(); };
         m_box.onEof = [this] { quit(m_lastCode); };
         m_box.onOptions = [this] {
             if (m_state == State::Idle) pickOptions();
@@ -345,7 +349,7 @@ private:
     int resume(const QString &id) {
         const auto stored = HarnessSessionStore().loadSession(id);
         if (!stored) {
-            err(QStringLiteral("No session '%1'. See: pluminate-harness sessions --all").arg(id));
+            err(QStringLiteral("No session '%1'. See: pluminate-ai sessions --all").arg(id));
             cleanUp();
             return Usage;
         }
@@ -456,12 +460,16 @@ private:
             help();
         } else if (name == QLatin1String("new")) {
             m_sid.clear();
+            m_showAgents.reset();
             err(QStringLiteral("The next prompt starts a new session."));
         } else if (name == QLatin1String("clear")) {
             m_sid.clear();
+            m_showAgents.reset();
             if (composer) m_box.clearScreen();
             else if (m_interactive) std::fputs("\x1b[2J\x1b[H", stderr);
             header();
+        } else if (name == QLatin1String("agents")) {
+            agentsCommand(arg);
         } else if (name == QLatin1String("options")) {
             optionsCommand(arg);
         } else if (name == QLatin1String("status")) {
@@ -494,7 +502,8 @@ private:
 
     QString setup() const {
         return QStringLiteral("agent %1 · model %2 · effort %3")
-            .arg(m_cli ? cliLabel(*m_cli) : QStringLiteral("auto"),
+            .arg(!m_cli ? QStringLiteral("auto")
+                        : cliLabel(*m_cli) + (m_orch->config().isProviderEnabled(*m_cli) ? QString() : QStringLiteral(" (off)")),
                  m_model.isEmpty() ? QStringLiteral("auto") : m_model,
                  m_effort ? reasoningEffortString(*m_effort) : QStringLiteral("auto"));
     }
@@ -502,7 +511,8 @@ private:
     void header() {
         QString dir = m_req.dir;
         if (dir.startsWith(QDir::homePath())) dir.replace(0, QDir::homePath().size(), QLatin1Char('~'));
-        err(Term::paint(QStringLiteral("✻ pluminate-harness"), "1;36") + Term::paint(QStringLiteral("  ") + dir, "2"));
+        err(Term::paint(QStringLiteral("✻ pluminate-ai"), "1;36") + Term::paint(QStringLiteral("  ") + dir, "2"));
+        err(Term::paint(QStringLiteral("  Manages the AI CLIs installed on this computer, with your instructions"), "2"));
         err(Term::paint(QStringLiteral("  ") + setup(), "2"));
         err(Term::paint(QStringLiteral("  /help for commands · Esc stops a run · Ctrl-D leaves"), "2"));
     }
@@ -596,10 +606,10 @@ private:
     }
 
     void pickAgent() {
-        QList<Term::Choice> choices{{QStringLiteral("auto"), QStringLiteral("let the harness choose"),
+        QList<Term::Choice> choices{{QStringLiteral("auto"), QStringLiteral("let Pluminate AI choose"),
                                      [this] { cliCommand(QStringLiteral("auto")); }}};
         int current = 0;
-        for (const CliAgent cli : AiRunner::detectInstalledClis()) {
+        for (const CliAgent cli : enabledClis()) {
             if (m_cli == cli) current = choices.size();
             choices << Term::Choice{cliId(cli), cliLabel(cli), [this, cli] { cliCommand(cliId(cli)); }};
         }
@@ -614,7 +624,7 @@ private:
 
     // Every model of the chosen agent, or of all installed ones while the agent is "auto".
     void pickModel() {
-        const QList<CliAgent> agents = m_cli ? QList<CliAgent>{*m_cli} : AiRunner::detectInstalledClis();
+        const QList<CliAgent> agents = m_cli ? QList<CliAgent>{*m_cli} : enabledClis();
         auto found = std::make_shared<QMap<int, QStringList>>();
         err(Term::paint(QStringLiteral("  Listing models…"), "2"));
         for (int i = 0; i < agents.size(); ++i) {
@@ -623,7 +633,7 @@ private:
                 if (found->size() < agents.size()) return;
                 // Too late to interrupt: a prompt has started a run meanwhile.
                 if (m_state != State::Idle || !composer) return;
-                QList<Term::Choice> choices{{QStringLiteral("auto"), QStringLiteral("let the harness choose the model"),
+                QList<Term::Choice> choices{{QStringLiteral("auto"), QStringLiteral("let Pluminate AI choose the model"),
                                              [this] { useModel(m_cli, QString()); }}};
                 int current = 0;
                 for (int a = 0; a < agents.size(); ++a) {
@@ -654,6 +664,10 @@ private:
         if (arg == QLatin1String("auto")) {
             m_cli.reset();
         } else if (cliId(cliFromId(arg)) == arg) {
+            if (!m_orch->config().isProviderEnabled(cliFromId(arg))) {
+                err(QStringLiteral("%1 is off. /agents %2 on switches it on.").arg(cliLabel(cliFromId(arg)), arg));
+                return;
+            }
             m_cli = cliFromId(arg);
         } else {
             err(QStringLiteral("Unknown agent '%1'. Try claude, codex, agy, opencode or auto.").arg(arg));
@@ -798,6 +812,61 @@ private:
         err(QStringLiteral("  %1 %2").arg(id, state));
     }
 
+    // As in the IDE, the agents are on show until a session starts; /agents brings them back.
+    bool agentsShown() const { return m_state == State::Idle && m_showAgents.value_or(m_sid.isEmpty()); }
+
+    // ● on (green), ○ off, ✗ not installed, red while a quota or sign-in limit has it skipped.
+    QList<Term::Button> agentButtons() {
+        const QList<CliAgent> installed = AiRunner::detectInstalledClis();
+        const HarnessConfig cfg = m_orch->config();
+        QList<Term::Button> buttons;
+        for (const CliAgent cli : allClis()) {
+            const bool enabled = cfg.isProviderEnabled(cli);
+            const QString name = cliLabel(cli);
+            if (!installed.contains(cli)) {
+                if (enabled) buttons << Term::Button{QStringLiteral("✗ ") + name, "2", {}};
+            } else if (const qint64 ms = enabled ? AiModelRouter::rateLimitRemainingMs(cli) : 0; ms > 0) {
+                buttons << Term::Button{QStringLiteral("● %1 (cooldown %2m, click to retry)").arg(name).arg((ms + 59999) / 60000),
+                                        "31", [this, cli] { m_orch->reenableProvider(cli); }};
+            } else {
+                buttons << Term::Button{(enabled ? QStringLiteral("● ") : QStringLiteral("○ ")) + name, enabled ? "32" : "2",
+                                        [this, cli, enabled] { setAgent(cli, !enabled); }};
+            }
+        }
+        return buttons;
+    }
+
+    // The same setting as the IDE's, so it holds for every session.
+    void setAgent(CliAgent cli, bool on) {
+        m_orch->setProviderEnabled(cli, on);
+        if (!on && m_cli == cli) { // it can no longer be the chosen one
+            m_cli.reset();
+            m_model.clear();
+            overridesChanged();
+        }
+    }
+
+    void agentsCommand(const QString &arg) {
+        const QString id = arg.section(QLatin1Char(' '), 0, 0);
+        const QString state = arg.section(QLatin1Char(' '), 1).trimmed();
+        if (arg.isEmpty()) {
+            if (composer) {
+                m_showAgents = true;
+                return;
+            }
+            const QList<CliAgent> installed = AiRunner::detectInstalledClis();
+            for (const CliAgent cli : allClis()) {
+                err(QStringLiteral("  [%1] %2%3").arg(m_orch->config().isProviderEnabled(cli) ? QStringLiteral("x") : QStringLiteral(" "),
+                        cliId(cli), installed.contains(cli) ? QString() : QStringLiteral(" (not installed)")));
+            }
+        } else if (cliId(cliFromId(id)) != id || (state != QLatin1String("on") && state != QLatin1String("off"))) {
+            err(QStringLiteral("Use /agents <claude|codex|agy|opencode> on|off."));
+        } else {
+            setAgent(cliFromId(id), state == QLatin1String("on"));
+            err(QStringLiteral("  %1 %2").arg(id, state));
+        }
+    }
+
     // What to do once nothing is running.
     void next() {
         // A command that answers late may find that a prompt has started a run meanwhile.
@@ -814,7 +883,22 @@ private:
         }
     }
 
+    QList<CliAgent> enabledClis() const {
+        QList<CliAgent> enabled;
+        const HarnessConfig cfg = m_orch->config();
+        for (const CliAgent cli : AiRunner::detectInstalledClis()) {
+            if (cfg.isProviderEnabled(cli)) enabled << cli;
+        }
+        return enabled;
+    }
+
     void submit(const QString &prompt) {
+        // With none left to route to, the router would run a switched-off one.
+        if (enabledClis().isEmpty() && !AiRunner::detectInstalledClis().isEmpty()) {
+            err(QStringLiteral("Every agent is off. Click one above the box, or use /agents <name> on."));
+            return finishTurn(Failed);
+        }
+        m_showAgents.reset();
         if (m_sid.isEmpty()) newSession();
         m_state = State::Running;
         m_findings = 0;
@@ -1052,6 +1136,7 @@ private:
     bool m_overridden = false; // a command changed the three above
     QStringList m_listed;      // what /resume last showed, by number
     QMap<QString, bool> m_options; // chosen before the session exists
+    std::optional<bool> m_showAgents; // unset: while there is no session
     QSet<QString> m_existing;
     QSet<QString> m_mine; // sessions this process created
     QString m_sid;
@@ -1082,11 +1167,12 @@ int main(int argc, char **argv) {
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral(
-        "The Pluminate AI harness from a terminal.\n\n"
-        "  pluminate-harness [prompt]        chat, optionally starting with a prompt\n"
-        "  pluminate-harness -p <prompt>     run one task and exit (also: run; \"-\" reads stdin)\n"
-        "  pluminate-harness resume <id>     chat in an earlier session (-p: one more prompt)\n"
-        "  pluminate-harness sessions        list this project's sessions"));
+        "Pluminate AI in your terminal. It manages the AI CLIs already installed on\n"
+        "this computer (claude, codex, agy, opencode), with your own instructions.\n\n"
+        "  pluminate-ai [prompt]        chat, optionally starting with a prompt\n"
+        "  pluminate-ai -p <prompt>     run one task and exit (also: run; \"-\" reads stdin)\n"
+        "  pluminate-ai resume <id>     chat in an earlier session (-p: one more prompt)\n"
+        "  pluminate-ai sessions        list this project's sessions"));
     parser.addHelpOption();
     parser.addPositionalArgument(QStringLiteral("prompt"), QStringLiteral("A first prompt, or a command above."), QStringLiteral("[prompt]"));
     const QCommandLineOption dirOpt({QStringLiteral("C"), QStringLiteral("dir")}, QStringLiteral("Project folder."), QStringLiteral("path"), QStringLiteral("."));
@@ -1133,7 +1219,7 @@ int main(int argc, char **argv) {
     } else if (command == QLatin1String("resume")) {
         args.removeFirst();
         if (args.isEmpty()) {
-            err(QStringLiteral("resume needs a session id. See: pluminate-harness sessions"));
+            err(QStringLiteral("resume needs a session id. See: pluminate-ai sessions"));
             return Usage;
         }
         req.sessionId = args.takeFirst();

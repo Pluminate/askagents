@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drives the chat's input box in a pseudo-terminal and checks what is on screen.
 
-Usage: composer_test.py <pluminate-harness> [--show]. Everything lives in a temporary folder, with a fake agy.
+Usage: composer_test.py <pluminate-ai> [--show]. Everything lives in a temporary folder, with a fake agy.
 """
 import fcntl, os, pty, re, select, shutil, signal, struct, sys, tempfile, termios, time, unicodedata
 
@@ -133,7 +133,7 @@ def fail(message):
 def child_of_chat(chat):
     for line in os.popen("ps -axo pid=,ppid=,command=").read().splitlines():
         pid, parent, command = line.split(None, 2)
-        if int(parent) == chat.pid and "pluminate-harness" in command:
+        if int(parent) == chat.pid and "pluminate-ai" in command:
             return int(pid)
     fail("the chat process was not found")
 
@@ -157,13 +157,50 @@ def mouse_on(chat):
     return chat.raw.rfind(b"\x1b[?1000h") > chat.raw.rfind(b"\x1b[?1000l")
 
 
+def click_word(chat, word):
+    """Left-clicks word where it is on screen."""
+    rows = chat.screen.text().split("\n")
+    row = next((i for i, line in enumerate(rows) if word in line), None)
+    if row is None:
+        fail(f"nothing to click for {word!r}:\n{chat.screen.text()}")
+    column = rows[row].index(word) + 1
+    chat.send(f"\x1b[<0;{column};{row + 1}M", 0.3)
+    chat.send(f"\x1b[{chat.screen.r + 1};{chat.screen.c + 1}R")
+
+
+def agents(work):
+    chat = Chat(work)
+    chat.expect(r"● AGY[^\n]*\n╭")
+    if not mouse_on(chat):
+        fail("the agents cannot be clicked")
+    click_word(chat, "● AGY")
+    chat.expect(r"○ AGY")
+    chat.expect(r"agent auto")  # --cli agy gives way once AGY is off
+    chat.send("/cli agy\r")
+    chat.expect(r"AGY is off")
+    chat.send("hi\r")
+    chat.expect(r"Every agent is off")
+    click_word(chat, "○ AGY")
+    chat.expect(r"● AGY")
+    chat.send("\x1b")
+    if mouse_on(chat) or "● AGY" in chat.screen.text():
+        fail("Esc left the agents and the mouse")
+    chat.send("/agents\r")
+    chat.expect(r"● AGY[^\n]*\n╭")
+    chat.leave()
+    if mouse_on(chat):
+        fail("the mouse stayed taken after leaving")
+
+
 def options(work):
     shutil.rmtree(work + "/sessions")
     os.makedirs(work + "/sessions")
     chat = Chat(work)
     chat.expect(r"│ > Ask anything")
-    if mouse_on(chat):
-        fail("the mouse was taken with no list open")
+    chat.expect(r"● AGY")
+    chat.send("\x1b")  # hides the agents
+    if mouse_on(chat) or "● AGY" in chat.screen.text():
+        fail("Esc left the agents and the mouse")
     before = sorted(os.listdir(work + "/sessions"))
     chat.send("\x0f")  # Ctrl-O
     chat.expect(r"Options for this session")
@@ -244,13 +281,13 @@ def main():
     chat.send("/effort\r")
     chat.expect(r"│ Effort: +│\n╰─+╯\n❯ auto")
     chat.send("\x1b[B\x1b[B\x1b[B\r")
-    chat.expect(r"effort high\n╭")
+    chat.expect(r"effort high\n[^\n]*● AGY[^\n]*\n╭")
     chat.send("/model\r", 1)  # --cli agy is already chosen
     chat.expect(r"│ Model: ")
     chat.send("bet")
     chat.expect(r"│ Model: bet +│\n╰─+╯\n❯ beta-2  agy\n +1 of 1")
     chat.send("\r")
-    chat.expect(r"model beta-2 · effort high\n╭")
+    chat.expect(r"model beta-2 · effort high\n[^\n]*● AGY[^\n]*\n╭")
     chat.send("/cli\r")
     chat.expect(r"❯ agy")
     chat.send("\x1b")
@@ -303,6 +340,7 @@ def main():
         fail("the working line stayed after Esc")
     chat.leave()
 
+    agents(work)
     options(work)
 
     chat = Chat(work, cols=100)

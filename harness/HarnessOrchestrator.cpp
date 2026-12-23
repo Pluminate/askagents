@@ -217,7 +217,7 @@ QString findVerifyUiScript(const QString &projectPath) {
     const QStringList candidates = {
         QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("scripts/verify_ui.py")),
         QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("../scripts/verify_ui.py")),
-        QDir(projectPath).filePath(QStringLiteral("pluminate-harness/scripts/verify_ui.py"))
+        QDir(projectPath).filePath(QStringLiteral("pluminate-ai/scripts/verify_ui.py"))
     };
     for (const QString &c : candidates) {
         if (QFileInfo::exists(c)) return c;

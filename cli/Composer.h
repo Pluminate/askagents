@@ -31,6 +31,13 @@ struct Choice {
     std::function<bool()> checked; // set for a checkbox: picking it toggles and the list stays open
 };
 
+// One of the clickable words above the box.
+struct Button {
+    QString label;
+    const char *code; // its colour
+    std::function<void()> run; // none: nothing to click
+};
+
 // Terminal cells a character takes.
 inline int cells(char32_t c) {
     if (c >= 0x1F300 && c <= 0x1FAFF) return 2; // emoji, which older width tables miss
@@ -68,6 +75,7 @@ public:
     std::function<QString()> partial;      // the reply line still being written
     std::function<QString()> footer;
     std::function<QStringList()> queued;
+    std::function<QList<Button>()> buttons; // an empty list hides the strip
     std::function<bool()> busy;
     QList<Command> commands;
 
@@ -181,6 +189,11 @@ private:
         int firstChoiceRow = 0; // where the list's rows are, for the mouse
         int firstChoice = 0;    // which of the filtered choices the first of them shows
         int choiceRows = 0;
+        struct Hit {
+            int row, from, to; // cells from..to-1 of that row
+            std::function<void()> run;
+        };
+        QList<Hit> hits; // the buttons on screen
     };
 
     static void restore() {
@@ -228,9 +241,9 @@ private:
         if (up > 0) out += QStringLiteral("\x1b[%1A").arg(up);
         out += QLatin1Char('\r');
         if (frame.cursorColumn > 0) out += QStringLiteral("\x1b[%1C").arg(frame.cursorColumn);
-        // Clicks are only asked for while a list is open: otherwise the terminal keeps its own
-        // selecting and scrolling.
-        if (const bool mouse = !m_choices.isEmpty(); mouse != s_mouse) {
+        // Clicks are only asked for while there is something to click: otherwise the terminal keeps
+        // its own selecting and scrolling.
+        if (const bool mouse = !m_choices.isEmpty() || !frame.hits.isEmpty(); mouse != s_mouse) {
             s_mouse = mouse;
             out += mouse ? QStringLiteral("\x1b[?1000h\x1b[?1006h") : QStringLiteral("\x1b[?1000l\x1b[?1006l");
         }
@@ -264,6 +277,26 @@ private:
             plain(QStringLiteral("  queued: ") + sanitized(message).replace(QLatin1Char('\n'), QLatin1Char(' ')), "2");
         }
         if (waiting.size() > 3) plain(QStringLiteral("  and %1 more").arg(waiting.size() - 3), "2");
+
+        if (const QList<Button> strip = buttons && m_choices.isEmpty() && m_question.isEmpty() ? buttons() : QList<Button>();
+            !strip.isEmpty()) {
+            QString line;
+            int used = 0;
+            for (const Button &button : strip) {
+                const QString label = fit(sanitized(button.label), width - 2);
+                const int wide = widthOf(label);
+                if (used > 0 && used + 3 + wide > width) {
+                    add(line, used);
+                    line.clear();
+                    used = 0;
+                }
+                const int gap = used > 0 ? 3 : 2;
+                if (button.run) frame.hits << Frame::Hit{int(rows.size()), used + gap, used + gap + wide, button.run};
+                line += QString(gap, QLatin1Char(' ')) + paint(label, button.code);
+                used += gap + wide;
+            }
+            add(line, used);
+        }
 
         const QString rule = QString(width - 2, QChar(0x2500));
         add(paint(QStringLiteral("╭") + rule + QStringLiteral("╮"), "2"), width);
@@ -414,7 +447,7 @@ private:
     // "<button;column;rowM" for a press, ending in "m" for a release.
     void mouse(const QByteArray &code) {
         const QList<QByteArray> fields = code.mid(1, code.size() - 2).split(';');
-        if (m_choices.isEmpty() || !code.endsWith('M') || fields.size() != 3) return;
+        if ((m_choices.isEmpty() && m_shown.hits.isEmpty()) || !code.endsWith('M') || fields.size() != 3) return;
         const int button = fields[0].toInt();
         if (button == 64) move(-1); // the wheel
         else if (button == 65) move(1);
@@ -422,6 +455,7 @@ private:
             // Rows are counted from the top of the screen and the region does not know where it is,
             // so the click waits until the terminal says which row the cursor is on.
             m_click = fields[2].toInt();
+            m_clickColumn = fields[1].toInt() - 1;
             write(QStringLiteral("\x1b[6n"));
         }
     }
@@ -429,8 +463,15 @@ private:
     // "row;columnR", the answer to that question.
     void clicked(const QByteArray &code) {
         const int cursorRow = code.left(code.indexOf(';')).toInt();
-        const int row = m_click - (cursorRow - m_shown.cursorRow) - m_shown.firstChoiceRow;
+        const int clickedRow = m_click - (cursorRow - m_shown.cursorRow);
         m_click = 0;
+        for (const Frame::Hit &hit : std::as_const(m_shown.hits)) {
+            if (hit.row != clickedRow || m_clickColumn < hit.from || m_clickColumn >= hit.to) continue;
+            const auto run = hit.run; // running it may redraw
+            run();
+            return;
+        }
+        const int row = clickedRow - m_shown.firstChoiceRow;
         if (m_choices.isEmpty() || row < 0 || row >= m_shown.choiceRows) return;
         m_at = m_shown.firstChoice + row;
         choose();
@@ -747,6 +788,7 @@ private:
     int m_at = 0;
     int m_top = 0;   // the first choice on show
     int m_click = 0; // the screen row of a click not yet placed
+    int m_clickColumn = 0;
     QElapsedTimer m_quiet;
     QByteArray m_bytes;
     std::unique_ptr<QSocketNotifier> m_input;

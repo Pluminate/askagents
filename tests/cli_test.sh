@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end check of pluminate-harness against a fake agy. Usage: cli_test.sh <pluminate-harness>
+# End-to-end check of pluminate-ai against a fake agy. Usage: cli_test.sh <pluminate-ai>
 # Everything (home, settings, sessions) lives in a temporary folder, so no real agent is reached.
 coder=$1
 work=$(mktemp -d) || exit 1
@@ -185,5 +185,11 @@ grep -q "\[x\] solid" "$work/err" || fail "an option was not switched on: $(cat 
 grep -q "\[ \] review" "$work/err" || fail "--review could not be switched off: $(cat "$work/err")"
 grep -q "Use /options <id> on|off" "$work/err" || fail "a wrong option was accepted"
 grep -Eq '"reviewEnabled": ?false' "$work"/sessions/*.json || fail "the session still reviews"
+
+printf '/agents agy off\n/agents\n/agents agy on\n/agents\n/agents nope on\n' \
+    | "$coder" -C "$work/proj" --yes > /dev/null 2>"$work/err" || fail "/agents: $(cat "$work/err")"
+grep -q "\[ \] agy" "$work/err" || fail "agy was not switched off: $(cat "$work/err")"
+grep -q "\[x\] agy" "$work/err" || fail "agy was not switched back on: $(cat "$work/err")"
+grep -q "Use /agents <" "$work/err" || fail "a wrong agent was accepted"
 
 echo "PASS"

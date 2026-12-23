@@ -48,7 +48,7 @@ public:
     // Delete session files and remove from index
     bool deleteSession(const QString &sessionId) const;
 
-    // Ownership of a session while it runs, across processes (IDE, pluminate-harness).
+    // Ownership of a session while it runs, across processes (IDE, pluminate-ai).
     // Null when someone else holds it. A crashed holder's lock is taken over.
     std::unique_ptr<QLockFile> lockSession(const QString &sessionId, int waitMs = 0) const;
     bool isSessionLocked(const QString &sessionId) const;

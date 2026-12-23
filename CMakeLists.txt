@@ -1,7 +1,7 @@
-# The Pluminate AI harness: the engine (a static library without widgets) and its command line.
+# Pluminate AI: the engine (a static library without widgets) and its command line.
 # Builds on its own; pluminate-pro adds it as a submodule with add_subdirectory().
 cmake_minimum_required(VERSION 3.21)
-project(pluminate-harness LANGUAGES CXX)
+project(pluminate-ai LANGUAGES CXX)
 if(APPLE)
   enable_language(OBJCXX)
 endif()
@@ -42,23 +42,23 @@ configure_file(scripts/verify_ui.py ${CMAKE_BINARY_DIR}/scripts/verify_ui.py COP
 
 # The command line is built only from this repository: the IDE uses just the engine.
 if(PROJECT_IS_TOP_LEVEL AND NOT WIN32) # signal handling is POSIX
-  qt_add_executable(pluminate-harness cli/main.cpp)
-  target_link_libraries(pluminate-harness PRIVATE pluminate_harness)
+  qt_add_executable(pluminate-ai cli/main.cpp)
+  target_link_libraries(pluminate-ai PRIVATE pluminate_harness)
   # Line editing and history in chat. Without it long pasted lines are cut off on macOS.
   find_library(PL_LIBEDIT edit)
   find_path(PL_LIBEDIT_INCLUDE editline/readline.h)
   if(PL_LIBEDIT AND PL_LIBEDIT_INCLUDE)
-    target_link_libraries(pluminate-harness PRIVATE ${PL_LIBEDIT})
-    target_compile_definitions(pluminate-harness PRIVATE PL_HAVE_LIBEDIT)
+    target_link_libraries(pluminate-ai PRIVATE ${PL_LIBEDIT})
+    target_compile_definitions(pluminate-ai PRIVATE PL_HAVE_LIBEDIT)
   endif()
-  set_target_properties(pluminate-harness PROPERTIES
+  set_target_properties(pluminate-ai PROPERTIES
     MACOSX_BUNDLE FALSE
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
-  add_test(NAME harness_cli COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_test.sh $<TARGET_FILE:pluminate-harness>)
+  add_test(NAME harness_cli COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_test.sh $<TARGET_FILE:pluminate-ai>)
   set_tests_properties(harness_cli PROPERTIES TIMEOUT 180)
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
-    add_test(NAME harness_composer COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/composer_test.py $<TARGET_FILE:pluminate-harness>)
+    add_test(NAME harness_composer COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/composer_test.py $<TARGET_FILE:pluminate-ai>)
     set_tests_properties(harness_composer PROPERTIES TIMEOUT 180)
   endif()
 endif()
