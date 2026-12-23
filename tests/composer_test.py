@@ -67,7 +67,7 @@ class Chat:
     def __init__(self, work, cols=80):
         env = {"HOME": work + "/home", "CFFIXED_USER_HOME": work + "/home", "SHELL": "/bin/sh",
                "PATH": work + "/bin:/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "en_US.UTF-8",
-               "PL_HARNESS_SESSION_DIR": work + "/sessions", "PL_SETTINGS_DIR": work + "/settings"}
+               "PL_AI_SESSION_DIR": work + "/sessions", "PL_SETTINGS_DIR": work + "/settings"}
         self.screen, self.raw, self.stty = Screen(cols), b"", work + "/stty"
         if os.path.exists(self.stty):
             os.unlink(self.stty)

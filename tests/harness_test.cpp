@@ -45,7 +45,7 @@ private slots:
         // Keep orchestrator tests out of the user's real ~/Library session store.
         QVERIFY(m_sessionDir.isValid());
         QVERIFY(m_worktreesDir.isValid());
-        qputenv("PL_HARNESS_SESSION_DIR", m_sessionDir.path().toUtf8());
+        qputenv("PL_AI_SESSION_DIR", m_sessionDir.path().toUtf8());
         qputenv("PL_WORKTREES_DIR", m_worktreesDir.path().toUtf8());
         // Agents start through a login shell, whose profile can put the developer's real CLIs
         // ahead of the fakes. An empty HOME and a system-only PATH keep the tests off them.

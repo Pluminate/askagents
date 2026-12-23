@@ -24,7 +24,7 @@ namespace AiAgent {
 namespace {
 
 bool harnessDebugEnabled() {
-    static const bool on = qEnvironmentVariableIsSet("PL_HARNESS_DEBUG");
+    static const bool on = qEnvironmentVariableIsSet("PL_AI_DEBUG");
     return on;
 }
 

@@ -29,7 +29,7 @@ EOF
 chmod +x "$work/bin/agy"
 echo "PATH=\"$work/bin:\$PATH\"" > "$work/home/.profile"
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" SHELL=/bin/sh
-export PATH="$work/bin:/usr/bin:/bin" PL_HARNESS_SESSION_DIR="$work/sessions"
+export PATH="$work/bin:/usr/bin:/bin" PL_AI_SESSION_DIR="$work/sessions"
 export PL_SETTINGS_DIR="$work/settings"
 unset PL_AI_MOCK
 cat > "$work/settings/Pluminate/Pluminate.ini" <<'EOF'

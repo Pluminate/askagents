@@ -37,9 +37,9 @@ void HarnessSessionStore::setProjectPath(const QString &projectPath) {
 
 QString HarnessSessionStore::storageDir() const {
     if (!m_baseDirOverride.isEmpty()) return m_baseDirOverride;
-    // PL_HARNESS_SESSION_DIR keeps the test suite (and debug runs) out of the
+    // PL_AI_SESSION_DIR keeps the test suite (and debug runs) out of the
     // user's real session store.
-    const QString override = qEnvironmentVariable("PL_HARNESS_SESSION_DIR");
+    const QString override = qEnvironmentVariable("PL_AI_SESSION_DIR");
     if (!override.isEmpty()) return override;
     return AiDataPaths::sessionsDir();
 }
