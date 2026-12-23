@@ -25,5 +25,5 @@ cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH="$(brew --prefix qt)"
 cmake --build build && ctest --test-dir build --output-on-failure
 ```
 
-In the Pluminate monorepo this folder is a git subtree; `tools/sync-harness.sh` there moves changes
-between the two. Building the IDE edition puts the command in `pluminate-pro/build/pluminate-harness`.
+`pluminate-pro`, the IDE edition, uses this repository as a git submodule and builds only the engine
+and its tests. To ship an engine change there, push it here, then update the submodule in the IDE.

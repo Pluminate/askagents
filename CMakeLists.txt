@@ -1,5 +1,5 @@
 # The Pluminate AI harness: the engine (a static library without widgets) and its command line.
-# Builds on its own, and pluminate-pro adds it with add_subdirectory().
+# Builds on its own; pluminate-pro adds it as a submodule with add_subdirectory().
 cmake_minimum_required(VERSION 3.21)
 project(pluminate-harness LANGUAGES CXX)
 if(APPLE)
@@ -40,7 +40,8 @@ endif()
 # Universal UI verification script, looked up beside the executables.
 configure_file(scripts/verify_ui.py ${CMAKE_BINARY_DIR}/scripts/verify_ui.py COPYONLY)
 
-if(NOT WIN32) # signal handling is POSIX
+# The command line is built only from this repository: the IDE uses just the engine.
+if(PROJECT_IS_TOP_LEVEL AND NOT WIN32) # signal handling is POSIX
   qt_add_executable(pluminate-harness cli/main.cpp)
   target_link_libraries(pluminate-harness PRIVATE pluminate_harness)
   # Line editing and history in chat. Without it long pasted lines are cut off on macOS.
