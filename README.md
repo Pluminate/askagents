@@ -11,8 +11,9 @@ pluminate-harness sessions                         # --all for every project
 ```
 
 In chat, `/resume`, `/new`, `/clear`, `/cli`, `/model`, `/effort`, `/status` and `/exit` are available
-(`/help` lists them). On a terminal, replies are formatted and a working line shows progress; piped
-output stays plain. `NO_COLOR` turns colours off.
+(`/help` lists them). On a terminal, chat keeps an input box at the bottom: you can type while an agent
+works (Enter queues the message), Ctrl-J or Alt-Enter adds a line, ↑↓ recalls earlier prompts, Tab
+completes a command, and Esc or Ctrl-C stops a run. Replies are formatted; piped output stays plain. `NO_COLOR` turns colours off.
 
 `-C` picks the project; `--cli`, `--model`, `--effort`, `--review` and `--verify` apply to the sessions used.
 

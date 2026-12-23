@@ -115,6 +115,9 @@ public:
 
     void reset() { m_inCode = false; }
 
+    // The line still being written.
+    QString pending() const { return m_pending; }
+
 private:
     static QString color(const QString &text, const char *code) { return paint(text, code, STDOUT_FILENO); }
 

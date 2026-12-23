@@ -56,6 +56,11 @@ if(PROJECT_IS_TOP_LEVEL AND NOT WIN32) # signal handling is POSIX
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
   add_test(NAME harness_cli COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_test.sh $<TARGET_FILE:pluminate-harness>)
   set_tests_properties(harness_cli PROPERTIES TIMEOUT 180)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_FOUND)
+    add_test(NAME harness_composer COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/composer_test.py $<TARGET_FILE:pluminate-harness>)
+    set_tests_properties(harness_composer PROPERTIES TIMEOUT 180)
+  endif()
 endif()
 
 foreach(name aiadapters goalworkflow aimodelrouter harness)

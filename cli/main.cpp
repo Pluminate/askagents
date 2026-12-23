@@ -3,11 +3,13 @@
 
 #include "harness/HarnessOrchestrator.h"
 #include "harness/HarnessSessionStore.h"
+#include "Composer.h"
 #include "Term.h"
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
@@ -47,13 +49,30 @@ void onSignal(int sig) {
     [[maybe_unused]] const auto n = ::write(signalPipe[1], &byte, 1);
 }
 
+// Set while the chat's input box is on screen; everything printed goes above it.
+Term::Composer *composer = nullptr;
+
+const QList<Term::Command> chatCommands = {
+    {"resume", "[n]", "list recent sessions, or reopen one"},
+    {"new", "", "start another session"},
+    {"clear", "", "clear the screen and start fresh"},
+    {"cli", "[name|auto]", "claude, codex, agy or opencode"},
+    {"model", "[id|auto]", "show or choose the model"},
+    {"effort", "[level|auto]", "low, medium, high, xhigh or max"},
+    {"status", "", "what this session is using"},
+    {"help", "", "commands and keys"},
+    {"exit", "", "leave (also Ctrl-D)"},
+};
+
 void out(const QString &text) {
+    if (composer) return composer->print(text);
     Term::Spinner::clear();
     std::fputs(text.toUtf8().constData(), stdout);
     std::fflush(stdout);
 }
 
 void err(const QString &text) {
+    if (composer) return composer->print(text + QLatin1Char('\n'));
     Term::Spinner::clear();
     std::fputs((text + QLatin1Char('\n')).toUtf8().constData(), stderr);
 }
@@ -247,7 +266,9 @@ public:
         QSocketNotifier signals_(signalPipe[0], QSocketNotifier::Read);
         connect(&signals_, &QSocketNotifier::activated, this, [this] {
             char sig = 0;
-            if (::read(signalPipe[0], &sig, 1) == 1) interrupted(sig);
+            if (::read(signalPipe[0], &sig, 1) != 1) return;
+            if (sig == SIGWINCH) m_box.refresh();
+            else interrupted(sig);
         });
 
         m_input.onText = [this](const QString &text) { received(text); };
@@ -256,9 +277,12 @@ public:
             if (m_state == State::Asking) answer(QStringLiteral("n"));
             else if (m_state == State::Idle && m_queue.isEmpty()) quit(m_lastCode);
         };
-        if (m_req.chat || (m_interactive && !m_req.yes)) m_input.start();
+        // The input box needs a terminal it can redraw; everything else reads plain lines.
+        const bool boxed = m_req.chat && !m_req.json && m_interactive && ::isatty(STDOUT_FILENO) && qgetenv("TERM") != "dumb";
+        if (!boxed && (m_req.chat || (m_interactive && !m_req.yes))) m_input.start();
 
-        QTimer::singleShot(0, this, [this] {
+        QTimer::singleShot(0, this, [this, boxed] {
+            if (boxed) startBox();
             if (m_req.chat && m_interactive && !m_req.json) header();
             if (!m_req.chat || !m_req.prompt.isEmpty()) submit(m_req.prompt);
             else askForPrompt();
@@ -266,12 +290,45 @@ public:
         m_app.exec();
         m_spinner.stop();
         m_input.cancel();
+        stopBox();
         cleanUp();
         return m_code;
     }
 
 private:
     enum class State { Idle, Running, Asking };
+
+    void startBox() {
+        m_box.commands = chatCommands;
+        m_box.onSubmit = [this](const QString &text) { received(text); };
+        m_box.onAnswer = [this](bool yes) { answer(yes ? QStringLiteral("y") : QStringLiteral("n")); };
+        m_box.onEscape = [this] {
+            if (m_state != State::Idle) interrupted(SIGINT);
+        };
+        m_box.onEof = [this] { quit(m_lastCode); };
+        m_box.busy = [this] { return m_state != State::Idle; };
+        m_box.partial = [this] { return m_markdown.pending(); };
+        m_box.queued = [this] { return m_queue; };
+        m_box.activity = [this] {
+            const QString what = working();
+            return what.isEmpty() ? what : what + QStringLiteral("  %1s · Esc to stop").arg(m_turn.elapsed() / 1000);
+        };
+        m_box.footer = [this] { return setup() + QStringLiteral("  ·  / commands · Ctrl-J new line"); };
+        m_box.start();
+        if (!m_box.active()) return m_input.start();
+        composer = &m_box;
+        // A warning printed straight to the terminal would land inside the box.
+        qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &, const QString &message) {
+            if (type != QtDebugMsg && type != QtInfoMsg) err(Term::paint(Term::sanitized(message), "2"));
+        });
+    }
+
+    void stopBox() {
+        if (!composer) return;
+        qInstallMessageHandler(nullptr);
+        composer = nullptr;
+        m_box.stop();
+    }
 
     void open() {
         m_orch = std::make_unique<HarnessOrchestrator>();
@@ -346,6 +403,7 @@ private:
 
     void askForPrompt() {
         if (!m_interactive) return;
+        if (composer) return m_box.refresh(); // the box is always there
         std::fputs("\n", stderr);
         m_input.ask("> ");
     }
@@ -358,6 +416,7 @@ private:
 
     void handle(const QString &text) {
         const QString line = text.trimmed();
+        if (composer && !line.isEmpty()) echo(line); // the box was cleared, so keep it in view
         // Only a bare word after the slash is a command, so a path can start a prompt.
         static const QRegularExpression command(QStringLiteral("^/([a-z]+)(?:\\s+(.*))?$"));
         if (line.isEmpty()) {
@@ -367,6 +426,15 @@ private:
         } else {
             submit(line);
         }
+    }
+
+    static void echo(const QString &message) {
+        const QStringList lines = Term::sanitized(message).split(QLatin1Char('\n'));
+        QString shown = QStringLiteral("\n");
+        for (int i = 0; i < lines.size(); ++i) {
+            shown += Term::paint(i == 0 ? QStringLiteral("> ") : QStringLiteral("  "), "1;36") + Term::paint(lines[i], "1") + QLatin1Char('\n');
+        }
+        out(shown);
     }
 
     void runCommand(const QString &name, const QString &arg) {
@@ -381,7 +449,8 @@ private:
             err(QStringLiteral("The next prompt starts a new session."));
         } else if (name == QLatin1String("clear")) {
             m_sid.clear();
-            if (m_interactive) std::fputs("\x1b[2J\x1b[H", stderr);
+            if (composer) m_box.clearScreen();
+            else if (m_interactive) std::fputs("\x1b[2J\x1b[H", stderr);
             header();
         } else if (name == QLatin1String("status")) {
             status();
@@ -400,19 +469,13 @@ private:
     }
 
     void help() {
-        const std::pair<const char *, const char *> commands[] = {
-            {"/resume [n]", "list recent sessions, or reopen one"},
-            {"/new", "start another session"},
-            {"/clear", "clear the screen and start fresh"},
-            {"/cli [name|auto]", "claude, codex, agy or opencode"},
-            {"/model [id|auto]", "show or choose the model"},
-            {"/effort [level|auto]", "low, medium, high, xhigh or max"},
-            {"/status", "what this session is using"},
-            {"/exit", "leave (also Ctrl-D)"},
-        };
-        for (const auto &[name, text] : commands) {
-            err(QStringLiteral("  ") + Term::paint(QString::fromLatin1(name).leftJustified(22), "36")
-                + QString::fromLatin1(text));
+        for (const Term::Command &command : chatCommands) {
+            const QString usage = QStringLiteral("/%1 %2").arg(QLatin1String(command.name), QLatin1String(command.args));
+            err(QStringLiteral("  ") + Term::paint(usage.leftJustified(22), "36") + QLatin1String(command.help));
+        }
+        if (composer) {
+            err(Term::paint(QStringLiteral("  Enter sends · Ctrl-J or Alt-Enter new line · ↑↓ history · Tab completes\n"
+                                           "  Esc or Ctrl-C stops a run · Ctrl-C clears the box · Ctrl-D leaves"), "2"));
         }
     }
 
@@ -428,7 +491,7 @@ private:
         if (dir.startsWith(QDir::homePath())) dir.replace(0, QDir::homePath().size(), QLatin1Char('~'));
         err(Term::paint(QStringLiteral("✻ pluminate-harness"), "1;36") + Term::paint(QStringLiteral("  ") + dir, "2"));
         err(Term::paint(QStringLiteral("  ") + setup(), "2"));
-        err(Term::paint(QStringLiteral("  /help for commands · Ctrl-C stops a run · Ctrl-D leaves"), "2"));
+        err(Term::paint(QStringLiteral("  /help for commands · Esc stops a run · Ctrl-D leaves"), "2"));
     }
 
     void status() {
@@ -561,6 +624,8 @@ private:
 
     // What to do once nothing is running.
     void next() {
+        // A command that answers late may find that a prompt has started a run meanwhile.
+        if (m_state != State::Idle) return;
         if (!m_queue.isEmpty()) {
             // From the event loop, so a long piped script does not recurse.
             QTimer::singleShot(0, this, [this] {
@@ -580,7 +645,8 @@ private:
         m_unverified = false;
         m_declined = false;
         const QString text = prompt.isEmpty() ? QStringLiteral("Continue from where you left off.") : prompt;
-        if (!m_req.json) m_spinner.start([this] { return working(); });
+        m_turn.start();
+        if (!m_req.json && !composer) m_spinner.start([this] { return working(); });
         if (!m_orch->submitPrompt(m_sid, text)) finishTurn(Busy);
     }
 
@@ -618,18 +684,21 @@ private:
 
     void answer(const QString &text) {
         m_spinner.restart(); // the wait for an answer is not working time
+        m_turn.start();
         const QString reply = text.trimmed().toLower();
         m_state = State::Running;
         if (reply.isEmpty() || reply.startsWith(QLatin1Char('y'))) {
             m_orch->confirmRoute(m_sid, m_proposal);
         } else {
             m_declined = true;
+            if (composer) err(Term::paint(QStringLiteral("  Not run."), "2"));
             m_orch->cancelPendingRoute(m_sid);
         }
     }
 
     void interrupted(int sig) {
         if (m_state == State::Idle) {
+            if (composer && sig == SIGINT && !m_box.empty()) return m_box.setDraft(QString());
             m_input.cancel();
             endLine();
             quit(sig == SIGINT && m_req.chat ? m_lastCode : Interrupted);
@@ -654,6 +723,14 @@ private:
         m_orch.reset();
         open();
         m_orch->openSession(m_sid);
+        if (composer) {
+            // What was waiting goes back into the box rather than being lost.
+            m_box.dismiss();
+            if (!m_queue.isEmpty()) {
+                if (!m_box.empty()) m_queue << m_box.draft();
+                m_box.setDraft(m_queue.join(QLatin1Char('\n')));
+            }
+        }
         m_queue.clear();
         m_stopping = false;
         finishTurn(Interrupted);
@@ -704,7 +781,7 @@ private:
             // Reviewers and verifiers answer with a report; its card is printed instead.
             const HarnessSession *s = m_orch->session(m_sid);
             if (!s || (s->state != SessionRunState::Running && s->state != SessionRunState::Fixing)) return;
-            if (Term::styled(STDOUT_FILENO)) {
+            if (composer || Term::styled(STDOUT_FILENO)) { // the box needs whole lines
                 const QString ready = m_markdown.feed(delta);
                 if (!ready.isEmpty()) out(ready);
             } else {
@@ -758,7 +835,9 @@ private:
                     m_state = State::Asking;
                     Term::Spinner::clear();
                     const QString model = proposal.model.isEmpty() ? QString() : QStringLiteral(" · ") + proposal.model;
-                    m_input.ask(QStringLiteral("Run with %1%2? [Y/n] ").arg(cliLabel(proposal.provider), model).toUtf8(), false);
+                    const QString question = QStringLiteral("Run with %1%2?").arg(cliLabel(proposal.provider), model);
+                    if (composer) m_box.ask(question);
+                    else m_input.ask((question + QStringLiteral(" [Y/n] ")).toUtf8(), false);
                 }
             });
         });
@@ -787,6 +866,8 @@ private:
     std::unique_ptr<HarnessOrchestrator> m_orch;
     Input m_input;
     Term::Spinner m_spinner;
+    Term::Composer m_box;
+    QElapsedTimer m_turn;
     Term::Markdown m_markdown;
     std::optional<CliAgent> m_cli;
     QString m_model;
@@ -928,6 +1009,8 @@ int main(int argc, char **argv) {
     struct sigaction action {};
     action.sa_handler = onSignal; // no SA_RESTART, so Ctrl-C also ends a pending [Y/n] read
     for (int sig : {SIGINT, SIGTERM, SIGHUP}) ::sigaction(sig, &action, nullptr);
+    action.sa_flags = SA_RESTART; // a resize should interrupt nothing
+    ::sigaction(SIGWINCH, &action, nullptr);
 
     return Terminal(app, req).run();
 }
