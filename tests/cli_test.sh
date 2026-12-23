@@ -155,4 +155,18 @@ reply=$(run -p "hi" --cli agy --yes 2>/dev/null) || fail "-p"
 reply=$(echo hi | "$coder" -p -C "$work/proj" --cli agy --yes 2>/dev/null)
 [ "$reply" = "fake reply" ] || fail "piped -p replied '$reply'"
 
+# Slash commands: none of them reaches the agent; a path does.
+printf '/help\n/cli agy\n/effort high\n/model\n/status\n/bogus\nhi\n/resume\n' \
+    | "$coder" -C "$work/proj" --yes > "$work/out" 2>"$work/err" || fail "commands: $(cat "$work/err")"
+[ "$(cat "$work/out")" = "fake reply" ] || fail "commands printed '$(cat "$work/out")'"
+grep -q "agent AGY · model auto · effort high" "$work/err" || fail "overrides not shown: $(cat "$work/err")"
+grep -q "Unknown command /bogus" "$work/err" || fail "unknown command not reported"
+grep -q "/resume <number> reopens one" "$work/err" || fail "/resume listed nothing"
+count=$(run sessions | wc -l)
+printf '/resume\n/resume 1\nhi\n' | "$coder" -C "$work/proj" --cli agy --yes > /dev/null 2>"$work/err" || fail "/resume 1: $(cat "$work/err")"
+grep -q "Resumed: " "$work/err" || fail "did not resume: $(cat "$work/err")"
+[ "$(run sessions | wc -l)" = "$count" ] || fail "resuming added a session"
+reply=$(printf '/tmp/x is a path\n' | "$coder" -C "$work/proj" --cli agy --yes 2>/dev/null)
+[ "$reply" = "fake reply" ] || fail "a path was taken for a command"
+
 echo "PASS"

@@ -10,6 +10,10 @@ pluminate-harness -p "explain this repo"           # one task, then exit (also: 
 pluminate-harness sessions                         # --all for every project
 ```
 
+In chat, `/resume`, `/new`, `/clear`, `/cli`, `/model`, `/effort`, `/status` and `/exit` are available
+(`/help` lists them). On a terminal, replies are formatted and a working line shows progress; piped
+output stays plain. `NO_COLOR` turns colours off.
+
 `-C` picks the project; `--cli`, `--model`, `--effort`, `--review` and `--verify` apply to the sessions used.
 
 `--json` prints one JSON object per line. Exit codes: 0 done, 1 failed, 2 usage, 3 session busy,

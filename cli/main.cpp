@@ -3,19 +3,23 @@
 
 #include "harness/HarnessOrchestrator.h"
 #include "harness/HarnessSessionStore.h"
+#include "Term.h"
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QSet>
 #include <QSettings>
 #include <QSocketNotifier>
 #include <QTimer>
 
 #include <cerrno>
+#include <algorithm>
 #include <csignal>
 #include <memory>
 #include <poll.h>
@@ -44,11 +48,13 @@ void onSignal(int sig) {
 }
 
 void out(const QString &text) {
+    Term::Spinner::clear();
     std::fputs(text.toUtf8().constData(), stdout);
     std::fflush(stdout);
 }
 
 void err(const QString &text) {
+    Term::Spinner::clear();
     std::fputs((text + QLatin1Char('\n')).toUtf8().constData(), stderr);
 }
 
@@ -216,7 +222,8 @@ private:
 class Terminal : public QObject {
 public:
     Terminal(QCoreApplication &app, const Request &req)
-        : m_app(app), m_req(req), m_interactive(::isatty(STDIN_FILENO) && ::isatty(STDERR_FILENO)) {}
+        : m_app(app), m_req(req), m_interactive(::isatty(STDIN_FILENO) && ::isatty(STDERR_FILENO)),
+          m_cli(req.cli), m_model(req.model), m_effort(req.effort) {}
 
     int run() {
         // Blank sessions that exist already belong to whoever opened them (an IDE tab, say).
@@ -252,13 +259,12 @@ public:
         if (m_req.chat || (m_interactive && !m_req.yes)) m_input.start();
 
         QTimer::singleShot(0, this, [this] {
-            if (m_req.chat && m_interactive && !m_req.json) {
-                err(QStringLiteral("pluminate-harness · %1\n/help for commands, Ctrl-C stops a run, Ctrl-D leaves.").arg(m_req.dir));
-            }
+            if (m_req.chat && m_interactive && !m_req.json) header();
             if (!m_req.chat || !m_req.prompt.isEmpty()) submit(m_req.prompt);
             else askForPrompt();
         });
         m_app.exec();
+        m_spinner.stop();
         m_input.cancel();
         cleanUp();
         return m_code;
@@ -297,8 +303,8 @@ private:
 
     void use(const QString &id) {
         m_sid = id;
-        if (m_req.cli || !m_req.model.isEmpty() || m_req.effort) {
-            m_orch->setSessionManualOverride(id, m_req.cli, m_req.model, m_req.effort);
+        if (m_cli || !m_model.isEmpty() || m_effort || m_overridden) {
+            m_orch->setSessionManualOverride(id, m_cli, m_model, m_effort);
         }
         if (m_req.review) m_orch->setSessionReviewEnabled(id, true);
         if (m_req.verify) m_orch->setSessionVerifyEnabled(id, true);
@@ -334,20 +340,198 @@ private:
 
     void handle(const QString &text) {
         const QString line = text.trimmed();
-        if (line == QLatin1String("/exit") || line == QLatin1String("/quit")) {
-            quit(m_lastCode);
-        } else if (line == QLatin1String("/help")) {
-            err(QStringLiteral("/new   start another session\n/exit  leave"));
+        // Only a bare word after the slash is a command, so a path can start a prompt.
+        static const QRegularExpression command(QStringLiteral("^/([a-z]+)(?:\\s+(.*))?$"));
+        if (line.isEmpty()) {
             next();
-        } else if (line == QLatin1String("/new")) {
-            m_sid.clear();
-            err(QStringLiteral("The next prompt starts a new session."));
-            next();
-        } else if (line.isEmpty()) {
-            next();
+        } else if (const auto m = command.match(line); m.hasMatch()) {
+            runCommand(m.captured(1), m.captured(2).trimmed());
         } else {
             submit(line);
         }
+    }
+
+    void runCommand(const QString &name, const QString &arg) {
+        if (name == QLatin1String("exit") || name == QLatin1String("quit")) {
+            quit(m_lastCode);
+            return;
+        }
+        if (name == QLatin1String("help")) {
+            help();
+        } else if (name == QLatin1String("new")) {
+            m_sid.clear();
+            err(QStringLiteral("The next prompt starts a new session."));
+        } else if (name == QLatin1String("clear")) {
+            m_sid.clear();
+            if (m_interactive) std::fputs("\x1b[2J\x1b[H", stderr);
+            header();
+        } else if (name == QLatin1String("status")) {
+            status();
+        } else if (name == QLatin1String("resume") || name == QLatin1String("sessions")) {
+            resumeCommand(arg);
+        } else if (name == QLatin1String("cli")) {
+            cliCommand(arg);
+        } else if (name == QLatin1String("model")) {
+            if (modelCommand(arg)) return; // lists asynchronously
+        } else if (name == QLatin1String("effort")) {
+            effortCommand(arg);
+        } else {
+            err(QStringLiteral("Unknown command /%1. /help lists them.").arg(name));
+        }
+        next();
+    }
+
+    void help() {
+        const std::pair<const char *, const char *> commands[] = {
+            {"/resume [n]", "list recent sessions, or reopen one"},
+            {"/new", "start another session"},
+            {"/clear", "clear the screen and start fresh"},
+            {"/cli [name|auto]", "claude, codex, agy or opencode"},
+            {"/model [id|auto]", "show or choose the model"},
+            {"/effort [level|auto]", "low, medium, high, xhigh or max"},
+            {"/status", "what this session is using"},
+            {"/exit", "leave (also Ctrl-D)"},
+        };
+        for (const auto &[name, text] : commands) {
+            err(QStringLiteral("  ") + Term::paint(QString::fromLatin1(name).leftJustified(22), "36")
+                + QString::fromLatin1(text));
+        }
+    }
+
+    QString setup() const {
+        return QStringLiteral("agent %1 · model %2 · effort %3")
+            .arg(m_cli ? cliLabel(*m_cli) : QStringLiteral("auto"),
+                 m_model.isEmpty() ? QStringLiteral("auto") : m_model,
+                 m_effort ? reasoningEffortString(*m_effort) : QStringLiteral("auto"));
+    }
+
+    void header() {
+        QString dir = m_req.dir;
+        if (dir.startsWith(QDir::homePath())) dir.replace(0, QDir::homePath().size(), QLatin1Char('~'));
+        err(Term::paint(QStringLiteral("✻ pluminate-harness"), "1;36") + Term::paint(QStringLiteral("  ") + dir, "2"));
+        err(Term::paint(QStringLiteral("  ") + setup(), "2"));
+        err(Term::paint(QStringLiteral("  /help for commands · Ctrl-C stops a run · Ctrl-D leaves"), "2"));
+    }
+
+    void status() {
+        const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
+        err(QStringLiteral("  project  %1").arg(m_req.dir));
+        err(QStringLiteral("  %1").arg(setup()));
+        if (!s) {
+            err(QStringLiteral("  session  starts with your next prompt"));
+            return;
+        }
+        err(QStringLiteral("  session  %1 · %2").arg(s->id, s->title));
+        err(QStringLiteral("  tokens   %1 in, %2 out · $%3")
+                .arg(s->totalInputTokens).arg(s->totalOutputTokens).arg(s->totalCostUsd, 0, 'f', 2));
+    }
+
+    static QString age(qint64 ms) {
+        const qint64 minutes = (QDateTime::currentMSecsSinceEpoch() - ms) / 60000;
+        if (minutes < 1) return QStringLiteral("now");
+        if (minutes < 60) return QStringLiteral("%1m ago").arg(minutes);
+        if (minutes < 60 * 24) return QStringLiteral("%1h ago").arg(minutes / 60);
+        return QStringLiteral("%1d ago").arg(minutes / (60 * 24));
+    }
+
+    void resumeCommand(const QString &arg) {
+        if (arg.isEmpty()) {
+            QList<SessionSummary> mine;
+            for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) {
+                if (s.turnCount > 0 && canonical(s.projectPath) == m_req.dir) mine << s;
+            }
+            std::sort(mine.begin(), mine.end(),
+                      [](const SessionSummary &a, const SessionSummary &b) { return a.updatedMs > b.updatedMs; });
+            m_listed.clear();
+            for (const SessionSummary &s : mine.mid(0, 10)) {
+                m_listed << s.id;
+                err(QStringLiteral("  %1  %2 %3").arg(m_listed.size(), 2).arg(Term::sanitized(s.title).leftJustified(40, QLatin1Char(' '), true),
+                        Term::paint(QStringLiteral("%1 turns · %2%3").arg(s.turnCount).arg(age(s.updatedMs),
+                            s.id == m_sid ? QStringLiteral(" · current") : QString()), "2")));
+            }
+            err(m_listed.isEmpty() ? QStringLiteral("No earlier sessions in this project.")
+                                   : QStringLiteral("/resume <number> reopens one."));
+            return;
+        }
+        bool number = false;
+        const int n = arg.toInt(&number);
+        const QString id = number ? m_listed.value(n - 1) : arg;
+        const auto stored = HarnessSessionStore().loadSession(id);
+        if (!stored || canonical(stored->projectPath) != m_req.dir) {
+            err(QStringLiteral("No such session here. /resume lists them."));
+        } else if (id != m_sid && HarnessSessionStore().isSessionLocked(id)) {
+            err(QStringLiteral("That session is running in another process."));
+        } else {
+            m_orch->openSession(id);
+            use(id);
+            err(Term::paint(QStringLiteral("Resumed: ") + Term::sanitized(stored->title), "1"));
+            // The last exchange, as a reminder of where things stand.
+            for (const SessionTurn &turn : stored->turns.mid(qMax(0, stored->turns.size() - 2))) {
+                const QString first = Term::sanitized(turn.text.trimmed()).section(QLatin1Char('\n'), 0, 0).left(100);
+                err(Term::paint((turn.role == QLatin1String("user") ? QStringLiteral("  > ") : QStringLiteral("  ⏺ ")) + first, "2"));
+            }
+        }
+    }
+
+    void overridesChanged() {
+        m_overridden = true; // "auto" has to be written over an earlier choice
+        if (!m_sid.isEmpty()) m_orch->setSessionManualOverride(m_sid, m_cli, m_model, m_effort);
+        err(Term::paint(QStringLiteral("  ") + setup(), "2"));
+    }
+
+    void cliCommand(const QString &arg) {
+        if (arg.isEmpty()) {
+            QStringList installed;
+            for (const CliAgent cli : AiRunner::detectInstalledClis()) installed << cliId(cli);
+            err(QStringLiteral("  %1\n  installed: %2").arg(setup(), installed.join(QStringLiteral(", "))));
+            return;
+        }
+        if (arg == QLatin1String("auto")) {
+            m_cli.reset();
+        } else if (cliId(cliFromId(arg)) == arg) {
+            m_cli = cliFromId(arg);
+        } else {
+            err(QStringLiteral("Unknown agent '%1'. Try claude, codex, agy, opencode or auto.").arg(arg));
+            return;
+        }
+        m_model.clear(); // model ids belong to one agent
+        overridesChanged();
+    }
+
+    // True when the prompt comes back later, once the agent has listed its models.
+    bool modelCommand(const QString &arg) {
+        if (!arg.isEmpty()) {
+            m_model = arg == QLatin1String("auto") ? QString() : arg;
+            overridesChanged();
+            return false;
+        }
+        if (!m_cli) {
+            err(QStringLiteral("  %1\n  Choose an agent with /cli to list its models.").arg(setup()));
+            return false;
+        }
+        AiRunner::listModelsForCli(*m_cli, this, [this](const QStringList &models) {
+            err(QStringLiteral("  %1").arg(setup()));
+            for (const QString &model : models) err(QStringLiteral("    ") + Term::sanitized(model));
+            if (models.isEmpty()) err(QStringLiteral("  This agent lists no models; /model <id> still works."));
+            next();
+        });
+        return true;
+    }
+
+    void effortCommand(const QString &arg) {
+        if (arg.isEmpty()) {
+            err(QStringLiteral("  %1").arg(setup()));
+            return;
+        }
+        if (arg == QLatin1String("auto")) {
+            m_effort.reset();
+        } else if (reasoningEffortString(reasoningEffortFromString(arg)) == arg) {
+            m_effort = reasoningEffortFromString(arg);
+        } else {
+            err(QStringLiteral("Unknown effort '%1'. Try low, medium, high, xhigh, max or auto.").arg(arg));
+            return;
+        }
+        overridesChanged();
     }
 
     // What to do once nothing is running.
@@ -371,10 +555,29 @@ private:
         m_unverified = false;
         m_declined = false;
         const QString text = prompt.isEmpty() ? QStringLiteral("Continue from where you left off.") : prompt;
+        if (!m_req.json) m_spinner.start([this] { return working(); });
         if (!m_orch->submitPrompt(m_sid, text)) finishTurn(Busy);
     }
 
+    QString working() const {
+        // Not while a question is open, nor in the middle of a line of output.
+        const HarnessSession *s = m_orch ? m_orch->session(m_sid) : nullptr;
+        if (m_state != State::Running || m_midLine || !s) return {};
+        QString what;
+        switch (s->state) {
+        case SessionRunState::Running: what = QStringLiteral("Working"); break;
+        case SessionRunState::Reviewing: what = QStringLiteral("Reviewing"); break;
+        case SessionRunState::Fixing: what = QStringLiteral("Fixing"); break;
+        case SessionRunState::Verifying: what = QStringLiteral("Verifying"); break;
+        case SessionRunState::Compacting: what = QStringLiteral("Compacting the context"); break;
+        default: return QStringLiteral("Preparing…");
+        }
+        if (s->pendingProposal) what += QStringLiteral(" with ") + cliLabel(s->pendingProposal->provider);
+        return what + QStringLiteral("…");
+    }
+
     void finishTurn(int code) {
+        m_spinner.stop();
         m_state = State::Idle;
         m_lastCode = code;
         if (m_req.chat) next();
@@ -405,6 +608,7 @@ private:
             return;
         }
         m_stopping = true;
+        m_spinner.stop();
         m_input.cancel();
         endLine();
         err(QStringLiteral("Stopping…"));
@@ -455,6 +659,8 @@ private:
     }
 
     void endLine() {
+        const QString rest = m_markdown.finish();
+        if (!rest.isEmpty()) out(rest);
         if (m_midLine) out(QStringLiteral("\n"));
         m_midLine = false;
     }
@@ -469,7 +675,11 @@ private:
             }
             // Reviewers and verifiers answer with a report; its card is printed instead.
             const HarnessSession *s = m_orch->session(m_sid);
-            if (s && (s->state == SessionRunState::Running || s->state == SessionRunState::Fixing)) {
+            if (!s || (s->state != SessionRunState::Running && s->state != SessionRunState::Fixing)) return;
+            if (Term::styled(STDOUT_FILENO)) {
+                const QString ready = m_markdown.feed(delta);
+                if (!ready.isEmpty()) out(ready);
+            } else {
                 out(delta);
                 m_midLine = !delta.endsWith(QLatin1Char('\n'));
             }
@@ -489,12 +699,22 @@ private:
                 break;
             case TimelineEventKind::ToolCall:
                 endLine();
-                err(QStringLiteral("  · ") + ev.body.section(QLatin1Char('\n'), 0, 0));
+                err(Term::paint(QStringLiteral("⏺ "), "32")
+                    + Term::sanitized(ev.body.section(QLatin1Char('\n'), 0, 0)).left(200));
                 break;
-            default:
+            case TimelineEventKind::RouteProposed:
                 endLine();
-                err(QStringLiteral("» ") + ev.title);
-                if (!ev.body.isEmpty()) err(ev.body);
+                err(Term::paint(QStringLiteral("◆ %1%2 · %3 task")
+                                    .arg(ev.provider ? cliLabel(*ev.provider) : QStringLiteral("auto"),
+                                         ev.model.isEmpty() ? QString() : QStringLiteral(" · ") + ev.model,
+                                         ev.meta.value(QStringLiteral("complexity")).toString()), "2"));
+                break;
+            default: {
+                endLine();
+                const bool bad = ev.kind == TimelineEventKind::Error;
+                err(Term::paint((bad ? QStringLiteral("✗ ") : QStringLiteral("◆ ")) + Term::sanitized(ev.title), bad ? "31" : "1"));
+                if (!ev.body.isEmpty()) err(Term::sanitized(ev.body));
+            }
             }
         });
         connect(orch, &HarnessOrchestrator::routeProposed, this, [this](const QString &id, const RouteProposal &proposal) {
@@ -508,6 +728,7 @@ private:
                     answer(QStringLiteral("n"));
                 } else {
                     m_state = State::Asking;
+                    Term::Spinner::clear();
                     const QString model = proposal.model.isEmpty() ? QString() : QStringLiteral(" · ") + proposal.model;
                     m_input.ask(QStringLiteral("Run with %1%2? [Y/n] ").arg(cliLabel(proposal.provider), model).toUtf8(), false);
                 }
@@ -537,6 +758,13 @@ private:
     const bool m_interactive;
     std::unique_ptr<HarnessOrchestrator> m_orch;
     Input m_input;
+    Term::Spinner m_spinner;
+    Term::Markdown m_markdown;
+    std::optional<CliAgent> m_cli;
+    QString m_model;
+    std::optional<ReasoningEffort> m_effort;
+    bool m_overridden = false; // a command changed the three above
+    QStringList m_listed;      // what /resume last showed, by number
     QSet<QString> m_existing;
     QSet<QString> m_mine; // sessions this process created
     QString m_sid;
