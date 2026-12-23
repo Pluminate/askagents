@@ -1,0 +1,2599 @@
+#include "HarnessOrchestrator.h"
+#include "AiDataPaths.h"
+#include "ScopeContext.h"
+#include "ScreenshotCodeLocator.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDebug>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QPointer>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QSet>
+#include <QSettings>
+#include <QTimer>
+
+namespace AiAgent {
+
+namespace {
+
+bool harnessDebugEnabled() {
+    static const bool on = qEnvironmentVariableIsSet("PL_HARNESS_DEBUG");
+    return on;
+}
+
+// Appends one JSON line per finished run to <appdata>/ai/run_metrics.jsonl so the
+// harness (with guidance) can be compared against a bare CLI run on the same task.
+// Rough token estimate is chars/4; real provider usage is logged next to it.
+void appendRunMetrics(const QJsonObject &rec) {
+    const QString dir = QDir(AiDataPaths::rootDir()).filePath(QStringLiteral("ai"));
+    QDir().mkpath(dir);
+    QFile f(QDir(dir).filePath(QStringLiteral("run_metrics.jsonl")));
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) return;
+    f.write(QJsonDocument(rec).toJson(QJsonDocument::Compact));
+    f.write("\n");
+}
+
+int commitBlockSize(const QString &prompt) {
+    const int a = prompt.indexOf(QLatin1String("<scoped_commit"));
+    if (a < 0) return 0;
+    const int b = prompt.indexOf(QLatin1String("</scoped_commit>"), a);
+    return b < 0 ? 0 : (b + 16 - a);
+}
+
+#define HARNESS_LOG(msg) do { if (harnessDebugEnabled()) qInfo().noquote() << "[HARNESS]" << (msg); } while (0)
+
+bool isImageAttachment(const QString &path) {
+    static const QSet<QString> suffixes = {
+        QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg"),
+        QStringLiteral("webp"), QStringLiteral("gif"), QStringLiteral("bmp"),
+        QStringLiteral("tif"), QStringLiteral("tiff"), QStringLiteral("heic"),
+        QStringLiteral("avif"), QStringLiteral("ico"), QStringLiteral("svg")
+    };
+    return suffixes.contains(QFileInfo(path).suffix().toLower());
+}
+
+bool isBinaryAttachment(const QString &path) {
+    static const QSet<QString> suffixes = {
+        QStringLiteral("pdf"), QStringLiteral("zip"), QStringLiteral("gz"), QStringLiteral("tgz"),
+        QStringLiteral("bz2"), QStringLiteral("xz"), QStringLiteral("7z"), QStringLiteral("rar"),
+        QStringLiteral("dmg"), QStringLiteral("exe"), QStringLiteral("dll"), QStringLiteral("so"),
+        QStringLiteral("dylib"), QStringLiteral("a"), QStringLiteral("o"), QStringLiteral("class"),
+        QStringLiteral("jar"), QStringLiteral("apk"), QStringLiteral("ipa"), QStringLiteral("mp3"),
+        QStringLiteral("mp4"), QStringLiteral("mov"), QStringLiteral("wav"), QStringLiteral("woff"),
+        QStringLiteral("woff2"), QStringLiteral("ttf"), QStringLiteral("otf"), QStringLiteral("db"),
+        QStringLiteral("sqlite"), QStringLiteral("pyc")
+    };
+    return suffixes.contains(QFileInfo(path).suffix().toLower());
+}
+
+QString formatAttachmentSize(qint64 bytes) {
+    if (bytes >= 1024 * 1024) return QStringLiteral("%1 MB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);
+    if (bytes >= 1024) return QStringLiteral("%1 KB").arg(bytes / 1024.0, 0, 'f', 1);
+    return QStringLiteral("%1 B").arg(bytes);
+}
+
+QString makeAutoTitle(const QString &prompt) {
+    QString clean = prompt.simplified().trimmed();
+    if (clean.isEmpty()) return QStringLiteral("New Session");
+
+    // Strip common conversational prefixes so the tab starts with the core topic
+    static const QRegularExpression leadRe(QStringLiteral(
+        R"(^(?:please\s+|pls\s+|can you\s+|could you\s+|would you\s+|help me\s+|i want to\s+|i need to\s+|try to\s+|let's\s+|lets\s+|confirm\s+(?:that\s+)?(?:the\s+)?|make\s+(?:the\s+)?|check\s+(?:the\s+)?)+)"),
+        QRegularExpression::CaseInsensitiveOption);
+    QString core = clean;
+    core.remove(leadRe);
+    core = core.trimmed();
+    if (core.size() < 4) core = clean;
+
+    // Cut before trailing explanation clauses or sentence breaks
+    static const QRegularExpression clauseRe(QStringLiteral(
+        R"((?:\.\s+|;\s+|\s+by\s+|\s+so\s+that\s+|\s+and\s+then\s+|\s+only\s+if\s+|\s+where\s+|\s+because\s+).*$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    core.remove(clauseRe);
+    core = core.trimmed();
+
+    // Remove trailing punctuation
+    while (!core.isEmpty() && QStringLiteral(".,:;!?\"'").contains(core.back())) {
+        core.chop(1);
+    }
+
+    // Cap to ~26 chars on a word boundary (max 5 words)
+    const QStringList words = core.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    QString out;
+    int wordCount = 0;
+    for (const QString &w : words) {
+        if (wordCount >= 5) break;
+        const int nextLen = out.isEmpty() ? w.size() : out.size() + 1 + w.size();
+        if (!out.isEmpty() && nextLen > 26) break;
+        if (!out.isEmpty()) out += QLatin1Char(' ');
+        out += w;
+        ++wordCount;
+    }
+    if (out.isEmpty()) out = core.left(24).trimmed();
+    if (!out.isEmpty()) out[0] = out[0].toUpper();
+    return out;
+}
+
+QString sanitizeAiTitle(const QString &raw) {
+    QString line;
+    for (const QString &l : raw.split(QLatin1Char('\n'))) {
+        const QString t = l.trimmed();
+        if (!t.isEmpty()) { line = t; break; }
+    }
+    line.remove(QRegularExpression(QStringLiteral(R"(^[\s"'`#*:\-]+|[\s"'`#*.:;!?]+$)")));
+    line = line.simplified().trimmed();
+    if (line.size() > 30) {
+        int cut = line.lastIndexOf(QLatin1Char(' '), 28);
+        line = (cut >= 8 ? line.left(cut) : line.left(28)).trimmed();
+    }
+    return line;
+}
+
+QString extractFilePathFromTool(const QString &tool, const QString &detail) {
+    const QString lower = tool.toLower();
+    if (lower.contains("edit") || lower.contains("write") || lower.contains("create")
+        || lower.contains("patch") || lower.contains("file")) {
+        static const QRegularExpression pathRe(
+            QStringLiteral(R"(([\w./-]+\.(?:cpp|cc|cxx|h|hpp|rs|ts|tsx|js|jsx|py|kt|java|go|md|json|cmake|toml|yml|yaml|sql|sh)))"));
+        const auto m = pathRe.match(detail);
+        if (m.hasMatch()) return m.captured(1);
+    }
+    return QString();
+}
+
+static bool isWriteEditToolName(const QString &tool) {
+    const QString lower = tool.trimmed().toLower();
+    if (lower.isEmpty()) return false;
+    // Explicitly ignore read-only / task-list tools
+    if (lower == "read" || lower == "read_file" || lower == "view_file" || lower == "view_file_outline"
+        || lower == "grep" || lower == "glob" || lower == "ls" || lower == "list_dir"
+        || lower == "todowrite" || lower == "todo_write" || lower == "task" || lower == "webfetch"
+        || lower == "websearch") {
+        return false;
+    }
+    return lower == "edit" || lower == "write" || lower == "multiedit" || lower == "notebookedit"
+        || lower == "patch" || lower == "apply_patch" || lower == "edit_file" || lower == "write_file"
+        || lower == "replace_file_content" || lower == "multi_replace_file_content"
+        || lower == "write_to_file" || lower == "create_file" || lower == "file_change"
+        || (lower.contains("edit") && !lower.contains("read"))
+        || (lower.contains("write") && !lower.contains("todo"))
+        || lower.contains("patch");
+}
+
+int complexityRank(TaskComplexity c) {
+    switch (c) {
+    case TaskComplexity::Trivial: return 0;
+    case TaskComplexity::Low:     return 1;
+    case TaskComplexity::Medium:  return 2;
+    case TaskComplexity::High:    return 3;
+    }
+    return 1;
+}
+
+QString buildDiffReviewPrompt(const QString &objective, const WorkspaceDiffSummary &diff) {
+    QString out = QStringLiteral(
+        "Review the following code changes made for this task:\n"
+        "Task: %1\n\n"
+        "Changed files summary:\n```\n%2\n```\n\n"
+        "Unified diff:\n```diff\n%3\n```\n\n"
+        "Inspect for bugs, regressions, edge cases, missing error handling, or unmet requirements. "
+        "Do NOT edit any files. Return a JSON object only:\n"
+        "{\"findings\": [\"concise actionable issue with file/line\", ...], \"evidence\": \"brief verification summary\"}\n"
+        "If there are no issues, return {\"findings\": [], \"evidence\": \"changes look solid\"}.")
+        .arg(objective, diff.diffStat, diff.fullUnifiedDiff.left(48000));
+    return out;
+}
+
+QString detectVerifyBuildCommand(const QString &cwd, const QString &customCmd) {
+    if (!customCmd.trimmed().isEmpty()) return customCmd.trimmed();
+    if (cwd.isEmpty()) return QString();
+    const QDir dir(cwd);
+    if (dir.exists(QStringLiteral("CMakeLists.txt")) && dir.exists(QStringLiteral("build"))) {
+        return QStringLiteral("cmake --build build && ctest --test-dir build --output-on-failure");
+    }
+    if (dir.exists(QStringLiteral("Cargo.toml"))) {
+        return QStringLiteral("cargo test");
+    }
+    if (dir.exists(QStringLiteral("gradlew"))) {
+        return QStringLiteral("./gradlew test");
+    }
+    if (dir.exists(QStringLiteral("package.json"))) {
+        return QStringLiteral("npm test -- --watchAll=false");
+    }
+    if (dir.exists(QStringLiteral("pyproject.toml")) || dir.exists(QStringLiteral("pytest.ini"))) {
+        return QStringLiteral("pytest");
+    }
+    return QString();
+}
+
+QString findVerifyUiScript(const QString &projectPath) {
+    const QStringList candidates = {
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("scripts/verify_ui.py")),
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("../scripts/verify_ui.py")),
+        QDir(projectPath).filePath(QStringLiteral("pluminate-harness/scripts/verify_ui.py"))
+    };
+    for (const QString &c : candidates) {
+        if (QFileInfo::exists(c)) return c;
+    }
+    return QString();
+}
+
+QString buildUiVerifyPrompt(const QString &objective,
+                            const QString &target,
+                            const QString &screenshotPath,
+                            const QStringList &geometryIssues) {
+    QString out = QStringLiteral(
+        "You are a strict Staff Design-QA Engineer performing a pixel-level visual audit of a live app screenshot (%1).\n"
+        "User Task: %2\n"
+        "Screenshot file: %3\n\n")
+        .arg(target, objective, screenshotPath);
+
+    if (!geometryIssues.isEmpty()) {
+        out += QStringLiteral("Automated layout/geometry checks ALREADY detected these defects (must be treated as failures unless clearly false positives):\n- %1\n\n")
+                   .arg(geometryIssues.join(QStringLiteral("\n- ")));
+    }
+
+    out += QStringLiteral(
+        "Open and inspect the screenshot file closely, scanning EVERY visible region (top bar, tabs, cards, badges, labels, buttons, inputs, footers).\n"
+        "Do NOT rubber-stamp or give a generic pass. Actively hunt for ANY of these defects:\n"
+        "1. Overlaps & Clipping: colliding controls, cut-off text/buttons, broken borders, or overflowing containers.\n"
+        "2. Padding & Spacing Symmetry: text sitting flush (0-2px) against a box/card edge, uneven top vs bottom or left vs right padding, cramped controls, or excessive dead/empty whitespace inside a card or scroll region.\n"
+        "3. Alignment & Baselines: misaligned checkboxes/icons/labels/badges in the same row, inconsistent left edges across stacked cards or sections.\n"
+        "4. Surface & Background Bleed: stray or mismatched background rectangles behind labels, status text, or child widgets inside a card (e.g., a darker/lighter rectangular box behind plain text where it should be transparent).\n"
+        "5. Visual Polish & Contrast: low-contrast text, inconsistent button styles/radii, ugly native bevels, or missing focus/active states.\n"
+        "6. Task Accuracy: confirm the visible UI actually reflects the user's requested changes.\n\n"
+        "GRADING RULE: Be ruthlessly critical. If you spot ANY defect above—even a single stray label background box, cramped padding, or misaligned element—set \"complete\": false, mark the affected requirement \"satisfied\": false, and describe the exact UI element, what looks wrong, and the concrete fix in \"remaining\".\n\n"
+        "Do NOT edit any files. Return a JSON object only:\n"
+        "{\"complete\": true|false, "
+        "\"requirements\": ["
+        "{\"requirement\": \"No overlaps or clipping\", \"satisfied\": true|false, \"evidence\": \"specific visual observation\"}, "
+        "{\"requirement\": \"Symmetric padding & no dead space\", \"satisfied\": true|false, \"evidence\": \"specific visual observation\"}, "
+        "{\"requirement\": \"Clean alignment & backgrounds\", \"satisfied\": true|false, \"evidence\": \"specific visual observation\"}, "
+        "{\"requirement\": \"Theme polish & task accuracy\", \"satisfied\": true|false, \"evidence\": \"specific visual observation\"}], "
+        "\"remaining\": [\"exact element + visual defect + concrete fix\"]}");
+    return out;
+}
+
+QString buildVerifyPrompt(const QString &objective,
+                          const WorkspaceDiffSummary &diff,
+                          const QString &buildCmd,
+                          int buildExitCode,
+                          const QString &buildOutput) {
+    QString out = QStringLiteral(
+        "Verify that the completed work satisfies every requirement of the user's task.\n"
+        "User Task: %1\n\n"
+        "Changed files:\n```\n%2\n```\n\n")
+        .arg(objective, diff.diffStat.isEmpty() ? QStringLiteral("(no git diff)") : diff.diffStat);
+
+    if (!buildCmd.isEmpty()) {
+        out += QStringLiteral("Local build/test command: `%1` (exit code: %2)\nOutput tail:\n```\n%3\n```\n\n")
+                   .arg(buildCmd).arg(buildExitCode).arg(buildOutput.right(4000));
+    }
+
+    out += QStringLiteral(
+        "Do NOT edit any files. Return a JSON object only:\n"
+        "{\"complete\": true|false, "
+        "\"requirements\": [{\"requirement\": \"...\", \"satisfied\": true|false, \"evidence\": \"...\"}], "
+        "\"remaining\": [\"unmet item if any\"]}");
+    return out;
+}
+
+} // namespace
+
+AiFileEditEvent HarnessOrchestrator::extractFileEditFromTool(const QString &tool, const QString &detail,
+                                                             const QString &cwd, const QString &sessionId,
+                                                             const QString &providerLabel, bool isWorktree) {
+    AiFileEditEvent ev;
+    if (!isWriteEditToolName(tool)) return ev;
+
+    QString rawPath;
+    QString oldText;
+    QString newText;
+
+    // 1. Try JSON payload (Claude, OpenCode, Agy)
+    QJsonParseError err;
+    const QJsonDocument doc = QJsonDocument::fromJson(detail.toUtf8(), &err);
+    if (err.error == QJsonParseError::NoError && doc.isObject()) {
+        const QJsonObject obj = doc.object();
+        const auto pickStr = [&obj](std::initializer_list<const char *> keys) -> QString {
+            for (const char *k : keys) {
+                const QJsonValue v = obj.value(QLatin1String(k));
+                if (v.isString() && !v.toString().isEmpty()) return v.toString();
+            }
+            return QString();
+        };
+        rawPath = pickStr({"file_path", "filePath", "path", "Path", "TargetFile", "target_file", "notebook_path"});
+        oldText = pickStr({"old_string", "oldString", "TargetContent", "target_content", "Target"});
+        newText = pickStr({"new_string", "newString", "content", "ReplacementContent", "replacement_content", "CodeContent", "Content", "Replacement"});
+
+        // OpenCode nests under "input", Agy nests under "parameters"
+        for (const char *nestKey : {"input", "parameters"}) {
+            if (!rawPath.isEmpty()) break;
+            if (obj.value(QLatin1String(nestKey)).isObject()) {
+                const QJsonObject inp = obj.value(QLatin1String(nestKey)).toObject();
+                for (const char *k : {"file_path", "filePath", "path", "Path", "TargetFile", "target_file"}) {
+                    const QString v = inp.value(QLatin1String(k)).toString();
+                    if (!v.isEmpty()) { rawPath = v; break; }
+                }
+                if (oldText.isEmpty()) {
+                    oldText = inp.value("old_string").toString(
+                        inp.value("oldString").toString(
+                            inp.value("Target").toString(inp.value("TargetContent").toString())));
+                }
+                if (newText.isEmpty()) {
+                    newText = inp.value("new_string").toString(
+                        inp.value("newString").toString(
+                            inp.value("content").toString(
+                                inp.value("Content").toString(
+                                    inp.value("Replacement").toString(inp.value("ReplacementContent").toString())))));
+                }
+            }
+        }
+
+        // Codex file_change: {"type":"file_change","changes":[{"path":"foo.cpp","kind":"update"}]}
+        if (rawPath.isEmpty() && obj.value("changes").isArray()) {
+            const QJsonArray changes = obj.value("changes").toArray();
+            if (!changes.isEmpty() && changes.first().isObject()) {
+                rawPath = changes.first().toObject().value("path").toString();
+            }
+        }
+    }
+
+    // 2. Codex apply_patch header: "*** Update File: path/to/file" or "*** Add File: path/to/file"
+    if (rawPath.isEmpty()) {
+        static const QRegularExpression patchHeaderRe(
+            QStringLiteral(R"(\*\*\*\s+(?:Update|Add)\s+File:\s+([^\r\n]+))"));
+        const auto pm = patchHeaderRe.match(detail);
+        if (pm.hasMatch()) rawPath = pm.captured(1).trimmed();
+    }
+
+    // 3. Fallback regex extraction
+    if (rawPath.isEmpty()) {
+        rawPath = extractFilePathFromTool(tool, detail);
+    }
+
+    if (rawPath.isEmpty()) return ev;
+
+    const QFileInfo fi(rawPath);
+    const QString baseCwd = cwd.isEmpty() ? QDir::currentPath() : cwd;
+    ev.filePath = fi.isAbsolute() ? QDir::cleanPath(rawPath) : QDir::cleanPath(QDir(baseCwd).absoluteFilePath(rawPath));
+    ev.relPath = QDir(baseCwd).relativeFilePath(ev.filePath);
+    ev.cwd = baseCwd;
+    ev.sessionId = sessionId;
+    ev.toolName = tool;
+    ev.providerLabel = providerLabel;
+    ev.oldText = oldText;
+    ev.newText = newText;
+    ev.isWorktree = isWorktree;
+    return ev;
+}
+
+HarnessOrchestrator::HarnessOrchestrator(QObject *parent)
+    : QObject(parent)
+    , m_compactHttp(new FastHttpClient(this))
+{
+    m_config = HarnessConfig::load();
+}
+
+HarnessOrchestrator::~HarnessOrchestrator() {
+    for (auto it = m_activeRuns.begin(); it != m_activeRuns.end(); ++it) {
+        if (it.value().process) {
+            it.value().process->disconnect(this);
+            it.value().process->cancel();
+        }
+    }
+    for (AiProcess *p : findChildren<AiProcess *>()) {
+        p->disconnect(this);
+        p->cancel();
+    }
+    // Build and UI-check processes would otherwise report back to a half-destroyed object.
+    for (QProcess *p : findChildren<QProcess *>(Qt::FindDirectChildrenOnly)) p->disconnect(this);
+}
+
+std::shared_ptr<void> HarnessOrchestrator::holdSession(const QString &sessionId) {
+    ++(*m_holds)[sessionId];
+    QPointer<HarnessOrchestrator> self(this);
+    return std::shared_ptr<void>(nullptr, [holds = m_holds, self, sessionId](void *) {
+        if (--(*holds)[sessionId] > 0 || !self) return;
+        // Queued: the caller may still be starting the next phase.
+        QMetaObject::invokeMethod(self.data(), [self, sessionId] {
+            if (self) self->settleIfDone(sessionId);
+        }, Qt::QueuedConnection);
+    });
+}
+
+bool HarnessOrchestrator::isSessionBusy(const QString &sessionId) const {
+    if (m_activeRuns.contains(sessionId) || m_holds->value(sessionId) > 0) return true;
+    const auto *s = session(sessionId);
+    return s && s->state == SessionRunState::AwaitingRouteConfirm && m_locks.count(sessionId);
+}
+
+int HarnessOrchestrator::busySessionCount() const {
+    QSet<QString> busy(m_activeRuns.keyBegin(), m_activeRuns.keyEnd());
+    for (auto it = m_holds->cbegin(); it != m_holds->cend(); ++it) {
+        if (it.value() > 0) busy.insert(it.key());
+    }
+    return busy.size();
+}
+
+void HarnessOrchestrator::stopAllSessions() {
+    const QStringList running = m_activeRuns.keys();
+    for (const QString &id : running) stopSession(id);
+}
+
+void HarnessOrchestrator::settleIfDone(const QString &sessionId) {
+    if (isSessionBusy(sessionId)) return;
+    m_locks.erase(sessionId);
+    emit sessionSettled(sessionId);
+}
+
+void HarnessOrchestrator::refreshFromDisk(const QString &sessionId) {
+    auto *s = mutableSession(sessionId);
+    if (!s || m_locks.count(sessionId)) return;
+    const auto stored = m_store.loadSession(sessionId);
+    if (!stored || stored->updatedMs <= s->updatedMs) return;
+    const bool open = s->isOpenTab;
+    *s = *stored; // assigned in place: callers keep pointers from session()
+    s->isOpenTab = open;
+    emit sessionUpdated(sessionId);
+}
+
+bool HarnessOrchestrator::claimSession(const QString &sessionId) {
+    if (!mutableSession(sessionId)) return false;
+    if (m_locks.count(sessionId)) return true;
+    auto lock = m_store.lockSession(sessionId, 500);
+    if (!lock) return false;
+    refreshFromDisk(sessionId);
+    m_locks[sessionId] = std::move(lock);
+    return true;
+}
+
+void HarnessOrchestrator::setProjectPath(const QString &projectPath) {
+    if (m_projectPath == projectPath && !m_openTabs.isEmpty()) return;
+
+    // Persist current sessions before switching. A session created by the
+    // panel before the first project was known has an empty projectPath;
+    // adopt it into the project now so it doesn't become an orphan in the
+    // shared store.
+    QStringList blankStartupIds;
+    for (auto &s : m_sessions) {
+        if (s.projectPath.isEmpty() && s.title == QLatin1String("New Session")
+            && s.turns.isEmpty() && s.timeline.isEmpty()) {
+            blankStartupIds.append(s.id);
+        }
+        if (s.projectPath.isEmpty()) s.projectPath = projectPath;
+        persistSession(s);
+    }
+
+    m_projectPath = projectPath;
+    m_store.setProjectPath(projectPath);
+    m_config = HarnessConfig::load(projectPath);
+
+    // Restore previously open tabs from disk
+    QList<SessionSummary> all = m_store.listSessions();
+    bool hasOtherOpenTab = false;
+    for (const SessionSummary &sum : all) {
+        if (sum.isOpenTab && !sum.archived && !blankStartupIds.contains(sum.id)) {
+            hasOtherOpenTab = true;
+            break;
+        }
+    }
+    if (hasOtherOpenTab) {
+        // The panel's initial blank session would otherwise show up as an
+        // extra "New Session" tab next to the project's real open tabs.
+        for (const QString &id : blankStartupIds) {
+            m_sessions.remove(id);
+            m_openTabs.removeAll(id);
+            m_store.deleteSession(id);
+        }
+        all = m_store.listSessions();
+    }
+
+    m_sessions.clear();
+    m_openTabs.clear();
+    for (const SessionSummary &sum : all) {
+        if (sum.isOpenTab && !sum.archived) {
+            if (auto loaded = m_store.loadSession(sum.id)) {
+                m_sessions.insert(loaded->id, *loaded);
+                m_openTabs.append(loaded->id);
+            }
+        }
+    }
+
+    if (m_openTabs.isEmpty()) {
+        createSession(QStringLiteral("New Session"));
+    } else {
+        emit sessionsListChanged();
+    }
+}
+
+HarnessConfig HarnessOrchestrator::config() const {
+    return m_config;
+}
+
+void HarnessOrchestrator::reloadConfig() {
+    m_config = HarnessConfig::load(m_projectPath);
+}
+
+void HarnessOrchestrator::reenableProvider(CliAgent cli) {
+    AiModelRouter::clearRateLimit(cli);
+    emit providerStatusChanged();
+}
+
+void HarnessOrchestrator::setProviderEnabled(CliAgent cli, bool enabled) {
+    // Re-read before writing so a toggle here cannot overwrite newer changes
+    // made in Settings while the harness was open.
+    HarnessConfig cfg = HarnessConfig::load(m_projectPath);
+    cfg.enabledProviders[cli] = enabled;
+    HarnessConfig::saveGlobal(cfg);
+    m_config = cfg;
+    emit providerStatusChanged();
+}
+
+QString HarnessOrchestrator::createSession(const QString &title) {
+    HarnessSession s;
+    s.id = generateShortId(QStringLiteral("s"));
+    s.title = title.trimmed().isEmpty() ? QStringLiteral("New Session") : title.trimmed();
+    s.createdMs = QDateTime::currentMSecsSinceEpoch();
+    s.updatedMs = s.createdMs;
+    s.isOpenTab = true;
+    s.projectPath = m_projectPath;
+    s.activePresetIds = m_config.enabledPresetIds;
+    // Code Review / Verify Output / Verify UI are instruction presets as well
+    // as dedicated workflow flags; keep both representations in sync.
+    const auto enableWorkflowPreset = [&s](const QString &id, bool enabled) {
+        if (enabled && !s.activePresetIds.contains(id)) s.activePresetIds.append(id);
+    };
+    enableWorkflowPreset(QStringLiteral("review"), m_config.reviewEnabledByDefault);
+    enableWorkflowPreset(QStringLiteral("verify"), m_config.verifyEnabledByDefault);
+    enableWorkflowPreset(QStringLiteral("verify_ui"), m_config.verifyUiEnabledByDefault);
+    s.reviewEnabled = s.activePresetIds.contains(QStringLiteral("review"));
+    s.verifyEnabled = s.activePresetIds.contains(QStringLiteral("verify"));
+    s.verifyUiEnabled = s.activePresetIds.contains(QStringLiteral("verify_ui"));
+    s.autoCompactEnabled = m_config.autoCompactEnabled;
+    s.worktreeEnabled = s.activePresetIds.contains(QStringLiteral("worktree"));
+
+    m_sessions.insert(s.id, s);
+    m_openTabs.append(s.id);
+    persistSession(s);
+    emit sessionsListChanged();
+    return s.id;
+}
+
+bool HarnessOrchestrator::openSession(const QString &sessionId) {
+    refreshFromDisk(sessionId);
+    if (m_sessions.contains(sessionId)) {
+        m_sessions[sessionId].isOpenTab = true;
+        m_sessions[sessionId].archived = false;
+        if (!m_openTabs.contains(sessionId)) m_openTabs.append(sessionId);
+        persistSession(m_sessions[sessionId]);
+        emit sessionsListChanged();
+        return true;
+    }
+    auto loaded = m_store.loadSession(sessionId);
+    if (!loaded.has_value()) return false;
+    loaded->isOpenTab = true;
+    loaded->archived = false;
+    m_sessions.insert(loaded->id, *loaded);
+    if (!m_openTabs.contains(loaded->id)) m_openTabs.append(loaded->id);
+    persistSession(*loaded);
+    emit sessionsListChanged();
+    return true;
+}
+
+void HarnessOrchestrator::closeSessionTab(const QString &sessionId) {
+    refreshFromDisk(sessionId);
+    m_openTabs.removeAll(sessionId);
+    if (m_sessions.contains(sessionId)) {
+        m_sessions[sessionId].isOpenTab = false;
+        persistSession(m_sessions[sessionId]);
+    } else {
+        m_store.setOpenTab(sessionId, false);
+    }
+    if (m_openTabs.isEmpty()) {
+        createSession(QStringLiteral("New Session"));
+    } else {
+        emit sessionsListChanged();
+    }
+}
+
+void HarnessOrchestrator::deleteSession(const QString &sessionId) {
+    if (!m_locks.count(sessionId) && m_store.isSessionLocked(sessionId)) return;
+    stopSession(sessionId);
+    m_openTabs.removeAll(sessionId);
+    m_sessions.remove(sessionId);
+    m_store.deleteSession(sessionId);
+    if (m_openTabs.isEmpty()) {
+        createSession(QStringLiteral("New Session"));
+    } else {
+        emit sessionsListChanged();
+    }
+}
+
+void HarnessOrchestrator::renameSession(const QString &sessionId, const QString &newTitle) {
+    refreshFromDisk(sessionId);
+    if (newTitle.trimmed().isEmpty()) return;
+    if (m_sessions.contains(sessionId)) {
+        m_sessions[sessionId].title = newTitle.trimmed();
+        persistSession(m_sessions[sessionId]);
+    } else {
+        m_store.renameSession(sessionId, newTitle.trimmed());
+    }
+    emit sessionsListChanged();
+}
+
+void HarnessOrchestrator::setSessionPinned(const QString &sessionId, bool pinned) {
+    refreshFromDisk(sessionId);
+    if (m_sessions.contains(sessionId)) {
+        m_sessions[sessionId].pinned = pinned;
+        persistSession(m_sessions[sessionId]);
+    } else {
+        m_store.setPinned(sessionId, pinned);
+    }
+    emit sessionsListChanged();
+}
+
+void HarnessOrchestrator::setSessionArchived(const QString &sessionId, bool archived) {
+    refreshFromDisk(sessionId);
+    if (archived) m_openTabs.removeAll(sessionId);
+    if (m_sessions.contains(sessionId)) {
+        m_sessions[sessionId].archived = archived;
+        if (archived) m_sessions[sessionId].isOpenTab = false;
+        persistSession(m_sessions[sessionId]);
+    } else {
+        m_store.setArchived(sessionId, archived);
+    }
+    emit sessionsListChanged();
+}
+
+QList<SessionSummary> HarnessOrchestrator::listAllSessions() const {
+    return m_store.listSessions();
+}
+
+QStringList HarnessOrchestrator::openTabIds() const {
+    return m_openTabs;
+}
+
+const HarnessSession *HarnessOrchestrator::session(const QString &sessionId) const {
+    auto it = m_sessions.constFind(sessionId);
+    return it != m_sessions.constEnd() ? &it.value() : nullptr;
+}
+
+HarnessSession *HarnessOrchestrator::mutableSession(const QString &sessionId) {
+    auto it = m_sessions.find(sessionId);
+    return it != m_sessions.end() ? &it.value() : nullptr;
+}
+
+int HarnessOrchestrator::runningSessionCount() const {
+    return m_activeRuns.size();
+}
+
+bool HarnessOrchestrator::isSessionRunning(const QString &sessionId) const {
+    return m_activeRuns.contains(sessionId);
+}
+
+void HarnessOrchestrator::setSessionPresetActive(const QString &sessionId, const QString &presetId, bool active) {
+    refreshFromDisk(sessionId);
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+    if (active && !s->activePresetIds.contains(presetId)) {
+        s->activePresetIds.append(presetId);
+    } else if (!active) {
+        s->activePresetIds.removeAll(presetId);
+    }
+    if (presetId == QLatin1String("worktree")) {
+        s->worktreeEnabled = active;
+    } else if (presetId == QLatin1String("review")) {
+        s->reviewEnabled = active;
+    } else if (presetId == QLatin1String("verify")) {
+        s->verifyEnabled = active;
+    } else if (presetId == QLatin1String("verify_ui")) {
+        s->verifyUiEnabled = active;
+    }
+    persistSession(*s);
+    emit sessionUpdated(sessionId);
+}
+
+void HarnessOrchestrator::setSessionReviewEnabled(const QString &sessionId, bool enabled) {
+    refreshFromDisk(sessionId);
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+    s->reviewEnabled = enabled;
+    s->activePresetIds.removeAll(QStringLiteral("review"));
+    if (enabled) s->activePresetIds.append(QStringLiteral("review"));
+    persistSession(*s);
+    emit sessionUpdated(sessionId);
+}
+
+void HarnessOrchestrator::setSessionVerifyEnabled(const QString &sessionId, bool enabled) {
+    refreshFromDisk(sessionId);
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+    s->verifyEnabled = enabled;
+    s->activePresetIds.removeAll(QStringLiteral("verify"));
+    if (enabled) s->activePresetIds.append(QStringLiteral("verify"));
+    persistSession(*s);
+    emit sessionUpdated(sessionId);
+}
+
+void HarnessOrchestrator::setSessionVerifyUiEnabled(const QString &sessionId, bool enabled) {
+    refreshFromDisk(sessionId);
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+    s->verifyUiEnabled = enabled;
+    s->activePresetIds.removeAll(QStringLiteral("verify_ui"));
+    if (enabled) s->activePresetIds.append(QStringLiteral("verify_ui"));
+    persistSession(*s);
+    emit sessionUpdated(sessionId);
+}
+
+void HarnessOrchestrator::setSessionAutoCompactEnabled(const QString &sessionId, bool enabled) {
+    refreshFromDisk(sessionId);
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+    s->autoCompactEnabled = enabled;
+    persistSession(*s);
+    emit sessionUpdated(sessionId);
+}
+
+void HarnessOrchestrator::setSessionWorktreeEnabled(const QString &sessionId, bool enabled) {
+    refreshFromDisk(sessionId);
+    setSessionPresetActive(sessionId, QStringLiteral("worktree"), enabled);
+}
+
+void HarnessOrchestrator::setSessionManualOverride(const QString &sessionId,
+                                                   std::optional<CliAgent> cli,
+                                                   const QString &model,
+                                                   std::optional<ReasoningEffort> effort) {
+    refreshFromDisk(sessionId);
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+    s->manualProvider = cli;
+    s->manualModel = model.trimmed();
+    s->manualEffort = effort;
+    persistSession(*s);
+    emit sessionUpdated(sessionId);
+}
+
+void HarnessOrchestrator::markSessionRead(const QString &sessionId) {
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+    if (s->hasUnread) {
+        s->hasUnread = false;
+        emit sessionUpdated(sessionId);
+    }
+}
+
+bool HarnessOrchestrator::submitPrompt(const QString &sessionId,
+                                         const QString &prompt,
+                                         int contextChars,
+                                         const QStringList &attachedPaths,
+                                         const QString &scopedCommit) {
+    auto *s = mutableSession(sessionId);
+    if (!s || prompt.trimmed().isEmpty()) return false;
+    if (isSessionRunning(sessionId)) return false;
+
+    const auto hold = holdSession(sessionId);
+    if (!claimSession(sessionId)) {
+        // Shown only: saving it would overwrite the other process's session.
+        TimelineEvent ev;
+        ev.id = generateShortId(QStringLiteral("lk"));
+        ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+        ev.kind = TimelineEventKind::Error;
+        ev.title = QStringLiteral("Session is running in another process");
+        ev.body = QStringLiteral("Wait for it to finish, or use another session. Your prompt was not sent:\n\n%1").arg(prompt.trimmed());
+        emit timelineEventAdded(sessionId, ev);
+        return false;
+    }
+
+    reloadConfig();
+    const QString trimmed = prompt.trimmed();
+
+    if (s->turns.isEmpty() && (s->title == QLatin1String("New Session") || s->title.isEmpty())) {
+        const QString autoTitle = makeAutoTitle(trimmed);
+        s->title = autoTitle;
+        emit sessionsListChanged();
+        summarizeSessionTitleAsync(sessionId, trimmed, autoTitle);
+    }
+
+    s->updatedMs = QDateTime::currentMSecsSinceEpoch();
+    s->pendingPrompt = trimmed;
+    s->reviewFixCycle = 0;
+
+    TimelineEvent userEv;
+    userEv.id = generateShortId(QStringLiteral("u"));
+    userEv.timestampMs = s->updatedMs;
+    userEv.kind = TimelineEventKind::UserMessage;
+    userEv.title = QStringLiteral("You");
+    QStringList scopeLines;
+    if (!attachedPaths.isEmpty()) {
+        scopeLines << QStringLiteral("Attached: ") + attachedPaths.join(QStringLiteral(", "));
+    }
+    if (!scopedCommit.isEmpty()) {
+        scopeLines << QStringLiteral("Commit: ") + scopedCommit.left(12);
+    }
+    userEv.body = trimmed;
+    if (!scopeLines.isEmpty()) userEv.body += QStringLiteral("\n\n") + scopeLines.join(QLatin1Char('\n'));
+    if (!attachedPaths.isEmpty()) {
+        QJsonArray attachments;
+        for (const QString &path : attachedPaths) attachments.append(path);
+        userEv.meta[QStringLiteral("attachments")] = attachments;
+    }
+    if (!scopedCommit.isEmpty()) userEv.meta[QStringLiteral("commit")] = scopedCommit;
+    appendEvent(*s, userEv);
+
+    // Check auto-compact before running the new turn
+    if (ContextPacketBuilder::needsAutoCompact(*s, m_config)) {
+        startCompaction(sessionId, trimmed, contextChars, attachedPaths, scopedCommit);
+        return true;
+    }
+
+    preSummarizeIfNeeded(sessionId, trimmed, contextChars, attachedPaths, scopedCommit);
+    return true;
+}
+
+void HarnessOrchestrator::summarizeSessionTitleAsync(const QString &sessionId,
+                                                     const QString &prompt,
+                                                     const QString &initialTitle) {
+    if (prompt.size() < 28) return; // short prompts are already clean
+    const auto *s = session(sessionId);
+    if (!s) return;
+    const QString cwd = s->effectiveCwd().isEmpty() ? QDir::currentPath() : s->effectiveCwd();
+    const QString titlePrompt = QStringLiteral(
+        "Summarize this coding request into a concise 2 to 4 word Title Case tab title "
+        "(maximum 26 characters, no quotes, no trailing punctuation, output ONLY the title):\n\n%1")
+        .arg(prompt.left(400));
+
+    runCheapSummarization(cwd, titlePrompt, [this, sessionId, initialTitle](const QString &summary, std::optional<CliAgent>) {
+        const QString cleaned = sanitizeAiTitle(summary);
+        if (cleaned.size() < 3 || cleaned.size() > 30) return;
+        auto *sess = mutableSession(sessionId);
+        if (!sess) return;
+        // Only apply if user hasn't manually renamed the session in the meantime
+        if (sess->title != initialTitle) return;
+        sess->title = cleaned;
+        persistSession(*sess);
+        emit sessionUpdated(sessionId);
+    });
+}
+
+std::optional<CliAgent> HarnessOrchestrator::resolveSummarizerCli() const {
+    const QList<CliAgent> installed = AiRunner::detectInstalledClis();
+    auto eligible = [&](CliAgent c) {
+        return installed.contains(c) && m_config.isProviderEnabled(c) && !AiModelRouter::isRateLimited(c);
+    };
+
+    if (m_config.summarizerProvider.has_value() && eligible(*m_config.summarizerProvider)) {
+        return m_config.summarizerProvider;
+    }
+    const RouterConfig rcfg = AiModelRouter::loadConfig();
+    const CliAgent fastCli = rcfg.tiers.value(ModelTier::Fast).cli;
+    if (eligible(fastCli)) {
+        return fastCli;
+    }
+    if (eligible(CliAgent::OpenCode)) {
+        return CliAgent::OpenCode;
+    }
+    for (CliAgent c : installed) {
+        if (m_config.isProviderEnabled(c)) return c;
+    }
+    return std::nullopt;
+}
+
+void HarnessOrchestrator::runCheapSummarization(
+    const QString &cwd,
+    const QString &prompt,
+    std::function<void(const QString &summary, std::optional<CliAgent> usedCli)> done)
+{
+    const RouterConfig rcfg = AiModelRouter::loadConfig();
+    if (rcfg.fastHttp.enabled && !rcfg.fastHttp.endpoint.isEmpty() && !rcfg.fastHttp.model.isEmpty()) {
+        FastHttpRequest req;
+        req.endpoint = rcfg.fastHttp.endpoint;
+        req.apiKey = rcfg.fastHttp.apiKey;
+        req.model = rcfg.fastHttp.model;
+        req.userPrompt = prompt;
+        req.maxTokens = 1024;
+        req.temperature = 0.1;
+        QPointer<HarnessOrchestrator> self(this);
+        m_compactHttp->send(req, [self, done = std::move(done)](const FastHttpResult &res) {
+            if (!self) return;
+            done(res.ok() ? res.text.trimmed() : QString(), std::nullopt);
+        });
+        return;
+    }
+
+    const std::optional<CliAgent> cli = resolveSummarizerCli();
+    if (!cli.has_value()) {
+        done(QString(), std::nullopt);
+        return;
+    }
+
+    AiRunOptions opts;
+    opts.prompt = prompt;
+    opts.cwd = cwd.isEmpty() ? QDir::currentPath() : cwd;
+    opts.permissionMode = PermissionMode::ReadOnly;
+    opts.reasoningEffort = ReasoningEffort::Low;
+    if (!m_config.summarizerModel.isEmpty()) {
+        opts.model = m_config.summarizerModel;
+    } else {
+        const TierProfile fastProf = rcfg.tiers.value(ModelTier::Fast);
+        if (fastProf.cli == *cli && !fastProf.cliModel.isEmpty()) {
+            opts.model = fastProf.cliModel;
+        }
+    }
+
+    auto *proc = new AiProcess(this);
+    auto accum = std::make_shared<QString>();
+    auto completed = std::make_shared<bool>(false);
+    auto donePtr = std::make_shared<std::function<void(const QString &, std::optional<CliAgent>)>>(std::move(done));
+    QPointer<HarnessOrchestrator> self(this);
+    QPointer<AiProcess> procGuard(proc);
+
+    connect(proc, &AiProcess::textDelta, proc, [accum](const QString &delta) {
+        accum->append(delta);
+    });
+    connect(proc, &AiProcess::finished, proc, [self, proc, accum, completed, donePtr, cli = *cli](const QString &res, bool isErr, const AiUsage &) {
+        if (*completed) return;
+        *completed = true;
+        proc->deleteLater();
+        // Taken out so the timeout timer below does not keep what it captured alive.
+        const auto answer = std::exchange(*donePtr, nullptr);
+        if (!self) return;
+        if (isErr && accum->trimmed().isEmpty()) {
+            answer(QString(), cli);
+            return;
+        }
+        const QString out = !accum->trimmed().isEmpty() ? accum->trimmed() : res.trimmed();
+        answer(out, cli);
+    });
+
+    // Guard against hung cheap-summarizer CLIs (25s timeout)
+    QTimer::singleShot(25000, this, [self, procGuard, completed, donePtr, cli = *cli] {
+        if (*completed) return;
+        *completed = true;
+        HARNESS_LOG(QStringLiteral("Cheap summarizer/scout timed out after 25s (%1); continuing without it").arg(cliLabel(cli)));
+        if (procGuard) {
+            procGuard->disconnect();
+            procGuard->cancel();
+            procGuard->deleteLater();
+        }
+        const auto answer = std::exchange(*donePtr, nullptr);
+        if (self) answer(QString(), cli);
+    });
+
+    proc->start(*cli, opts);
+}
+
+void HarnessOrchestrator::preSummarizeIfNeeded(const QString &sessionId,
+                                                 const QString &prompt,
+                                                 int contextChars,
+                                                 const QStringList &attachedPaths,
+                                                 const QString &scopedCommit) {
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+
+    const QString baseDir = s->effectiveCwd();
+    if (baseDir.isEmpty() && attachedPaths.isEmpty() && scopedCommit.isEmpty()) {
+        beginProposalOrRun(sessionId, prompt, contextChars);
+        return;
+    }
+
+    QString scopedCommitBlock;
+    if (!scopedCommit.isEmpty()) {
+        QString err;
+        const QString context = WorktreeManager::commitContext(baseDir, scopedCommit, 8000, &err);
+        if (!context.isEmpty()) {
+            scopedCommitBlock = QStringLiteral("<scoped_commit rev=\"%1\">\n%2\n</scoped_commit>")
+                                    .arg(scopedCommit, context);
+        } else {
+            scopedCommitBlock = QStringLiteral("<scoped_commit rev=\"%1\">\nCould not read commit: %2\n</scoped_commit>")
+                                    .arg(scopedCommit, err);
+        }
+    }
+
+    static const QSet<QString> kSkipDirs = {
+        QStringLiteral(".git"), QStringLiteral("node_modules"), QStringLiteral("build"),
+        QStringLiteral("target"), QStringLiteral(".gradle"), QStringLiteral("__pycache__"),
+        QStringLiteral(".idea"), QStringLiteral(".vscode"), QStringLiteral("dist")
+    };
+
+    // Collect candidate paths from explicit attachments + @file mentions
+    QStringList candidatePaths = attachedPaths;
+    static const QRegularExpression mentionRe(QStringLiteral(R"(@([\w./-]+(?::\d+(?:-\d+)?|#[\w:~]+)?))"));
+    auto it = mentionRe.globalMatch(prompt);
+    while (it.hasNext()) {
+        const QString rel = it.next().captured(1);
+        if (!candidatePaths.contains(rel)) candidatePaths.append(rel);
+    }
+
+    QString inlineContext;
+    QString largeBundle;
+    QStringList excerptBlocks;
+    QStringList outlineBlocks;
+    QStringList largeNames;
+    QStringList folderListings;
+    QStringList imageAttachments;
+    QStringList imagePaths;
+    QStringList binaryAttachments;
+    qint64 largeBytes = 0;
+
+    const QDir rootDir(baseDir);
+    for (const QString &rawPathWithScope : candidatePaths) {
+        const ScopeSpec scope = ScopeContext::parseSpec(rawPathWithScope);
+        // A scope selector (path:10-40 / path#Symbol) is only honored when the file exists;
+        // otherwise treat the whole string as a literal path.
+        const QString rawPath = (scope.hasSelector() && QFileInfo::exists(
+                                     QFileInfo(scope.path).isAbsolute() ? scope.path : rootDir.filePath(scope.path)))
+                                    ? scope.path : rawPathWithScope;
+        const bool hasScope = rawPath == scope.path && scope.hasSelector();
+        const QString absPath = QFileInfo(rawPath).isAbsolute() ? rawPath : rootDir.filePath(rawPath);
+        const QFileInfo fi(absPath);
+        if (!fi.exists()) continue;
+
+        const QString displayRel = !baseDir.isEmpty() ? rootDir.relativeFilePath(absPath) : fi.fileName();
+
+        if (fi.isDir()) {
+            QStringList files;
+            QDirIterator dit(absPath, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+            while (dit.hasNext() && files.size() < 60) {
+                const QString fp = dit.next();
+                const QString rel = rootDir.relativeFilePath(fp);
+                bool skip = false;
+                for (const QString &part : rel.split('/')) {
+                    if (kSkipDirs.contains(part)) { skip = true; break; }
+                }
+                if (!skip) files.append(rel);
+            }
+            if (!files.isEmpty()) {
+                folderListings << QStringLiteral("Folder `%1` (%2 files):\n- %3")
+                                      .arg(displayRel).arg(files.size()).arg(files.join(QStringLiteral("\n- ")));
+            }
+            continue;
+        }
+
+        const bool isExplicitAttach = attachedPaths.contains(rawPath) || attachedPaths.contains(rawPathWithScope);
+        const bool imageAttachment = isImageAttachment(absPath);
+        if (imageAttachment || isBinaryAttachment(absPath)) {
+            // Images and binaries are passed by path; never read them as UTF-8 text.
+            const QString line = QStringLiteral("- `%1` (%2)").arg(absPath, formatAttachmentSize(fi.size()));
+            if (imageAttachment) {
+                imageAttachments << line;
+                imagePaths << absPath;
+            } else {
+                binaryAttachments << line;
+            }
+            continue;
+        }
+
+        QFile f(absPath);
+        if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) continue;
+        const qint64 sz = f.size();
+
+        if (hasScope) {
+            const QString text = QString::fromUtf8(f.read(2 * 1024 * 1024));
+            const QString ex = ScopeContext::excerpt(text, scope);
+            if (!ex.isEmpty()) {
+                const int nl = ex.indexOf(QLatin1Char('\n'));
+                excerptBlocks << QStringLiteral("=== %1:%2%3 ===\n%4")
+                                     .arg(displayRel, ex.left(nl),
+                                          scope.symbol.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(scope.symbol),
+                                          ex.mid(nl + 1));
+                continue;
+            }
+            f.seek(0);  // selector matched nothing: fall back to normal whole-file handling
+        }
+
+        if (m_config.outlineLargeFiles && sz >= m_config.preSummarizeMinChars) {
+            const QString text = QString::fromUtf8(f.read(2 * 1024 * 1024));
+            // First try zero-effort automatic extraction of the 1-2 functions matching the user's
+            // prompt (measured -60% tokens and 2.3x faster than pure CLI, with no manual #Symbol).
+            const int maxBlocks = candidatePaths.size() <= 1 ? 2 : 1;
+            const QString relEx = ScopeContext::relevantExcerpts(text, displayRel, prompt, maxBlocks, 110);
+            if (!relEx.isEmpty()) {
+                excerptBlocks << relEx;
+                continue;
+            }
+            const QString ol = ScopeContext::outline(text, displayRel.endsWith(QLatin1String(".h"))
+                                                          || displayRel.endsWith(QLatin1String(".hpp")));
+            if (!ol.isEmpty()) {
+                outlineBlocks << QStringLiteral("%1 (%2 lines) outline:\n%3")
+                                     .arg(displayRel).arg(text.count(QLatin1Char('\n')) + 1).arg(ol);
+                continue;
+            }
+            f.seek(0);
+        }
+
+        if (m_config.preSummarizeLargeFiles && !m_config.outlineLargeFiles && sz >= m_config.preSummarizeMinChars) {
+            largeNames.append(displayRel);
+            largeBytes += sz;
+            const QString content = QString::fromUtf8(f.read(32768));
+            largeBundle += QStringLiteral("=== %1 (%2 bytes) ===\n%3\n\n").arg(displayRel).arg(sz).arg(content);
+        } else if (isExplicitAttach) {
+            const QString content = QString::fromUtf8(f.read(16384));
+            inlineContext += QStringLiteral("=== %1 ===\n%2\n\n").arg(displayRel, content);
+        }
+    }
+
+    // Handle attached images according to configured ImageProcessingMode:
+    // - LocalOcr (Token Saver): extract text via native OS OCR + locate code refs locally,
+    //   skipping AI image/vision attachment when local OCR succeeded.
+    // - Hybrid (Balanced): run local OCR + code locator AND attach image for AI vision.
+    // - AiVision (Max Quality): send full images directly to AI vision processing.
+    QString screenshotCodeRefs;
+    QString screenshotOcrBlock;
+    bool includeImagesForVision = !imageAttachments.isEmpty();
+    if (!imagePaths.isEmpty()) {
+        if (m_config.imageProcessingMode == ImageProcessingMode::LocalOcr) {
+            QStringList ocrSections;
+            const int limit = std::min(static_cast<int>(imagePaths.size()), 3);
+            for (int i = 0; i < limit; ++i) {
+                const QStringList lines = ScreenshotCodeLocator::recognizeImageText(imagePaths[i]);
+                if (!lines.isEmpty()) {
+                    ocrSections << QStringLiteral("=== %1 (local OCR) ===\n%2")
+                                       .arg(QFileInfo(imagePaths[i]).fileName(), lines.join(QLatin1Char('\n')));
+                }
+            }
+            if (!ocrSections.isEmpty()) {
+                screenshotOcrBlock = ocrSections.join(QStringLiteral("\n\n"));
+                includeImagesForVision = false; // Local OCR succeeded: save vision tokens.
+            }
+            if (!baseDir.isEmpty() && WorktreeManager::isGitRepository(baseDir)) {
+                screenshotCodeRefs = ScreenshotCodeLocator::locateFromImages(baseDir, imagePaths, prompt);
+            }
+        } else if (m_config.imageProcessingMode == ImageProcessingMode::Hybrid) {
+            if (!baseDir.isEmpty() && WorktreeManager::isGitRepository(baseDir)) {
+                screenshotCodeRefs = ScreenshotCodeLocator::locateFromImages(baseDir, imagePaths, prompt);
+            }
+        }
+    }
+
+    auto finishWithContext = [this, sessionId, prompt, contextChars, inlineContext, folderListings,
+                              excerptBlocks, outlineBlocks, imageAttachments, includeImagesForVision,
+                              screenshotOcrBlock, screenshotCodeRefs,
+                              binaryAttachments, attachedPaths, scopedCommitBlock](const QString &summary) {
+        QStringList blocks;
+        if (!scopedCommitBlock.isEmpty()) {
+            blocks << scopedCommitBlock;
+            blocks << QStringLiteral("Use the commit's file list above as a starting reference; related files may still be inspected. Avoid scanning the whole repository.");
+        }
+        if (!folderListings.isEmpty()) {
+            blocks << QStringLiteral("<scoped_folders>\n%1\n</scoped_folders>").arg(folderListings.join(QStringLiteral("\n\n")));
+        }
+        if (!excerptBlocks.isEmpty()) {
+            blocks << QStringLiteral("<scoped_excerpts>\n%1\n</scoped_excerpts>").arg(excerptBlocks.join(QStringLiteral("\n\n")));
+        }
+        if (!outlineBlocks.isEmpty()) {
+            blocks << QStringLiteral("<scoped_outlines>\nRead only the line ranges you need (e.g. `sed -n 'START,ENDp' file`) instead of whole files.\n%1\n</scoped_outlines>")
+                          .arg(outlineBlocks.join(QStringLiteral("\n\n")));
+        }
+        if (!inlineContext.trimmed().isEmpty()) {
+            blocks << QStringLiteral("<scoped_files>\n%1\n</scoped_files>").arg(inlineContext.trimmed());
+        }
+        if (!summary.trimmed().isEmpty()) {
+            blocks << QStringLiteral("<pre_summarized_files>\n%1\n</pre_summarized_files>").arg(summary.trimmed());
+        }
+        if (!screenshotOcrBlock.trimmed().isEmpty()) {
+            blocks << QStringLiteral("<screenshot_ocr_text>\nText extracted locally via OS OCR (Token Saver mode; image omitted to save vision tokens):\n%1\n</screenshot_ocr_text>")
+                          .arg(screenshotOcrBlock.trimmed());
+        }
+        if (includeImagesForVision && !imageAttachments.isEmpty()) {
+            blocks << QStringLiteral("<scoped_images>\nThe user attached these images. Inspect each once with your image/vision or file-reading capability; do not re-read the same image unless a new crop or detail is needed:\n%1\n</scoped_images>")
+                          .arg(imageAttachments.join(QStringLiteral("\n")));
+        }
+        if (!screenshotCodeRefs.trimmed().isEmpty()) {
+            blocks << QStringLiteral("<screenshot_code_refs>\nCode locations matched locally from text visible in the screenshot. Use these excerpts directly before grepping the repository:\n%1\n</screenshot_code_refs>")
+                          .arg(screenshotCodeRefs.trimmed());
+        }
+        if (!binaryAttachments.isEmpty()) {
+            blocks << QStringLiteral("<scoped_attachments>\nThe user attached these non-text files (paths only; inspect them if needed):\n%1\n</scoped_attachments>")
+                          .arg(binaryAttachments.join(QStringLiteral("\n")));
+        }
+        if (!attachedPaths.isEmpty()) {
+            blocks << QStringLiteral("Focus strictly on the scoped files, folders, images and attachments above to minimize token usage. Only read other files if strictly necessary.");
+        }
+        if (blocks.isEmpty()) {
+            scoutTargetFilesIfNeeded(sessionId, prompt, contextChars);
+            return;
+        }
+        const QString augmented = blocks.join(QStringLiteral("\n\n")) + QStringLiteral("\n\n") + prompt;
+        beginProposalOrRun(sessionId, augmented, augmented.size());
+    };
+
+    if (largeNames.isEmpty()) {
+        finishWithContext(QString());
+        return;
+    }
+
+    const QString sumPrompt = QStringLiteral(
+        "You are a fast, token-efficient code reader. Summarize the key types, functions, responsibilities, "
+        "and relevant details from the following files to help answer this user request:\n"
+        "User request: %1\n\n%2\n"
+        "Respond with a concise technical summary (bullet points + key symbol names).")
+        .arg(prompt, largeBundle.left(64000));
+
+    runCheapSummarization(baseDir, sumPrompt,
+        [this, hold = holdSession(sessionId), sessionId, largeNames, largeBytes, finishWithContext](const QString &summary, std::optional<CliAgent> usedCli) {
+            auto *sess = mutableSession(sessionId);
+            if (!sess) return;
+            if (!summary.isEmpty()) {
+                const QString byWho = usedCli.has_value() ? cliLabel(*usedCli) : QStringLiteral("Fast HTTP");
+                const int savedTokens = qMax(0, static_cast<int>((largeBytes - summary.size()) / 4));
+
+                TimelineEvent ev;
+                ev.id = generateShortId(QStringLiteral("ps"));
+                ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+                ev.kind = TimelineEventKind::SystemNotice;
+                ev.provider = usedCli;
+                ev.title = QStringLiteral("Pre-summarized %1 large file(s) via %2 (saved ~%3 tokens)")
+                               .arg(largeNames.size()).arg(byWho).arg(savedTokens);
+                ev.body = summary;
+                ev.collapsed = true;
+                appendEvent(*sess, ev);
+            }
+            finishWithContext(summary);
+        });
+}
+
+void HarnessOrchestrator::scoutTargetFilesIfNeeded(const QString &sessionId,
+                                                   const QString &prompt,
+                                                   int contextChars) {
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+
+    const QString cwd = s->effectiveCwd();
+    if (!m_config.splitExploreEnabled || cwd.isEmpty()) {
+        beginProposalOrRun(sessionId, prompt, contextChars);
+        return;
+    }
+
+    // Skip Scout only on Trivial tasks (e.g. quick questions) to avoid unnecessary latency
+    const auto cls = ComplexityClassifier::classify(prompt);
+    if (cls.complexity == TaskComplexity::Trivial) {
+        beginProposalOrRun(sessionId, prompt, contextChars);
+        return;
+    }
+
+    // Build a compact repo source tree so the cheap scout can pick exact target files fast
+    static const QSet<QString> kSkipDirs = {
+        QStringLiteral(".git"), QStringLiteral("node_modules"), QStringLiteral("build"),
+        QStringLiteral("target"), QStringLiteral(".gradle"), QStringLiteral("__pycache__"),
+        QStringLiteral(".idea"), QStringLiteral(".vscode"), QStringLiteral("dist"),
+        QStringLiteral(".pluminate"), QStringLiteral(".shots"), QStringLiteral(".agents"),
+        QStringLiteral(".claude"), QStringLiteral("templates"), QStringLiteral("queries")
+    };
+    QStringList fileList;
+    const QDir rootDir(cwd);
+    QDirIterator dit(cwd, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (dit.hasNext() && fileList.size() < 1000) {
+        const QString rel = rootDir.relativeFilePath(dit.next());
+        if (rel.endsWith(QLatin1String(".png")) || rel.endsWith(QLatin1String(".svg"))
+            || rel.endsWith(QLatin1String(".ico")) || rel.endsWith(QLatin1String(".icns"))
+            || rel.endsWith(QLatin1String(".wasm")) || rel.endsWith(QLatin1String(".lock"))) {
+            continue;
+        }
+        bool skip = false;
+        for (const QString &part : rel.split('/')) {
+            if (kSkipDirs.contains(part)) { skip = true; break; }
+        }
+        if (!skip) fileList.append(rel);
+    }
+
+    if (fileList.isEmpty()) {
+        beginProposalOrRun(sessionId, prompt, contextChars);
+        return;
+    }
+
+    const QString scoutPrompt = QStringLiteral(
+        "You are a fast, token-efficient codebase scout. Identify the 2 to 6 most relevant files in this repository "
+        "that need to be read or modified to accomplish the user's task.\n"
+        "User Task: %1\n\n"
+        "Repository files:\n%2\n\n"
+        "Respond with a concise bullet list of ONLY the exact file paths and a 1-line reason for each. Do NOT edit files.")
+        .arg(prompt, fileList.join('\n'));
+
+    HARNESS_LOG(QStringLiteral("Scout starting (complexity=%1, repoFiles=%2, scoutCli=%3)")
+                    .arg(taskComplexityLabel(cls.complexity))
+                    .arg(fileList.size())
+                    .arg(resolveSummarizerCli().has_value() ? cliLabel(*resolveSummarizerCli()) : QStringLiteral("FastHTTP/None")));
+
+    s->state = SessionRunState::Running;
+    emit sessionUpdated(sessionId);
+
+    runCheapSummarization(cwd, scoutPrompt,
+        [this, hold = holdSession(sessionId), sessionId, prompt, contextChars](const QString &brief, std::optional<CliAgent> usedCli) {
+            auto *sess = mutableSession(sessionId);
+            if (!sess) return;
+            sess->state = SessionRunState::Idle;
+            HARNESS_LOG(QStringLiteral("Scout finished (provider=%1, briefChars=%2)")
+                            .arg(usedCli.has_value() ? cliLabel(*usedCli) : QStringLiteral("FastHTTP/None"))
+                            .arg(brief.trimmed().size()));
+            if (brief.trimmed().isEmpty()) {
+                beginProposalOrRun(sessionId, prompt, contextChars);
+                return;
+            }
+
+            const QString byWho = usedCli.has_value() ? cliLabel(*usedCli) : QStringLiteral("Fast HTTP");
+            TimelineEvent ev;
+            ev.id = generateShortId(QStringLiteral("sc"));
+            ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+            ev.kind = TimelineEventKind::SystemNotice;
+            ev.provider = usedCli;
+            ev.title = QStringLiteral("Scouted target files via %1 (split exploration)").arg(byWho);
+            ev.body = brief.trimmed();
+            ev.collapsed = true;
+            appendEvent(*sess, ev);
+
+            const QString augmented = QStringLiteral(
+                "<scout_brief>\n%1\n</scout_brief>\n"
+                "Go straight to the files identified above to minimize exploration tokens; only inspect other files if strictly needed.\n\n%2")
+                .arg(brief.trimmed(), prompt);
+            beginProposalOrRun(sessionId, augmented, augmented.size());
+        });
+}
+
+void HarnessOrchestrator::beginProposalOrRun(const QString &sessionId, const QString &prompt, int contextChars) {
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+
+    const QList<CliAgent> installed = AiRunner::detectInstalledClis();
+    if (installed.isEmpty()) {
+        TimelineEvent errEv;
+        errEv.id = generateShortId(QStringLiteral("err"));
+        errEv.timestampMs = QDateTime::currentMSecsSinceEpoch();
+        errEv.kind = TimelineEventKind::Error;
+        errEv.title = QStringLiteral("No AI CLI detected");
+        errEv.body = QStringLiteral("Install claude, codex, agy, or opencode and rescan in Settings > AI.");
+        s->state = SessionRunState::Error;
+        appendEvent(*s, errEv);
+        persistSession(*s);
+        emit sessionUpdated(sessionId);
+        return;
+    }
+
+    const RouterConfig routerCfg = AiModelRouter::loadConfig();
+    const QString classifyText = !s->pendingPrompt.isEmpty() ? s->pendingPrompt : prompt;
+    const RouteProposal prop = ComplexityClassifier::proposeRoute(
+        classifyText, *s, m_config, routerCfg, installed, contextChars);
+
+    s->pendingProposal = prop;
+    s->pendingPrompt = prompt;
+
+    TimelineEvent routeEv;
+    routeEv.id = generateShortId(QStringLiteral("rt"));
+    routeEv.timestampMs = QDateTime::currentMSecsSinceEpoch();
+    routeEv.kind = TimelineEventKind::RouteProposed;
+    routeEv.provider = prop.provider;
+    routeEv.model = prop.model;
+    routeEv.title = QStringLiteral("Orchestrator · %1 complexity").arg(taskComplexityLabel(prop.complexity));
+    routeEv.body = prop.reason;
+    routeEv.meta["complexity"] = taskComplexityId(prop.complexity);
+    routeEv.meta["tier"] = modelTierId(prop.tier);
+    routeEv.meta["effort"] = reasoningEffortString(prop.effort);
+    routeEv.meta["handoff"] = prop.isHandoff;
+
+    if (m_config.orchestratorMode == OrchestratorMode::Suggest) {
+        // Set AwaitingRouteConfirm BEFORE emitting timelineEventAdded so the UI builds an interactive card
+        s->state = SessionRunState::AwaitingRouteConfirm;
+        s->pendingRouteDeadlineMs = QDateTime::currentMSecsSinceEpoch() + 10000;
+        appendEvent(*s, routeEv);
+        persistSession(*s);
+        emit routeProposed(sessionId, prop);
+        emit sessionUpdated(sessionId);
+    } else {
+        appendEvent(*s, routeEv);
+        confirmRoute(sessionId, prop);
+    }
+}
+
+void HarnessOrchestrator::confirmRoute(const QString &sessionId, const RouteProposal &proposal) {
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+    const auto hold = holdSession(sessionId);
+    if (!claimSession(sessionId)) return;
+    const QString prompt = s->pendingPrompt;
+    s->pendingProposal = proposal;
+    s->pendingRouteDeadlineMs = 0;
+    startExecution(sessionId, proposal, prompt, RunPhase::Execute);
+}
+
+void HarnessOrchestrator::cancelPendingRoute(const QString &sessionId) {
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+    s->pendingProposal.reset();
+    s->pendingPrompt.clear();
+    s->pendingRouteDeadlineMs = 0;
+    s->state = SessionRunState::Idle;
+    persistSession(*s);
+    emit sessionUpdated(sessionId);
+    settleIfDone(sessionId);
+}
+
+void HarnessOrchestrator::startExecution(const QString &sessionId,
+                                         const RouteProposal &proposal,
+                                         const QString &prompt,
+                                         RunPhase phase) {
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+
+    // Create isolated worktree on first execution if enabled
+    if (phase == RunPhase::Execute && s->worktreeEnabled && s->worktreePath.isEmpty()
+        && !s->projectPath.isEmpty() && WorktreeManager::isGitRepository(s->projectPath)) {
+        const WorktreeCreateResult wt = WorktreeManager::createWorktree(s->projectPath, s->id);
+        if (wt.ok) {
+            s->worktreePath = wt.worktreePath;
+            s->worktreeBranch = wt.branchName;
+            TimelineEvent wtEv;
+            wtEv.id = generateShortId(QStringLiteral("wt"));
+            wtEv.timestampMs = QDateTime::currentMSecsSinceEpoch();
+            wtEv.kind = TimelineEventKind::SystemNotice;
+            wtEv.title = QStringLiteral("Worktree ready · %1").arg(wt.branchName);
+            wtEv.body = wt.worktreePath;
+            appendEvent(*s, wtEv);
+        } else {
+            TimelineEvent wtErr;
+            wtErr.id = generateShortId(QStringLiteral("wt"));
+            wtErr.timestampMs = QDateTime::currentMSecsSinceEpoch();
+            wtErr.kind = TimelineEventKind::SystemNotice;
+            wtErr.title = QStringLiteral("Worktree skipped");
+            wtErr.body = wt.error;
+            appendEvent(*s, wtErr);
+        }
+    }
+
+    // Record the user turn in provider-neutral log for Execute phase
+    if (phase == RunPhase::Execute && !prompt.isEmpty()) {
+        SessionTurn userTurn;
+        userTurn.id = generateShortId(QStringLiteral("t"));
+        userTurn.timestampMs = QDateTime::currentMSecsSinceEpoch();
+        userTurn.role = QStringLiteral("user");
+        userTurn.text = prompt;
+        s->turns.append(userTurn);
+    }
+
+    // Build shared context packet & common instructions
+    QString finalPrompt = prompt;
+    QString cliSessionId;
+    int preambleChars = 0;
+    int packetChars = 0;
+    if (phase == RunPhase::Execute || phase == RunPhase::Fix) {
+        const QString diffStat = WorktreeManager::isGitRepository(s->effectiveCwd())
+            ? WorktreeManager::collectDiff(s->effectiveCwd(), 8192).diffStat
+            : QString();
+
+        // Proactive fresh-session handoff: the native session's context grows every turn (tool
+        // output accumulates), so past a threshold a fresh session seeded with a compact handoff
+        // is far cheaper than resuming. See docs in ContextPacketBuilder::buildCompactHandoff.
+        bool compactHandoff = false;
+        if (phase == RunPhase::Execute && m_config.freshHandoffContextTokens > 0
+            && s->lastContextTokens > m_config.freshHandoffContextTokens
+            && !s->cliSessionIds.value(proposal.provider).isEmpty()) {
+            compactHandoff = true;
+            HARNESS_LOG(QStringLiteral("fresh handoff: lastContextTokens=%1 > %2, dropping native session for %3")
+                            .arg(s->lastContextTokens).arg(m_config.freshHandoffContextTokens)
+                            .arg(cliLabel(proposal.provider)));
+            TimelineEvent hev;
+            hev.id = generateShortId(QStringLiteral("fh"));
+            hev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+            hev.kind = TimelineEventKind::SystemNotice;
+            hev.provider = proposal.provider;
+            hev.title = QStringLiteral("Fresh session with compact handoff (previous context ~%1k tokens)")
+                            .arg(s->lastContextTokens / 1000);
+            hev.collapsed = true;
+            appendEvent(*s, hev);
+            s->cliSessionIds.remove(proposal.provider);
+            s->cliLastSyncedTurnIndex.remove(proposal.provider);
+            s->lastContextTokens = 0;
+        }
+
+        // Exclude the user turn we just appended when checking delta vs native CLI session
+        HarnessSession prevView = *s;
+        if (phase == RunPhase::Execute && !prevView.turns.isEmpty()) {
+            prevView.turns.removeLast();
+        }
+        const QString packet = compactHandoff
+            ? ContextPacketBuilder::buildCompactHandoff(prevView, proposal.provider, diffStat)
+            : ContextPacketBuilder::buildForProvider(prevView, proposal.provider, diffStat);
+        const QString preamble = InstructionComposer::composePreamble(
+            m_config, s->activePresetIds, !s->worktreePath.isEmpty());
+        finalPrompt = InstructionComposer::assemblePrompt(prompt, preamble, packet);
+        preambleChars = preamble.size();
+        packetChars = packet.size();
+        cliSessionId = s->cliSessionIds.value(proposal.provider);
+    }
+
+    AiRunOptions opts;
+    opts.prompt = finalPrompt;
+    opts.cwd = s->effectiveCwd().isEmpty() ? QDir::currentPath() : s->effectiveCwd();
+    opts.cliSessionId = (phase == RunPhase::Review) ? QString() : cliSessionId;
+    opts.model = proposal.model;
+    opts.reasoningEffort = proposal.effort;
+    opts.permissionMode = (phase == RunPhase::Review)
+        ? PermissionMode::ReadOnly
+        : permissionModeFromString(QSettings().value("ai/permissionMode", "autoEdit").toString());
+
+    auto *proc = new AiProcess(this);
+    ActiveRun run;
+    run.process = proc;
+    run.hold = holdSession(sessionId);
+    run.phase = phase;
+    run.route = proposal;
+    run.userPrompt = prompt;
+    run.startedMs = QDateTime::currentMSecsSinceEpoch();
+    run.promptChars = finalPrompt.size();
+    run.preambleChars = preambleChars;
+    run.packetChars = packetChars;
+    run.commitBlockChars = commitBlockSize(prompt);
+    run.freshCliSession = opts.cliSessionId.isEmpty();
+
+    // Snapshot pre-existing dirty files before Execute/Fix so Changes only shows files modified by this run
+    if ((phase == RunPhase::Execute || phase == RunPhase::Fix) && WorktreeManager::isGitRepository(opts.cwd)) {
+        const WorkspaceDiffSummary preDiff = WorktreeManager::collectDiff(opts.cwd, 8192);
+        for (const FileDiffEntry &fe : preDiff.files) {
+            run.preRunDirtyStatus.insert(fe.path, QStringLiteral("%1:%2:%3:%4").arg(fe.status).arg(fe.insertions).arg(fe.deletions).arg(fe.unifiedDiff.size()));
+        }
+    }
+
+    m_activeRuns.insert(sessionId, run);
+    s->pendingProposal = proposal;
+
+    if (phase == RunPhase::Review) s->state = SessionRunState::Reviewing;
+    else if (phase == RunPhase::Fix) s->state = SessionRunState::Fixing;
+    else if (phase == RunPhase::Verify || phase == RunPhase::VerifyUi) s->state = SessionRunState::Verifying;
+    else s->state = SessionRunState::Running;
+
+    connect(proc, &AiProcess::textDelta, this, [this, sessionId](const QString &delta) {
+        if (m_activeRuns.contains(sessionId)) {
+            m_activeRuns[sessionId].textAccum += delta;
+            emit liveTextDelta(sessionId, delta);
+        }
+    });
+
+    connect(proc, &AiProcess::reasoningDelta, this, [this, sessionId](const QString &delta) {
+        if (m_activeRuns.contains(sessionId)) {
+            m_activeRuns[sessionId].reasoningAccum += delta;
+            emit liveReasoningDelta(sessionId, delta);
+        }
+    });
+
+    connect(proc, &AiProcess::toolUsed, this, [this, sessionId](const QString &tool, const QString &detail, const QString &display) {
+        if (!m_activeRuns.contains(sessionId)) return;
+        auto &r = m_activeRuns[sessionId];
+        const QString summary = !display.isEmpty() ? display : QStringLiteral("%1 %2").arg(tool, detail).trimmed();
+        r.toolsUsed.append(summary);
+        const QString file = extractFilePathFromTool(tool, detail);
+        if (!file.isEmpty() && !r.filesTouched.contains(file)) {
+            r.filesTouched.append(file);
+        }
+        if (auto *sess = mutableSession(sessionId)) {
+            if (r.phase == RunPhase::Execute || r.phase == RunPhase::Fix) {
+                const QString runCwd = sess->effectiveCwd().isEmpty() ? QDir::currentPath() : sess->effectiveCwd();
+                const AiFileEditEvent editEv = extractFileEditFromTool(
+                    tool, detail, runCwd, sessionId, cliLabel(r.route.provider), !sess->worktreePath.isEmpty());
+                if (editEv.isValid()) {
+                    emit fileEditDetected(editEv);
+                }
+            }
+            TimelineEvent ev;
+            ev.id = generateShortId(QStringLiteral("tl"));
+            ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+            ev.kind = TimelineEventKind::ToolCall;
+            ev.provider = r.route.provider;
+            ev.title = tool;
+            ev.body = summary;
+            ev.detail = detail;
+            ev.collapsed = true;
+            appendEvent(*sess, ev);
+        }
+    });
+
+    connect(proc, &AiProcess::sessionCaptured, this, [this, sessionId](const QString &capturedId) {
+        if (!m_activeRuns.contains(sessionId)) return;
+        const auto &r = m_activeRuns[sessionId];
+        if (r.phase == RunPhase::Review) return;
+        if (auto *sess = mutableSession(sessionId)) {
+            sess->cliSessionIds[r.route.provider] = capturedId;
+        }
+    });
+
+    connect(proc, &AiProcess::rateLimited, this, [this, sessionId](const QString &detail, qint64 resetsAt) {
+        if (!m_activeRuns.contains(sessionId)) return;
+        auto &r = m_activeRuns[sessionId];
+        r.rateLimitedTriggered = true;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        AiModelRouter::recordRateLimit(r.route.provider, resetsAt > now ? resetsAt : (now + 30LL * 60 * 1000));
+        emit providerStatusChanged();
+        if (auto *sess = mutableSession(sessionId)) {
+            TimelineEvent ev;
+            ev.id = generateShortId(QStringLiteral("rl"));
+            ev.timestampMs = now;
+            ev.kind = TimelineEventKind::SystemNotice;
+            ev.provider = r.route.provider;
+            ev.title = QStringLiteral("%1 rate limited (cooldown active)").arg(cliLabel(r.route.provider));
+            ev.body = detail;
+            appendEvent(*sess, ev);
+        }
+    });
+
+    connect(proc, &AiProcess::permissionDenied, this, [this, sessionId](const QString &tool, const QString &detail) {
+        if (!m_activeRuns.contains(sessionId)) return;
+        if (auto *sess = mutableSession(sessionId)) {
+            const auto &r = m_activeRuns[sessionId];
+            TimelineEvent ev;
+            ev.id = generateShortId(QStringLiteral("pd"));
+            ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+            ev.kind = TimelineEventKind::SystemNotice;
+            ev.provider = r.route.provider;
+            ev.title = QStringLiteral("Blocked by permission mode: %1").arg(tool);
+            ev.body = detail;
+            appendEvent(*sess, ev);
+        }
+    });
+
+    connect(proc, &AiProcess::finished, this, [this, sessionId](const QString &res, bool isErr, const AiUsage &usage) {
+        handleProcessFinished(sessionId, res, isErr, usage);
+    });
+
+    HARNESS_LOG(QStringLiteral("startExecution phase=%1 provider=%2 model=%3 effort=%4 cwd=%5 promptChars=%6")
+                    .arg(static_cast<int>(phase))
+                    .arg(cliLabel(proposal.provider))
+                    .arg(opts.model.isEmpty() ? QStringLiteral("default") : opts.model)
+                    .arg(reasoningEffortString(opts.reasoningEffort))
+                    .arg(opts.cwd)
+                    .arg(opts.prompt.size()));
+    HARNESS_LOG(QStringLiteral("promptBreakdown phase=%1 fresh=%2 totalChars=%3 (~%4 tok) preamble=%5 packet=%6 commitBlock=%7 userAndOther=%8")
+                    .arg(static_cast<int>(phase))
+                    .arg(run.freshCliSession)
+                    .arg(run.promptChars)
+                    .arg((run.promptChars + 3) / 4)
+                    .arg(run.preambleChars)
+                    .arg(run.packetChars)
+                    .arg(run.commitBlockChars)
+                    .arg(run.promptChars - run.preambleChars - run.packetChars - run.commitBlockChars));
+
+    persistSession(*s);
+    notifyRunningCount();
+    emit sessionUpdated(sessionId);
+    proc->start(proposal.provider, opts);
+}
+
+void HarnessOrchestrator::handleProcessFinished(const QString &sessionId,
+                                                const QString &resultText,
+                                                bool isError,
+                                                const AiUsage &usage) {
+    if (!m_activeRuns.contains(sessionId)) return;
+    const ActiveRun run = m_activeRuns.take(sessionId);
+    if (run.process) run.process->deleteLater();
+    notifyRunningCount();
+    if (run.phase == RunPhase::Execute || run.phase == RunPhase::Fix) {
+        emit runFinished(sessionId);
+    }
+
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+
+    s->updatedMs = QDateTime::currentMSecsSinceEpoch();
+    QString phaseKey = QStringLiteral("execute");
+    switch (run.phase) {
+    case RunPhase::Execute: phaseKey = QStringLiteral("execute"); break;
+    case RunPhase::Review: phaseKey = QStringLiteral("review"); break;
+    case RunPhase::Fix: phaseKey = QStringLiteral("fix"); break;
+    case RunPhase::Verify:
+    case RunPhase::VerifyUi: phaseKey = QStringLiteral("verify"); break;
+    case RunPhase::Compact: phaseKey = QStringLiteral("compact"); break;
+    }
+    if (usage.inputTokens > 0) {
+        s->totalInputTokens += usage.inputTokens;
+        s->phaseInputTokens[phaseKey] += usage.inputTokens;
+    }
+    if (usage.outputTokens > 0) {
+        s->totalOutputTokens += usage.outputTokens;
+        s->phaseOutputTokens[phaseKey] += usage.outputTokens;
+    }
+    if (usage.costUsd > 0.0) s->totalCostUsd += usage.costUsd;
+    if ((run.phase == RunPhase::Execute || run.phase == RunPhase::Fix) && usage.contextTokens > 0) {
+        s->lastContextTokens = usage.contextTokens;
+    }
+
+    {
+        QJsonObject rec;
+        rec[QStringLiteral("ts")] = QDateTime::currentDateTime().toString(Qt::ISODate);
+        rec[QStringLiteral("sessionId")] = sessionId;
+        rec[QStringLiteral("phase")] = phaseKey;
+        rec[QStringLiteral("provider")] = cliLabel(run.route.provider);
+        rec[QStringLiteral("model")] = run.route.model;
+        rec[QStringLiteral("freshCliSession")] = run.freshCliSession;
+        rec[QStringLiteral("promptChars")] = run.promptChars;
+        rec[QStringLiteral("estPromptTokens")] = (run.promptChars + 3) / 4;
+        rec[QStringLiteral("preambleChars")] = run.preambleChars;
+        rec[QStringLiteral("packetChars")] = run.packetChars;
+        rec[QStringLiteral("commitBlockChars")] = run.commitBlockChars;
+        rec[QStringLiteral("inputTokens")] = static_cast<double>(usage.inputTokens);
+        rec[QStringLiteral("outputTokens")] = static_cast<double>(usage.outputTokens);
+        rec[QStringLiteral("cacheReadTokens")] = static_cast<double>(usage.cacheReadTokens);
+        rec[QStringLiteral("contextTokens")] = static_cast<double>(usage.contextTokens);
+        rec[QStringLiteral("costUsd")] = usage.costUsd;
+        rec[QStringLiteral("toolCalls")] = static_cast<int>(run.toolsUsed.size());
+        rec[QStringLiteral("filesTouched")] = static_cast<int>(run.filesTouched.size());
+        rec[QStringLiteral("durationMs")] = static_cast<double>(QDateTime::currentMSecsSinceEpoch() - run.startedMs);
+        rec[QStringLiteral("isError")] = isError;
+        appendRunMetrics(rec);
+    }
+
+    const QString finalText = !run.textAccum.trimmed().isEmpty() ? run.textAccum.trimmed() : resultText.trimmed();
+
+    HARNESS_LOG(QStringLiteral("finished phase=%1 provider=%2 isError=%3 textChars=%4 inTok=%5 outTok=%6 tools=%7")
+                    .arg(static_cast<int>(run.phase))
+                    .arg(cliLabel(run.route.provider))
+                    .arg(isError)
+                    .arg(finalText.size())
+                    .arg(usage.inputTokens)
+                    .arg(usage.outputTokens)
+                    .arg(run.toolsUsed.size()));
+
+    // Handle rate-limit seamless handoff to another provider!
+    if (run.rateLimitedTriggered && run.phase == RunPhase::Execute) {
+        const auto installed = AiRunner::detectInstalledClis();
+        const auto fallback = ComplexityClassifier::chooseFallbackProvider(run.route.provider, m_config, installed);
+        if (fallback.has_value()) {
+            RouteProposal handoff = run.route;
+            handoff.previousProvider = run.route.provider;
+            handoff.provider = *fallback;
+            handoff.model.clear();
+            handoff.fellBack = true;
+            handoff.isHandoff = true;
+            handoff.reason = QStringLiteral("Rate-limit handoff from %1 to %2")
+                                 .arg(cliLabel(run.route.provider), cliLabel(*fallback));
+
+            TimelineEvent handEv;
+            handEv.id = generateShortId(QStringLiteral("ho"));
+            handEv.timestampMs = s->updatedMs;
+            handEv.kind = TimelineEventKind::SystemNotice;
+            handEv.provider = *fallback;
+            handEv.title = QStringLiteral("Handing off to %1").arg(cliLabel(*fallback));
+            handEv.body = handoff.reason;
+            appendEvent(*s, handEv);
+
+            if (m_config.orchestratorMode == OrchestratorMode::Suggest) {
+                s->pendingProposal = handoff;
+                s->pendingRouteDeadlineMs = QDateTime::currentMSecsSinceEpoch() + 10000;
+                s->state = SessionRunState::AwaitingRouteConfirm;
+                persistSession(*s);
+                emit routeProposed(sessionId, handoff);
+                emit sessionUpdated(sessionId);
+            } else {
+                startExecution(sessionId, handoff, run.userPrompt, RunPhase::Execute);
+            }
+            return;
+        }
+    }
+
+    // Reasoning card if present
+    if (!run.reasoningAccum.trimmed().isEmpty() && m_config.showReasoning) {
+        TimelineEvent reEv;
+        reEv.id = generateShortId(QStringLiteral("rs"));
+        reEv.timestampMs = s->updatedMs;
+        reEv.kind = TimelineEventKind::Reasoning;
+        reEv.provider = run.route.provider;
+        reEv.title = QStringLiteral("Thinking · %1").arg(cliLabel(run.route.provider));
+        reEv.body = run.reasoningAccum.trimmed();
+        reEv.collapsed = true;
+        appendEvent(*s, reEv);
+    }
+
+    // Phase: Review finished
+    if (run.phase == RunPhase::Review) {
+        const GoalReviewReport report = parseReviewReport(finalText);
+        if (isError || !report.isValid) {
+            if (isError && isProviderUnavailableError(resultText)) {
+                AiModelRouter::recordRateLimit(run.route.provider, QDateTime::currentMSecsSinceEpoch() + 30LL * 60 * 1000);
+                emit providerStatusChanged();
+            }
+            TimelineEvent errEv;
+            errEv.id = generateShortId(QStringLiteral("rv"));
+            errEv.timestampMs = s->updatedMs;
+            errEv.kind = TimelineEventKind::Error;
+            errEv.provider = run.route.provider;
+            errEv.title = QStringLiteral("Code Review failed · %1").arg(cliLabel(run.route.provider));
+            const QString raw = finalText.trimmed();
+            const bool rawJson = raw.startsWith(QLatin1Char('{')) || raw.startsWith(QStringLiteral("```"));
+            errEv.body = !raw.isEmpty() && !rawJson
+                ? raw
+                : (rawJson ? QStringLiteral("Reviewer returned an invalid or incomplete findings report (JSON could not be parsed).")
+                           : QStringLiteral("Reviewer CLI failed (check authentication, subscription, or rate limit)."));
+            appendEvent(*s, errEv);
+
+            // Try fallback reviewer if another enabled provider is available
+            // Each reviewer gets one attempt, or two broken ones would alternate forever.
+            auto installed = AiRunner::detectInstalledClis();
+            for (const CliAgent tried : run.route.failedReviewers) installed.removeAll(tried);
+            const auto fallback = ComplexityClassifier::chooseFallbackProvider(run.route.provider, m_config, installed);
+            if (fallback.has_value()) {
+                RouteProposal fbRoute = run.route;
+                fbRoute.failedReviewers.append(run.route.provider);
+                fbRoute.provider = *fallback;
+                fbRoute.model.clear();
+                fbRoute.fellBack = true;
+                fbRoute.reason = QStringLiteral("Fallback reviewer after %1 failed").arg(cliLabel(run.route.provider));
+                persistSession(*s);
+                startExecution(sessionId, fbRoute, run.userPrompt, RunPhase::Review);
+                return;
+            }
+
+            s->state = SessionRunState::Error;
+            s->hasUnread = true;
+            persistSession(*s);
+            emit sessionUpdated(sessionId);
+            return;
+        }
+
+        s->openReviewFindings = report.findings;
+
+        TimelineEvent revEv;
+        revEv.id = generateShortId(QStringLiteral("rv"));
+        revEv.timestampMs = s->updatedMs;
+        revEv.kind = TimelineEventKind::ReviewFindings;
+        revEv.provider = run.route.provider;
+        revEv.model = run.route.model;
+        if (report.findings.isEmpty()) {
+            revEv.title = QStringLiteral("Review passed · %1").arg(cliLabel(run.route.provider));
+            revEv.body = !report.evidence.isEmpty() ? report.evidence : QStringLiteral("No issues found.");
+        } else {
+            revEv.title = QStringLiteral("Review · %1 (%2 findings)")
+                              .arg(cliLabel(run.route.provider))
+                              .arg(report.findings.size());
+            revEv.body = QStringLiteral("• ") + report.findings.join(QStringLiteral("\n• "));
+            revEv.detail = report.evidence;
+        }
+        revEv.meta["findingsCount"] = report.findings.size();
+        appendEvent(*s, revEv);
+
+        if (report.findings.isEmpty() && s->verifyEnabled) {
+            persistSession(*s);
+            runVerifyNow(sessionId);
+            return;
+        }
+        if (report.findings.isEmpty() && s->verifyUiEnabled) {
+            persistSession(*s);
+            runUiVerifyNow(sessionId);
+            return;
+        }
+
+        s->state = SessionRunState::Completed;
+        s->hasUnread = true;
+        persistSession(*s);
+        emit sessionUpdated(sessionId);
+        return;
+    }
+
+    // Phase: Verify or VerifyUi finished
+    if (run.phase == RunPhase::Verify || run.phase == RunPhase::VerifyUi) {
+        const GoalVerifyReport vrep = parseVerifyReport(finalText);
+        if (isError || !vrep.isValid) {
+            if (isError && isProviderUnavailableError(resultText)) {
+                AiModelRouter::recordRateLimit(run.route.provider, QDateTime::currentMSecsSinceEpoch() + 30LL * 60 * 1000);
+                emit providerStatusChanged();
+            }
+            TimelineEvent errEv;
+            errEv.id = generateShortId(QStringLiteral("vf"));
+            errEv.timestampMs = s->updatedMs;
+            errEv.kind = TimelineEventKind::Error;
+            errEv.provider = run.route.provider;
+            errEv.title = QStringLiteral("Verification failed · %1").arg(cliLabel(run.route.provider));
+            const QString raw = finalText.trimmed();
+            const bool rawJson = raw.startsWith(QLatin1Char('{')) || raw.startsWith(QStringLiteral("```"));
+            errEv.body = !raw.isEmpty() && !rawJson
+                ? raw
+                : (rawJson ? QStringLiteral("Verifier returned an invalid or incomplete verification report (JSON could not be parsed).")
+                           : QStringLiteral("Verifier CLI failed (check authentication, subscription, or rate limit)."));
+            appendEvent(*s, errEv);
+            s->state = SessionRunState::Error;
+            s->hasUnread = true;
+            persistSession(*s);
+            emit sessionUpdated(sessionId);
+            return;
+        }
+        s->openVerifyRemaining = vrep.remaining;
+
+        QStringList bodyLines;
+        for (const GoalRequirementAudit &req : vrep.requirements) {
+            bodyLines << QStringLiteral("%1 %2%3")
+                             .arg(req.satisfied ? QStringLiteral("✓") : QStringLiteral("✗"),
+                                  req.requirement,
+                                  !req.evidence.isEmpty() ? QStringLiteral(" — ") + req.evidence : QString());
+        }
+        if (!vrep.remaining.isEmpty()) {
+            bodyLines << QStringLiteral("\nRemaining:\n• ") + vrep.remaining.join(QStringLiteral("\n• "));
+        }
+        if (bodyLines.isEmpty()) {
+            bodyLines << (vrep.complete ? QStringLiteral("All requirements verified.")
+                                        : QStringLiteral("Verification could not confirm all requirements."));
+        }
+
+        const bool isUi = (run.phase == RunPhase::VerifyUi);
+        TimelineEvent verEv;
+        verEv.id = generateShortId(isUi ? QStringLiteral("vfu") : QStringLiteral("vf"));
+        verEv.timestampMs = s->updatedMs;
+        verEv.kind = TimelineEventKind::VerifyReport;
+        verEv.provider = run.route.provider;
+        verEv.model = run.route.model;
+        if (isUi) {
+            verEv.title = vrep.complete
+                ? QStringLiteral("UI Verified ✓ (%1) · %2").arg(run.verifyTargetLabel, cliLabel(run.route.provider))
+                : QStringLiteral("UI Issues Found (%1) · %2").arg(run.verifyTargetLabel, cliLabel(run.route.provider));
+        } else {
+            verEv.title = vrep.complete
+                ? QStringLiteral("Verified ✓ · %1").arg(cliLabel(run.route.provider))
+                : QStringLiteral("Verification incomplete · %1").arg(cliLabel(run.route.provider));
+        }
+        verEv.body = bodyLines.join(QStringLiteral("\n"));
+        verEv.meta["complete"] = vrep.complete;
+        verEv.meta["remainingCount"] = vrep.remaining.size();
+        if (!run.verifyScreenshotPath.isEmpty()) {
+            verEv.meta["screenshot"] = run.verifyScreenshotPath;
+        }
+        appendEvent(*s, verEv);
+
+        // Chain VerifyUi after code Verify passes if Verify UI is enabled
+        if (!isUi && vrep.complete && s->verifyUiEnabled) {
+            persistSession(*s);
+            runUiVerifyNow(sessionId);
+            return;
+        }
+
+        s->state = SessionRunState::Completed;
+        s->hasUnread = true;
+        persistSession(*s);
+        emit sessionUpdated(sessionId);
+        return;
+    }
+
+    // Phase: Execute or Fix finished
+    if (isError) {
+        if (isProviderUnavailableError(resultText)) {
+            AiModelRouter::recordRateLimit(run.route.provider, QDateTime::currentMSecsSinceEpoch() + 30LL * 60 * 1000);
+            emit providerStatusChanged();
+        }
+        TimelineEvent errEv;
+        errEv.id = generateShortId(QStringLiteral("err"));
+        errEv.timestampMs = s->updatedMs;
+        errEv.kind = TimelineEventKind::Error;
+        errEv.provider = run.route.provider;
+        errEv.title = QStringLiteral("%1 failed").arg(cliLabel(run.route.provider));
+        errEv.body = !finalText.isEmpty() ? finalText : QStringLiteral("The CLI process exited with an error.");
+        appendEvent(*s, errEv);
+        s->state = SessionRunState::Error;
+        s->hasUnread = true;
+        persistSession(*s);
+        emit sessionUpdated(sessionId);
+        return;
+    }
+
+    // Append Assistant response card
+    if (!finalText.isEmpty()) {
+        TimelineEvent asstEv;
+        asstEv.id = generateShortId(QStringLiteral("as"));
+        asstEv.timestampMs = s->updatedMs;
+        asstEv.kind = TimelineEventKind::AssistantText;
+        asstEv.provider = run.route.provider;
+        asstEv.model = run.route.model;
+        asstEv.title = cliLabel(run.route.provider)
+            + (!run.route.model.isEmpty() ? QStringLiteral(" · %1").arg(run.route.model) : QString());
+        asstEv.body = finalText;
+        appendEvent(*s, asstEv);
+    }
+
+    // Record provider-neutral assistant turn
+    SessionTurn asstTurn;
+    asstTurn.id = generateShortId(QStringLiteral("t"));
+    asstTurn.timestampMs = s->updatedMs;
+    asstTurn.role = QStringLiteral("assistant");
+    asstTurn.provider = run.route.provider;
+    asstTurn.model = run.route.model;
+    asstTurn.text = finalText;
+    asstTurn.toolsSummary = run.toolsUsed;
+    asstTurn.filesTouched = run.filesTouched;
+    s->turns.append(asstTurn);
+    s->lastProvider = run.route.provider;
+    s->cliLastSyncedTurnIndex[run.route.provider] = s->turns.size();
+    s->estimatedContextTokens = ContextPacketBuilder::estimateContextTokens(*s);
+
+    // Collect git diff if in a repo, filtered to files actually modified during this run
+    WorkspaceDiffSummary diff;
+    if (WorktreeManager::isGitRepository(s->effectiveCwd())) {
+        const WorkspaceDiffSummary rawDiff = WorktreeManager::collectDiff(s->effectiveCwd());
+        diff.isGitRepo = rawDiff.isGitRepo;
+        for (const FileDiffEntry &fe : rawDiff.files) {
+            const QString sig = QStringLiteral("%1:%2:%3:%4").arg(fe.status).arg(fe.insertions).arg(fe.deletions).arg(fe.unifiedDiff.size());
+            const bool touchedByTool = run.filesTouched.contains(fe.path);
+            const bool changedSincePreRun = !run.preRunDirtyStatus.contains(fe.path) || run.preRunDirtyStatus.value(fe.path) != sig;
+            if (touchedByTool || changedSincePreRun) {
+                diff.files.append(fe);
+                diff.totalInsertions += fe.insertions;
+                diff.totalDeletions += fe.deletions;
+                if (!fe.unifiedDiff.isEmpty()) {
+                    diff.fullUnifiedDiff += fe.unifiedDiff + QStringLiteral("\n");
+                }
+                diff.diffStat += QStringLiteral("%1 | +%2 -%3\n").arg(fe.path).arg(fe.insertions).arg(fe.deletions);
+            }
+        }
+        diff.diffStat = diff.diffStat.trimmed();
+        if (diff.hasChanges()) {
+            TimelineEvent diffEv;
+            diffEv.id = generateShortId(QStringLiteral("df"));
+            diffEv.timestampMs = s->updatedMs;
+            diffEv.kind = TimelineEventKind::ChangesDiff;
+            diffEv.provider = run.route.provider;
+            diffEv.title = QStringLiteral("Changes · %1 files (+%2 −%3)")
+                               .arg(diff.files.size())
+                               .arg(diff.totalInsertions)
+                               .arg(diff.totalDeletions);
+            diffEv.body = diff.diffStat;
+            diffEv.detail = diff.fullUnifiedDiff;
+            QJsonArray filesArr;
+            for (const FileDiffEntry &fe : diff.files) {
+                QJsonObject fo;
+                fo["path"] = fe.path;
+                fo["status"] = fe.status;
+                fo["ins"] = fe.insertions;
+                fo["del"] = fe.deletions;
+                fo["diff"] = fe.unifiedDiff;
+                filesArr.append(fo);
+            }
+            diffEv.meta["files"] = filesArr;
+            appendEvent(*s, diffEv);
+        }
+    }
+
+    // Trigger automatic code review if enabled, files changed, and complexity meets threshold
+    const bool shouldReview = s->reviewEnabled
+        && diff.hasChanges()
+        && complexityRank(run.route.complexity) >= complexityRank(m_config.minReviewComplexity);
+
+    if (shouldReview) {
+        persistSession(*s);
+        runReviewNow(sessionId);
+        return;
+    }
+
+    if (s->verifyEnabled && diff.hasChanges()) {
+        persistSession(*s);
+        runVerifyNow(sessionId);
+        return;
+    }
+
+    if (s->verifyUiEnabled) {
+        persistSession(*s);
+        runUiVerifyNow(sessionId);
+        return;
+    }
+
+    s->state = SessionRunState::Completed;
+    s->hasUnread = true;
+    persistSession(*s);
+    emit sessionUpdated(sessionId);
+}
+
+void HarnessOrchestrator::stopSession(const QString &sessionId) {
+    if (!m_activeRuns.contains(sessionId)) return;
+    ActiveRun run = m_activeRuns.take(sessionId);
+    if (run.process) {
+        run.process->disconnect(this);
+        run.process->cancel();
+        run.process->deleteLater();
+    }
+    notifyRunningCount();
+    emit runFinished(sessionId);
+
+    if (auto *s = mutableSession(sessionId)) {
+        if (!run.textAccum.trimmed().isEmpty()) {
+            TimelineEvent partial;
+            partial.id = generateShortId(QStringLiteral("pt"));
+            partial.timestampMs = QDateTime::currentMSecsSinceEpoch();
+            partial.kind = TimelineEventKind::AssistantText;
+            partial.provider = run.route.provider;
+            partial.title = QStringLiteral("%1 (interrupted)").arg(cliLabel(run.route.provider));
+            partial.body = run.textAccum.trimmed();
+            appendEvent(*s, partial);
+        }
+        s->state = SessionRunState::Interrupted;
+        persistSession(*s);
+        emit sessionUpdated(sessionId);
+    }
+}
+
+void HarnessOrchestrator::continueInterrupted(const QString &sessionId) {
+    submitPrompt(sessionId, QStringLiteral("Continue from where you left off."));
+}
+
+void HarnessOrchestrator::runReviewNow(const QString &sessionId) {
+    auto *s = mutableSession(sessionId);
+    if (!s || isSessionRunning(sessionId)) return;
+    const auto hold = holdSession(sessionId);
+    if (!claimSession(sessionId)) return;
+
+    const WorkspaceDiffSummary diff = WorktreeManager::collectDiff(s->effectiveCwd());
+    if (!diff.hasChanges()) {
+        TimelineEvent ev;
+        ev.id = generateShortId(QStringLiteral("rv"));
+        ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+        ev.kind = TimelineEventKind::SystemNotice;
+        ev.title = QStringLiteral("Review skipped");
+        ev.body = QStringLiteral("No git changes detected to review.");
+        appendEvent(*s, ev);
+        s->state = SessionRunState::Completed;
+        persistSession(*s);
+        emit sessionUpdated(sessionId);
+        return;
+    }
+
+    const QList<CliAgent> installed = AiRunner::detectInstalledClis();
+    const CliAgent executor = s->lastProvider.value_or(CliAgent::Agy);
+    const auto reviewer = ComplexityClassifier::chooseReviewer(executor, m_config, installed);
+    if (!reviewer.has_value()) {
+        s->state = SessionRunState::Completed;
+        persistSession(*s);
+        emit sessionUpdated(sessionId);
+        return;
+    }
+
+    const RouterConfig rcfg = AiModelRouter::loadConfig();
+    const TierProfile revProfile = rcfg.tiers.value(m_config.reviewTier);
+
+    RouteProposal revRoute;
+    revRoute.provider = *reviewer;
+    revRoute.tier = m_config.reviewTier;
+    revRoute.model = (revProfile.cli == *reviewer) ? revProfile.cliModel : QString();
+    revRoute.effort = revProfile.effort;
+    revRoute.reason = QStringLiteral("Cross-provider code review over diff");
+
+    const QString objective = !s->pendingPrompt.isEmpty() ? s->pendingPrompt : s->title;
+    const QString reviewPrompt = buildDiffReviewPrompt(objective, diff);
+    startExecution(sessionId, revRoute, reviewPrompt, RunPhase::Review);
+}
+
+void HarnessOrchestrator::runAutoFix(const QString &sessionId) {
+    auto *s = mutableSession(sessionId);
+    if (!s || s->openReviewFindings.isEmpty() || isSessionRunning(sessionId)) return;
+    const auto hold = holdSession(sessionId);
+    if (!claimSession(sessionId)) return;
+    if (s->reviewFixCycle >= m_config.maxReviewFixCycles) {
+        TimelineEvent ev;
+        ev.id = generateShortId(QStringLiteral("fx"));
+        ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+        ev.kind = TimelineEventKind::SystemNotice;
+        ev.title = QStringLiteral("Auto-fix cycle limit reached (%1)").arg(m_config.maxReviewFixCycles);
+        ev.body = QStringLiteral("Review findings remain open. You can address them manually or send a follow-up prompt.");
+        appendEvent(*s, ev);
+        emit sessionUpdated(sessionId);
+        return;
+    }
+
+    ++s->reviewFixCycle;
+    const QString fixPrompt = QStringLiteral(
+        "Address the following code review findings carefully and verify your fixes:\n- %1")
+        .arg(s->openReviewFindings.join(QStringLiteral("\n- ")));
+    s->openReviewFindings.clear();
+
+    RouteProposal fixRoute = s->pendingProposal.value_or(RouteProposal{});
+    if (s->lastProvider.has_value()) fixRoute.provider = *s->lastProvider;
+    startExecution(sessionId, fixRoute, fixPrompt, RunPhase::Fix);
+}
+
+void HarnessOrchestrator::ignoreReviewFindings(const QString &sessionId) {
+    refreshFromDisk(sessionId);
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+    s->openReviewFindings.clear();
+    if (s->verifyEnabled) {
+        persistSession(*s);
+        runVerifyNow(sessionId);
+        return;
+    }
+    s->state = SessionRunState::Completed;
+    persistSession(*s);
+    emit sessionUpdated(sessionId);
+}
+
+void HarnessOrchestrator::runVerifyNow(const QString &sessionId) {
+    auto *s = mutableSession(sessionId);
+    if (!s || isSessionRunning(sessionId)) return;
+    const auto hold = holdSession(sessionId);
+    if (!claimSession(sessionId)) return;
+
+    const QString cwd = s->effectiveCwd();
+    const WorkspaceDiffSummary diff = WorktreeManager::collectDiff(cwd);
+    const QString objective = !s->pendingPrompt.isEmpty() ? s->pendingPrompt : s->title;
+
+    auto launchAiVerify = [this, hold = holdSession(sessionId), sessionId, diff, objective](const QString &buildCmd, int exitCode, const QString &buildOut) {
+        auto *sess = mutableSession(sessionId);
+        if (!sess || isSessionRunning(sessionId)) return;
+
+        const QList<CliAgent> installed = AiRunner::detectInstalledClis();
+        if (installed.isEmpty()) {
+            sess->state = SessionRunState::Completed;
+            persistSession(*sess);
+            emit sessionUpdated(sessionId);
+            return;
+        }
+
+        const RouterConfig rcfg = AiModelRouter::loadConfig();
+        const TierProfile verProfile = rcfg.tiers.value(m_config.verifyTier);
+        CliAgent verifier = installed.contains(verProfile.cli) && m_config.isProviderEnabled(verProfile.cli)
+            ? verProfile.cli
+            : resolveSummarizerCli().value_or(installed.first());
+
+        RouteProposal verRoute;
+        verRoute.provider = verifier;
+        verRoute.tier = m_config.verifyTier;
+        verRoute.model = (verProfile.cli == verifier) ? verProfile.cliModel : QString();
+        verRoute.effort = verProfile.effort;
+        verRoute.reason = QStringLiteral("Final output & requirement verification");
+
+        const QString prompt = buildVerifyPrompt(objective, diff, buildCmd, exitCode, buildOut);
+        startExecution(sessionId, verRoute, prompt, RunPhase::Verify);
+    };
+
+    const QString buildCmd = m_config.verifyRunBuildCommand
+        ? detectVerifyBuildCommand(cwd, m_config.verifyCustomCommand)
+        : QString();
+
+    if (buildCmd.isEmpty()) {
+        launchAiVerify(QString(), 0, QString());
+        return;
+    }
+
+    s->state = SessionRunState::Verifying;
+    emit sessionUpdated(sessionId);
+
+    auto *proc = new QProcess(this);
+    proc->setWorkingDirectory(cwd);
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, sessionId, proc, buildCmd, launchAiVerify](int exitCode, QProcess::ExitStatus) {
+                const QString out = QString::fromUtf8(proc->readAllStandardOutput() + proc->readAllStandardError());
+                proc->deleteLater();
+                if (auto *sess = mutableSession(sessionId)) {
+                    TimelineEvent bEv;
+                    bEv.id = generateShortId(QStringLiteral("bld"));
+                    bEv.timestampMs = QDateTime::currentMSecsSinceEpoch();
+                    bEv.kind = (exitCode == 0) ? TimelineEventKind::SystemNotice : TimelineEventKind::Error;
+                    bEv.title = (exitCode == 0)
+                        ? QStringLiteral("Local check passed (`%1`)").arg(buildCmd)
+                        : QStringLiteral("Local check failed (exit %1): `%2`").arg(exitCode).arg(buildCmd);
+                    bEv.body = out.right(3000);
+                    bEv.collapsed = (exitCode == 0);
+                    appendEvent(*sess, bEv);
+                }
+                launchAiVerify(buildCmd, exitCode, out);
+            });
+    proc->start(QStringLiteral("zsh"), {QStringLiteral("-c"), buildCmd});
+}
+
+void HarnessOrchestrator::runFixRemainingVerify(const QString &sessionId) {
+    auto *s = mutableSession(sessionId);
+    if (!s || s->openVerifyRemaining.isEmpty() || isSessionRunning(sessionId)) return;
+    const auto hold = holdSession(sessionId);
+    if (!claimSession(sessionId)) return;
+    const QString fixPrompt = QStringLiteral(
+        "Complete the remaining unverified items and ensure all build/test checks pass:\n- %1")
+        .arg(s->openVerifyRemaining.join(QStringLiteral("\n- ")));
+    s->openVerifyRemaining.clear();
+
+    RouteProposal fixRoute = s->pendingProposal.value_or(RouteProposal{});
+    if (s->lastProvider.has_value()) fixRoute.provider = *s->lastProvider;
+    startExecution(sessionId, fixRoute, fixPrompt, RunPhase::Fix);
+}
+
+void HarnessOrchestrator::runUiVerifyNow(const QString &sessionId) {
+    auto *s = mutableSession(sessionId);
+    if (!s || isSessionRunning(sessionId)) return;
+    const auto hold = holdSession(sessionId);
+    if (!claimSession(sessionId)) return;
+
+    const QString cwd = s->effectiveCwd().isEmpty() ? QDir::currentPath() : s->effectiveCwd();
+    const QString objective = !s->pendingPrompt.isEmpty() ? s->pendingPrompt : s->title;
+    const QString target = m_config.verifyUiTarget.isEmpty() ? QStringLiteral("auto") : m_config.verifyUiTarget;
+
+    const QString verifyOut = QDir(AiDataPaths::verifyDir()).filePath(s->id);
+    QString internalScreenshot;
+    // When the project being edited is this application itself, capture the Qt
+    // main window directly: exact app window, no full-desktop screenshot and no
+    // macOS Screen Recording permission needed for the app's own window.
+    const QString projectRoot = s->projectPath.isEmpty() ? cwd : s->projectPath;
+    const bool projectIsThisApp = QFileInfo(projectRoot).fileName().compare(
+        QCoreApplication::applicationName(), Qt::CaseInsensitive) == 0;
+    if (m_windowCapture && projectIsThisApp
+        && (target == QLatin1String("auto") || target == QLatin1String("desktop"))
+        && QDir().mkpath(verifyOut)) {
+        const QString candidate = QDir(verifyOut).filePath(s->id + QStringLiteral(".png"));
+        if (m_windowCapture(candidate)) internalScreenshot = candidate;
+    }
+
+    QString cmdProgram;
+    QStringList cmdArgs;
+    if (!m_config.verifyUiCustomCommand.trimmed().isEmpty()) {
+        cmdProgram = QStringLiteral("zsh");
+        cmdArgs = {QStringLiteral("-c"), m_config.verifyUiCustomCommand.trimmed()};
+    } else {
+        const QString script = findVerifyUiScript(cwd);
+        if (script.isEmpty()) {
+            TimelineEvent errEv;
+            errEv.id = generateShortId(QStringLiteral("vfu"));
+            errEv.timestampMs = QDateTime::currentMSecsSinceEpoch();
+            errEv.kind = TimelineEventKind::Error;
+            errEv.title = QStringLiteral("UI Verification script not found");
+            errEv.body = QStringLiteral("Could not locate verify_ui.py. Configure a custom UI verify script in Settings > AI > Review & Verify.");
+            appendEvent(*s, errEv);
+            s->state = SessionRunState::Completed;
+            persistSession(*s);
+            emit sessionUpdated(sessionId);
+            return;
+        }
+        cmdProgram = QStringLiteral("python3");
+        // Keep verification screenshots in the per-user data directory instead
+        // of writing <project>/.pluminate/ai/verify.
+        cmdArgs = {script, QStringLiteral("--project"), cwd, QStringLiteral("--target"), target,
+                   QStringLiteral("--stem"), s->id, QStringLiteral("--out-dir"), verifyOut};
+        if (!internalScreenshot.isEmpty()) {
+            cmdArgs << QStringLiteral("--screenshot") << internalScreenshot
+                    << QStringLiteral("--app") << QCoreApplication::applicationName();
+        }
+    }
+
+    s->state = SessionRunState::Verifying;
+    emit sessionUpdated(sessionId);
+
+    auto *proc = new QProcess(this);
+    proc->setWorkingDirectory(cwd);
+    connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
+            [this, hold = holdSession(sessionId), sessionId, proc, objective, target](int, QProcess::ExitStatus) {
+                const QByteArray rawOut = proc->readAllStandardOutput();
+                const QString rawErr = QString::fromUtf8(proc->readAllStandardError()).trimmed();
+                proc->deleteLater();
+
+                auto *sess = mutableSession(sessionId);
+                if (!sess) return;
+
+                const QJsonDocument doc = QJsonDocument::fromJson(rawOut);
+                const QJsonObject obj = doc.object();
+                const bool ok = obj.value("ok").toBool(false);
+                const QString shotPath = obj.value("screenshot").toString();
+                const QString resolvedTarget = obj.value("target").toString(target);
+                const QString appName = obj.value("app").toString().trimmed();
+                const QString targetLabel = (resolvedTarget == QLatin1String("desktop") && !appName.isEmpty())
+                    ? QStringLiteral("desktop · %1").arg(appName) : resolvedTarget;
+                QStringList geomIssues;
+                for (const QJsonValue &v : obj.value("geometryIssues").toArray()) {
+                    geomIssues.append(v.toString());
+                }
+
+                if (!ok || shotPath.isEmpty()) {
+                    TimelineEvent errEv;
+                    errEv.id = generateShortId(QStringLiteral("vfu"));
+                    errEv.timestampMs = QDateTime::currentMSecsSinceEpoch();
+                    errEv.kind = TimelineEventKind::Error;
+                    errEv.title = QStringLiteral("UI capture failed (%1)").arg(targetLabel);
+                    errEv.body = !obj.value("error").toString().isEmpty()
+                        ? obj.value("error").toString()
+                        : (!rawErr.isEmpty() ? rawErr : QString::fromUtf8(rawOut).trimmed());
+                    appendEvent(*sess, errEv);
+                    sess->state = SessionRunState::Completed;
+                    persistSession(*sess);
+                    emit sessionUpdated(sessionId);
+                    return;
+                }
+
+                const QList<CliAgent> installed = AiRunner::detectInstalledClis();
+                if (installed.isEmpty()) {
+                    sess->state = SessionRunState::Completed;
+                    persistSession(*sess);
+                    emit sessionUpdated(sessionId);
+                    return;
+                }
+
+                const RouterConfig rcfg = AiModelRouter::loadConfig();
+                const TierProfile verProfile = rcfg.tiers.value(m_config.verifyTier);
+                CliAgent verifier = installed.contains(verProfile.cli) && m_config.isProviderEnabled(verProfile.cli)
+                    ? verProfile.cli
+                    : installed.first();
+
+                RouteProposal uiRoute;
+                uiRoute.provider = verifier;
+                uiRoute.tier = m_config.verifyTier;
+                uiRoute.model = (verProfile.cli == verifier) ? verProfile.cliModel : QString();
+                // Visual UI QA needs at least Medium reasoning depth to catch subtle padding/alignment defects
+                uiRoute.effort = (verProfile.effort == ReasoningEffort::Low || verProfile.effort == ReasoningEffort::Default)
+                    ? ReasoningEffort::Medium
+                    : verProfile.effort;
+                uiRoute.reason = QStringLiteral("Visual UI inspection (%1)").arg(targetLabel);
+
+                const QString uiPrompt = buildUiVerifyPrompt(objective, targetLabel, shotPath, geomIssues);
+                startExecution(sessionId, uiRoute, uiPrompt, RunPhase::VerifyUi);
+                if (m_activeRuns.contains(sessionId)) {
+                    m_activeRuns[sessionId].verifyScreenshotPath = shotPath;
+                    m_activeRuns[sessionId].verifyTargetLabel = targetLabel;
+                }
+            });
+    proc->start(cmdProgram, cmdArgs);
+}
+
+void HarnessOrchestrator::compactNow(const QString &sessionId) {
+    startCompaction(sessionId, QString(), 0);
+}
+
+void HarnessOrchestrator::startCompaction(const QString &sessionId,
+                                          const QString &resumePromptAfter,
+                                          int resumeContextChars,
+                                          const QStringList &resumeAttachedPaths,
+                                          const QString &resumeScopedCommit) {
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+    const auto hold = holdSession(sessionId);
+    if (!claimSession(sessionId)) return;
+
+    const QString compactPrompt = ContextPacketBuilder::buildCompactionPrompt(*s, m_config.autoCompactKeepLastTurns);
+    if (compactPrompt.isEmpty()) {
+        if (!resumePromptAfter.isEmpty()) {
+            preSummarizeIfNeeded(sessionId, resumePromptAfter, resumeContextChars, resumeAttachedPaths, resumeScopedCommit);
+        }
+        return;
+    }
+
+    s->state = SessionRunState::Compacting;
+    emit sessionUpdated(sessionId);
+
+    auto finishCompact = [this, hold, sessionId, resumePromptAfter, resumeContextChars, resumeAttachedPaths, resumeScopedCommit](const QString &summaryText, std::optional<CliAgent>) {
+        auto *sess = mutableSession(sessionId);
+        if (!sess) return;
+        const QString effective = !summaryText.trimmed().isEmpty()
+            ? summaryText.trimmed()
+            : ContextPacketBuilder::buildLocalFallbackSummary(*sess, m_config.autoCompactKeepLastTurns);
+        ContextPacketBuilder::applyCompaction(*sess, effective, m_config.autoCompactKeepLastTurns);
+        sess->state = SessionRunState::Idle;
+        persistSession(*sess);
+        emit sessionUpdated(sessionId);
+
+        if (!resumePromptAfter.isEmpty()) {
+            preSummarizeIfNeeded(sessionId, resumePromptAfter, resumeContextChars, resumeAttachedPaths, resumeScopedCommit);
+        }
+    };
+
+    runCheapSummarization(s->effectiveCwd(), compactPrompt, finishCompact);
+}
+
+void HarnessOrchestrator::reinjectFullHistory(const QString &sessionId) {
+    refreshFromDisk(sessionId);
+    auto *s = mutableSession(sessionId);
+    if (!s) return;
+    ContextPacketBuilder::reinjectFullHistory(*s);
+    TimelineEvent ev;
+    ev.id = generateShortId(QStringLiteral("ri"));
+    ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+    ev.kind = TimelineEventKind::SystemNotice;
+    ev.title = QStringLiteral("Full history restored");
+    ev.body = QStringLiteral("All earlier turns will be included in the next context packet.");
+    appendEvent(*s, ev);
+    persistSession(*s);
+    emit sessionUpdated(sessionId);
+}
+
+bool HarnessOrchestrator::revertFile(const QString &sessionId, const QString &relPath, QString *errorOut) {
+    if (!m_locks.count(sessionId) && m_store.isSessionLocked(sessionId)) {
+        if (errorOut) *errorOut = QStringLiteral("The session is running in another process.");
+        return false;
+    }
+    refreshFromDisk(sessionId);
+    auto *s = mutableSession(sessionId);
+    if (!s) return false;
+    const bool ok = WorktreeManager::revertFile(s->effectiveCwd(), relPath, errorOut);
+    if (ok) {
+        TimelineEvent ev;
+        ev.id = generateShortId(QStringLiteral("rvt"));
+        ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+        ev.kind = TimelineEventKind::SystemNotice;
+        ev.title = QStringLiteral("Reverted %1").arg(relPath);
+        appendEvent(*s, ev);
+        persistSession(*s);
+        emit sessionUpdated(sessionId);
+    }
+    return ok;
+}
+
+bool HarnessOrchestrator::mergeWorktree(const QString &sessionId, QString *errorOut) {
+    if (!m_locks.count(sessionId) && m_store.isSessionLocked(sessionId)) {
+        if (errorOut) *errorOut = QStringLiteral("The session is running in another process.");
+        return false;
+    }
+    refreshFromDisk(sessionId);
+    auto *s = mutableSession(sessionId);
+    if (!s || s->worktreePath.isEmpty()) return false;
+    const bool ok = WorktreeManager::mergeWorktreeIntoProject(s->projectPath, s->worktreePath, s->worktreeBranch, errorOut);
+    if (ok) {
+        TimelineEvent ev;
+        ev.id = generateShortId(QStringLiteral("mg"));
+        ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+        ev.kind = TimelineEventKind::SystemNotice;
+        ev.title = QStringLiteral("Merged worktree %1 into main workspace").arg(s->worktreeBranch);
+        appendEvent(*s, ev);
+        persistSession(*s);
+        emit sessionUpdated(sessionId);
+    }
+    return ok;
+}
+
+bool HarnessOrchestrator::forgetWorktree(const QString &sessionId) {
+    refreshFromDisk(sessionId);
+    auto *s = mutableSession(sessionId);
+    if (!s || s->worktreePath.isEmpty()) return false;
+    const QString missing = s->worktreePath;
+    s->worktreePath.clear();
+    s->worktreeBranch.clear();
+
+    TimelineEvent ev;
+    ev.id = generateShortId(QStringLiteral("fwt"));
+    ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+    ev.kind = TimelineEventKind::SystemNotice;
+    ev.title = QStringLiteral("Worktree reference cleared");
+    ev.body = QStringLiteral("The worktree folder no longer exists: %1").arg(missing);
+    appendEvent(*s, ev);
+    persistSession(*s);
+    emit sessionUpdated(sessionId);
+    return true;
+}
+
+bool HarnessOrchestrator::removeWorktree(const QString &sessionId, QString *errorOut) {
+    if (!m_locks.count(sessionId) && m_store.isSessionLocked(sessionId)) {
+        if (errorOut) *errorOut = QStringLiteral("The session is running in another process.");
+        return false;
+    }
+    refreshFromDisk(sessionId);
+    auto *s = mutableSession(sessionId);
+    if (!s || s->worktreePath.isEmpty()) return false;
+    const QString branch = s->worktreeBranch;
+    const bool ok = WorktreeManager::removeWorktree(s->projectPath, s->worktreePath, errorOut);
+    if (ok) {
+        s->worktreePath.clear();
+        s->worktreeBranch.clear();
+        TimelineEvent ev;
+        ev.id = generateShortId(QStringLiteral("rmw"));
+        ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+        ev.kind = TimelineEventKind::SystemNotice;
+        ev.title = QStringLiteral("Removed worktree %1").arg(branch);
+        appendEvent(*s, ev);
+        persistSession(*s);
+        emit sessionUpdated(sessionId);
+    }
+    return ok;
+}
+
+void HarnessOrchestrator::appendEvent(HarnessSession &s, const TimelineEvent &ev) {
+    s.timeline.append(ev);
+    m_store.appendEventLog(s.id, ev);
+    emit timelineEventAdded(s.id, ev);
+}
+
+void HarnessOrchestrator::persistSession(const HarnessSession &s) {
+    // The panel creates a blank session at startup, before a project is known.
+    // Keeping that in memory is fine; writing it to the shared store would
+    // leave an orphaned "New Session" entry on every projectless launch.
+    if (m_projectPath.isEmpty() && s.projectPath.isEmpty()) return;
+    // Never replace what another process is writing, or wrote after this copy was read.
+    if (!m_locks.count(s.id)) {
+        if (m_store.isSessionLocked(s.id)) return;
+        const auto stored = m_store.loadSession(s.id);
+        if (stored && stored->updatedMs > s.updatedMs) return;
+    }
+    m_store.saveSession(s);
+}
+
+void HarnessOrchestrator::notifyRunningCount() {
+    emit runningCountChanged(m_activeRuns.size());
+}
+
+} // namespace AiAgent
