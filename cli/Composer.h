@@ -23,6 +23,13 @@ struct Command {
     const char *help;
 };
 
+// One line of a list to pick from.
+struct Choice {
+    QString label;
+    QString hint;
+    std::function<void()> run;
+};
+
 // Terminal cells a character takes.
 inline int cells(char32_t c) {
     if (c >= 0x1F300 && c <= 0x1FAFF) return 2; // emoji, which older width tables miss
@@ -128,6 +135,22 @@ public:
         m_question = question;
         m_quiet.start();
         refresh();
+    }
+
+    // A list in place of the box: arrows move, typing filters, Enter runs one, Esc leaves.
+    void pick(const QString &title, const QList<Choice> &choices, int current = 0) {
+        m_title = title;
+        m_choices = choices;
+        m_filter.clear();
+        m_at = qBound(0, current, qMax(0, int(choices.size()) - 1));
+        refresh();
+    }
+
+    bool closeList() {
+        if (m_choices.isEmpty()) return false;
+        m_choices.clear();
+        refresh();
+        return true;
     }
 
     void dismiss() {
@@ -237,7 +260,13 @@ private:
                     + paint(QStringLiteral(" │"), "2"),
                 width);
         };
-        if (!m_question.isEmpty()) {
+        if (!m_choices.isEmpty()) {
+            const QString title = fit(m_title + QStringLiteral(": "), inner - 1);
+            const QString filter = fit(m_filter, qMax(0, inner - widthOf(title) - 1), true);
+            frame.cursorRow = rows.size();
+            frame.cursorColumn = 2 + widthOf(title) + widthOf(filter);
+            boxed(title, "1", filter, nullptr);
+        } else if (!m_question.isEmpty()) {
             const QString question = fit(m_question, inner - 8);
             frame.cursorRow = rows.size();
             frame.cursorColumn = 2 + widthOf(question) + 7;
@@ -262,6 +291,24 @@ private:
             }
         }
         add(paint(QStringLiteral("╰") + rule + QStringLiteral("╯"), "2"), width);
+
+        if (!m_choices.isEmpty()) {
+            const QList<int> found = filtered();
+            const int shown = qBound(3, size().ws_row - 10, 10);
+            const int top = qBound(0, m_at - shown / 2, qMax(0, int(found.size()) - shown));
+            for (int i = top; i < top + shown && i < found.size(); ++i) {
+                const Choice &choice = m_choices[found[i]];
+                QString line = (i == m_at ? QStringLiteral("❯ ") : QStringLiteral("  ")) + sanitized(choice.label);
+                if (!choice.hint.isEmpty()) line += QStringLiteral("  ") + sanitized(choice.hint);
+                plain(line, i == m_at ? "36" : "0");
+            }
+            plain(found.isEmpty() ? QStringLiteral("  Nothing matches · Esc to leave")
+                                  : QStringLiteral("  %1 of %2 · ↑↓ move · type to filter · Enter select · Esc cancel")
+                                        .arg(m_at + 1).arg(found.size()),
+                  "2");
+            frame.text = rows.join(QLatin1Char('\n'));
+            return frame;
+        }
 
         const QList<Command> matches = m_question.isEmpty() ? menu() : QList<Command>();
         const int listed = qMin<int>(matches.size(), qMax(3, size().ws_row - 10));
@@ -317,6 +364,29 @@ private:
             if (QString::fromLatin1(command.name).startsWith(typed)) matches << command;
         }
         return matches;
+    }
+
+    // The choices holding every word of the filter.
+    QList<int> filtered() const {
+        const QStringList words = m_filter.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        QList<int> found;
+        for (int i = 0; i < m_choices.size(); ++i) {
+            const QString text = m_choices[i].label + QLatin1Char(' ') + m_choices[i].hint;
+            bool all = true;
+            for (const QString &word : words) all = all && text.contains(word, Qt::CaseInsensitive);
+            if (all) found << i;
+        }
+        return found;
+    }
+
+    void move(int step) { m_at = qBound(0, m_at + step, qMax(0, int(filtered().size()) - 1)); }
+
+    void choose() {
+        const QList<int> found = filtered();
+        if (m_at >= found.size()) return;
+        const auto run = m_choices[found[m_at]].run;
+        m_choices.clear();
+        if (run) run();
     }
 
     void read() {
@@ -380,7 +450,7 @@ private:
             return true;
         }
         m_bytes.remove(0, 2);
-        if (!m_question.isEmpty()) return true;
+        if (!m_question.isEmpty() || !m_choices.isEmpty()) return true;
         if (second == '\r' || second == '\n') insert(U'\n');
         else if (second == 'b') wordLeft();
         else if (second == 'f') wordRight();
@@ -389,6 +459,13 @@ private:
     }
 
     void key(const QByteArray &code) {
+        if (!m_choices.isEmpty()) {
+            if (code == "A") move(-1);
+            else if (code == "B") move(1);
+            else if (code == "5~") move(-10);
+            else if (code == "6~") move(10);
+            return;
+        }
         const QList<Command> matches = menu();
         if (code == "A") {
             if (!matches.isEmpty()) m_selected = qMax(0, m_selected - 1);
@@ -416,13 +493,19 @@ private:
     void loneEscape() {
         if (m_bytes != "\x1b") return;
         m_bytes.clear();
-        if (!m_question.isEmpty()) answer(false);
+        if (!m_choices.isEmpty()) m_choices.clear();
+        else if (!m_question.isEmpty()) answer(false);
         else if (!menu().isEmpty()) m_menuClosed = true;
         else if (onEscape) onEscape();
         refresh();
     }
 
     void typed(char32_t c) {
+        if (!m_choices.isEmpty()) {
+            m_filter += QString::fromUcs4(&c, 1);
+            m_at = 0;
+            return;
+        }
         if (!m_question.isEmpty()) {
             // Only after a pause: words still being typed must not answer the question.
             const bool settled = m_quiet.elapsed() > 500;
@@ -439,6 +522,16 @@ private:
     }
 
     void control(uchar c) {
+        if (!m_choices.isEmpty()) {
+            if (c == '\r') choose();
+            else if (c == 0x10) move(-1);
+            else if (c == 0x0e) move(1);
+            else if (c == 0x7f || c == 0x08) {
+                m_filter.chop(1);
+                m_at = 0;
+            }
+            return;
+        }
         if (!m_question.isEmpty()) {
             if (c == '\r' && m_quiet.elapsed() > 500) answer(true);
             return;
@@ -492,6 +585,11 @@ private:
     }
 
     void paste(const QString &pasted) {
+        if (!m_choices.isEmpty()) {
+            m_filter += sanitized(pasted).simplified();
+            m_at = 0;
+            return;
+        }
         QString text = pasted;
         text.replace(QLatin1String("\r\n"), QLatin1String("\n")).replace(QLatin1Char('\r'), QLatin1Char('\n'));
         text.replace(QLatin1Char('\t'), QLatin1String("    "));
@@ -589,6 +687,10 @@ private:
     int m_recalled = 0;
     int m_selected = 0;
     QString m_question;
+    QString m_title;
+    QString m_filter;
+    QList<Choice> m_choices;
+    int m_at = 0;
     QElapsedTimer m_quiet;
     QByteArray m_bytes;
     std::unique_ptr<QSocketNotifier> m_input;

@@ -12,6 +12,7 @@ FAKE_AGY = r'''#!/bin/sh
 say() { printf '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"%s"}}\n' "$1"; }
 echo '{"event":"init","conversation_id":"fake"}'
 case "$*" in
+models*) printf 'alpha-1\nbeta-2\n'; exit 0 ;;
 *'output ONLY the title'*) say "Fake Title" ;;
 *'codebase scout'*) sleep 1; say "file.txt" ;;
 *SLOW*) say 'still thinking'; sleep 60 ;;
@@ -156,6 +157,24 @@ def main():
     chat.expect(r"❯ /resume")
     chat.send("stat\r")
     chat.expect(r"session  starts with your next prompt")
+
+    # Lists: arrows, filtering and Esc.
+    chat.send("/effort\r")
+    chat.expect(r"│ Effort: +│\n╰─+╯\n❯ auto")
+    chat.send("\x1b[B\x1b[B\x1b[B\r")
+    chat.expect(r"effort high\n╭")
+    chat.send("/model\r", 1)  # --cli agy is already chosen
+    chat.expect(r"│ Model: ")
+    chat.send("bet")
+    chat.expect(r"│ Model: bet +│\n╰─+╯\n❯ beta-2  agy\n +1 of 1")
+    chat.send("\r")
+    chat.expect(r"model beta-2 · effort high\n╭")
+    chat.send("/cli\r")
+    chat.expect(r"❯ agy")
+    chat.send("\x1b")
+    chat.expect(r"│ > Ask anything")
+    chat.send("/model auto\r")
+    chat.send("/effort auto\r")
 
     # Typing carries on while the route is worked out; the question keeps the draft.
     chat.send("explain this\r", 0.2)

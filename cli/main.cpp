@@ -14,6 +14,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QRegularExpression>
 #include <QSet>
 #include <QSettings>
@@ -515,7 +516,27 @@ private:
         return QStringLiteral("%1d ago").arg(minutes / (60 * 24));
     }
 
+    void pickSession() {
+        QList<SessionSummary> mine;
+        for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) {
+            if (s.turnCount > 0 && canonical(s.projectPath) == m_req.dir) mine << s;
+        }
+        std::sort(mine.begin(), mine.end(),
+                  [](const SessionSummary &a, const SessionSummary &b) { return a.updatedMs > b.updatedMs; });
+        if (mine.isEmpty()) return err(QStringLiteral("No earlier sessions in this project."));
+        QList<Term::Choice> choices;
+        for (const SessionSummary &s : mine) {
+            const QString id = s.id;
+            choices << Term::Choice{s.title.left(50),
+                QStringLiteral("%1 turns · %2%3").arg(s.turnCount).arg(age(s.updatedMs),
+                    s.id == m_sid ? QStringLiteral(" · current") : QString()),
+                [this, id] { resumeCommand(id); }};
+        }
+        m_box.pick(QStringLiteral("Resume a session"), choices);
+    }
+
     void resumeCommand(const QString &arg) {
+        if (arg.isEmpty() && composer) return pickSession();
         if (arg.isEmpty()) {
             QList<SessionSummary> mine;
             for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) {
@@ -562,7 +583,56 @@ private:
         err(Term::paint(QStringLiteral("  ") + setup(), "2"));
     }
 
+    void pickAgent() {
+        QList<Term::Choice> choices{{QStringLiteral("auto"), QStringLiteral("let the harness choose"),
+                                     [this] { cliCommand(QStringLiteral("auto")); }}};
+        int current = 0;
+        for (const CliAgent cli : AiRunner::detectInstalledClis()) {
+            if (m_cli == cli) current = choices.size();
+            choices << Term::Choice{cliId(cli), cliLabel(cli), [this, cli] { cliCommand(cliId(cli)); }};
+        }
+        m_box.pick(QStringLiteral("Agent"), choices, current);
+    }
+
+    void useModel(std::optional<CliAgent> cli, const QString &model) {
+        m_cli = cli;
+        m_model = model;
+        overridesChanged();
+    }
+
+    // Every model of the chosen agent, or of all installed ones while the agent is "auto".
+    void pickModel() {
+        const QList<CliAgent> agents = m_cli ? QList<CliAgent>{*m_cli} : AiRunner::detectInstalledClis();
+        auto found = std::make_shared<QMap<int, QStringList>>();
+        err(Term::paint(QStringLiteral("  Listing models…"), "2"));
+        for (int i = 0; i < agents.size(); ++i) {
+            AiRunner::listModelsForCli(agents[i], this, [this, agents, found, i](const QStringList &models) {
+                found->insert(i, models);
+                if (found->size() < agents.size()) return;
+                // Too late to interrupt: a prompt has started a run meanwhile.
+                if (m_state != State::Idle || !composer) return;
+                QList<Term::Choice> choices{{QStringLiteral("auto"), QStringLiteral("let the harness choose the model"),
+                                             [this] { useModel(m_cli, QString()); }}};
+                int current = 0;
+                for (int a = 0; a < agents.size(); ++a) {
+                    const CliAgent cli = agents[a];
+                    const QStringList listed = found->value(a);
+                    if (listed.isEmpty()) {
+                        choices << Term::Choice{cliId(cli), QStringLiteral("its default model (it lists none)"),
+                                                [this, cli] { useModel(cli, QString()); }};
+                    }
+                    for (const QString &model : listed) {
+                        if (m_cli == cli && m_model == model) current = choices.size();
+                        choices << Term::Choice{model, cliId(cli), [this, cli, model] { useModel(cli, model); }};
+                    }
+                }
+                m_box.pick(QStringLiteral("Model"), choices, current);
+            });
+        }
+    }
+
     void cliCommand(const QString &arg) {
+        if (arg.isEmpty() && composer) return pickAgent();
         if (arg.isEmpty()) {
             QStringList installed;
             for (const CliAgent cli : AiRunner::detectInstalledClis()) installed << cliId(cli);
@@ -583,6 +653,10 @@ private:
 
     // True when the prompt comes back later, once the agent has listed its models.
     bool modelCommand(const QString &arg) {
+        if (arg.isEmpty() && composer) {
+            pickModel();
+            return false; // the box stays usable while the agents answer
+        }
         if (!arg.isEmpty() && arg != QLatin1String("auto") && !m_cli) {
             // Routing may pick any agent, and an id only means something to one of them.
             err(QStringLiteral("Choose an agent with /cli before naming a model."));
@@ -606,7 +680,19 @@ private:
         return true;
     }
 
+    void pickEffort() {
+        QList<Term::Choice> choices;
+        int current = 0;
+        for (const char *level : {"auto", "low", "medium", "high", "xhigh", "max"}) {
+            const QString name = QLatin1String(level);
+            if (m_effort && reasoningEffortString(*m_effort) == name) current = choices.size();
+            choices << Term::Choice{name, QString(), [this, name] { effortCommand(name); }};
+        }
+        m_box.pick(QStringLiteral("Effort"), choices, current);
+    }
+
     void effortCommand(const QString &arg) {
+        if (arg.isEmpty() && composer) return pickEffort();
         if (arg.isEmpty()) {
             err(QStringLiteral("  %1").arg(setup()));
             return;
@@ -698,6 +784,7 @@ private:
 
     void interrupted(int sig) {
         if (m_state == State::Idle) {
+            if (composer && sig == SIGINT && m_box.closeList()) return;
             if (composer && sig == SIGINT && !m_box.empty()) return m_box.setDraft(QString());
             m_input.cancel();
             endLine();
