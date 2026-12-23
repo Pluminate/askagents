@@ -138,6 +138,88 @@ def child_of_chat(chat):
     fail("the chat process was not found")
 
 
+def click(chat, label, row=None):
+    """Left-clicks the row showing label, answering the cursor question as a terminal would."""
+    rows = chat.screen.text().split("\n")
+    if row is None:
+        row = next((i for i, line in enumerate(rows) if label in line), None)
+    if row is None:
+        fail(f"no row to click for {label!r}:\n{chat.screen.text()}")
+    chat.raw_before = len(chat.raw)
+    chat.send(f"\x1b[<0;5;{row + 1}M\x1b[<0;5;{row + 1}m", 0.3)
+    if b"\x1b[6n" not in chat.raw[chat.raw_before:]:
+        fail("the click did not ask where the cursor is")
+    chat.send(f"\x1b[{chat.screen.r + 1};{chat.screen.c + 1}R")
+    return row
+
+
+def mouse_on(chat):
+    return chat.raw.rfind(b"\x1b[?1000h") > chat.raw.rfind(b"\x1b[?1000l")
+
+
+def options(work):
+    shutil.rmtree(work + "/sessions")
+    os.makedirs(work + "/sessions")
+    chat = Chat(work)
+    chat.expect(r"│ > Ask anything")
+    if mouse_on(chat):
+        fail("the mouse was taken with no list open")
+    before = sorted(os.listdir(work + "/sessions"))
+    chat.send("\x0f")  # Ctrl-O
+    chat.expect(r"Options for this session")
+    chat.expect(r"\[ \] SOLID")
+    if not mouse_on(chat):
+        fail("the list did not ask for the mouse")
+    row = click(chat, "Strict Scope")  # low enough that a centred list would scroll
+    chat.expect(r"❯ \[x\] Strict Scope")
+    click(chat, "Strict Scope", row)
+    chat.expect(r"❯ \[ \] Strict Scope")
+    chat.expect(r"\[ \] Plan Before Editing")
+    click(chat, "SOLID")
+    chat.expect(r"❯ \[x\] SOLID")
+    click(chat, "Always Add Unit Tests")
+    chat.expect(r"❯ \[x\] Always")
+    click(chat, "Always Add Unit Tests")
+    chat.expect(r"❯ \[ \] Always")
+    chat.expect(r"\[x\] SOLID")
+    click(chat, "Options for this session")  # not a row of the list
+    chat.expect(r"❯ \[ \] Always")
+    chat.send("verify")
+    chat.expect(r"1 of 2")
+    click(chat, "Verify UI")
+    chat.expect(r"❯ \[x\] Verify UI")
+    chat.send(" ")  # Space toggles back
+    chat.expect(r"❯ \[ \] Verify UI")
+    chat.send("\x1b[A ")
+    chat.expect(r"❯ \[x\] Verify Output")
+    chat.send("\x1b")
+    chat.expect(r"│ > Ask anything")
+    if mouse_on(chat):
+        fail("the mouse stayed taken after the list closed")
+    if sorted(os.listdir(work + "/sessions")) != before:
+        fail("choosing options added a session")
+
+    chat.send("hi\r", 0.2)
+    chat.expect(r"│ Run with AGY\?")
+    chat.pump(0.8)
+    chat.send("n")
+    chat.expect(r"│ > Ask anything")
+    saved = ""
+    for root, _, names in os.walk(work + "/sessions"):
+        for name in names:
+            if name.endswith(".json"):
+                saved += open(os.path.join(root, name)).read()
+    for pattern in (r'"verifyEnabled": ?true', r'"solid"'):
+        if not re.search(pattern, saved):
+            fail(f"the session did not keep {pattern}:\n{saved}")
+    chat.send("\x0f")
+    chat.expect(r"\[x\] SOLID")
+    os.kill(child_of_chat(chat), signal.SIGTERM)  # leaving with the list still open
+    chat.leave(data="")
+    if mouse_on(chat):
+        fail("the mouse stayed taken after leaving")
+
+
 def main():
     work = tempfile.mkdtemp()
     for name in ("home", "bin", "proj", "sessions", "settings/Pluminate"):
@@ -220,6 +302,8 @@ def main():
     if re.search(r"Working with AGY…[^\n]*\n╭", chat.screen.text()):
         fail("the working line stayed after Esc")
     chat.leave()
+
+    options(work)
 
     chat = Chat(work, cols=100)
     chat.expect(r"│ > Ask anything")

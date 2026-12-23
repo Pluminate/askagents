@@ -10,11 +10,13 @@ pluminate-harness -p "explain this repo"           # one task, then exit (also: 
 pluminate-harness sessions                         # --all for every project
 ```
 
-In chat, `/resume`, `/new`, `/clear`, `/cli`, `/model`, `/effort`, `/status` and `/exit` are available
+In chat, `/resume`, `/new`, `/clear`, `/cli`, `/model`, `/effort`, `/status`, `/options` and `/exit` are available
 (`/help` lists them). On a terminal, chat keeps an input box at the bottom: you can type while an agent
 works (Enter queues the message), Ctrl-J or Alt-Enter adds a line, ↑↓ recalls earlier prompts, Tab
-completes a command, and Esc or Ctrl-C stops a run. `/model`, `/cli`,
-`/effort` and `/resume` open a list: ↑↓ to move, type to filter, Enter to select. Replies are formatted; piped output stays plain. `NO_COLOR` turns colours off.
+completes a command, and Esc or Ctrl-C stops a run. `/options` (or Ctrl-O) switches review, verify, worktree, auto-compact and the
+instruction presets for the session: click a box, or press Space on it. `/model`, `/cli`,
+`/effort`, `/resume` and `/options` open a list: ↑↓ to move, type to filter, Enter to select. The mouse also works in these lists, and only there, so selecting and scrolling stay
+the terminal's own. Without the box, `/options <id> on|off` does the same. Replies are formatted; piped output stays plain. `NO_COLOR` turns colours off.
 
 `-C` picks the project; `--cli`, `--model`, `--effort`, `--review` and `--verify` apply to the sessions used.
 

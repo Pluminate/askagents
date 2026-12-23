@@ -3,6 +3,7 @@
 
 #include "harness/HarnessOrchestrator.h"
 #include "harness/HarnessSessionStore.h"
+#include "harness/InstructionComposer.h"
 #include "Composer.h"
 #include "Term.h"
 
@@ -61,6 +62,7 @@ const QList<Term::Command> chatCommands = {
     {"model", "[id|auto]", "show or choose the model"},
     {"effort", "[level|auto]", "low, medium, high, xhigh or max"},
     {"status", "", "what this session is using"},
+    {"options", "[id on|off]", "turn review, verify and more on or off"},
     {"help", "", "commands and keys"},
     {"exit", "", "leave (also Ctrl-D)"},
 };
@@ -307,6 +309,9 @@ private:
             if (m_state != State::Idle) interrupted(SIGINT);
         };
         m_box.onEof = [this] { quit(m_lastCode); };
+        m_box.onOptions = [this] {
+            if (m_state == State::Idle) pickOptions();
+        };
         m_box.busy = [this] { return m_state != State::Idle; };
         m_box.partial = [this] { return m_markdown.pending(); };
         m_box.queued = [this] { return m_queue; };
@@ -314,7 +319,7 @@ private:
             const QString what = working();
             return what.isEmpty() ? what : what + QStringLiteral("  %1s · Esc to stop").arg(m_turn.elapsed() / 1000);
         };
-        m_box.footer = [this] { return setup() + QStringLiteral("  ·  / commands · Ctrl-J new line"); };
+        m_box.footer = [this] { return setup() + QStringLiteral("  ·  / commands · Ctrl-O options"); };
         m_box.start();
         if (!m_box.active()) return m_input.start();
         composer = &m_box;
@@ -375,6 +380,7 @@ private:
         m_model = s->manualModel;
         m_effort = s->manualEffort;
         m_overridden = false;
+        m_options.clear();
     }
 
     void use(const QString &id) {
@@ -384,6 +390,9 @@ private:
         }
         if (m_req.review) m_orch->setSessionReviewEnabled(id, true);
         if (m_req.verify) m_orch->setSessionVerifyEnabled(id, true);
+        // Chosen before there was a session; after the two above, so switching one off holds.
+        for (auto it = m_options.cbegin(); it != m_options.cend(); ++it) applyOption(id, it.key(), it.value());
+        m_options.clear();
         if (m_req.json) json(QStringLiteral("session"), {{QStringLiteral("id"), id}});
     }
 
@@ -453,6 +462,8 @@ private:
             if (composer) m_box.clearScreen();
             else if (m_interactive) std::fputs("\x1b[2J\x1b[H", stderr);
             header();
+        } else if (name == QLatin1String("options")) {
+            optionsCommand(arg);
         } else if (name == QLatin1String("status")) {
             status();
         } else if (name == QLatin1String("resume") || name == QLatin1String("sessions")) {
@@ -476,6 +487,7 @@ private:
         }
         if (composer) {
             err(Term::paint(QStringLiteral("  Enter sends · Ctrl-J or Alt-Enter new line · ↑↓ history · Tab completes\n"
+                                           "  Ctrl-O options, which you can click\n"
                                            "  Esc or Ctrl-C stops a run · Ctrl-C clears the box · Ctrl-D leaves"), "2"));
         }
     }
@@ -706,6 +718,84 @@ private:
             return;
         }
         overridesChanged();
+    }
+
+    struct Option {
+        QString id;
+        QString label;
+    };
+
+    // The instruction presets, review and verify among them, and auto-compact.
+    QList<Option> options() const {
+        QList<Option> all;
+        for (const InstructionPreset &p : InstructionComposer::allPresets(m_orch->config())) all << Option{p.id, p.label};
+        all << Option{QStringLiteral("autocompact"), QStringLiteral("Auto-compact the context")};
+        return all;
+    }
+
+    bool optionOn(const QString &id) const {
+        if (const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid)) {
+            if (id == QLatin1String("autocompact")) return s->autoCompactEnabled;
+            if (id == QLatin1String("review")) return s->reviewEnabled;
+            if (id == QLatin1String("verify")) return s->verifyEnabled;
+            if (id == QLatin1String("verify_ui")) return s->verifyUiEnabled;
+            if (id == QLatin1String("worktree")) return s->worktreeEnabled;
+            return s->activePresetIds.contains(id);
+        }
+        // What the next session will start with.
+        if (m_options.contains(id)) return m_options.value(id);
+        const HarnessConfig cfg = m_orch->config();
+        const bool listed = cfg.enabledPresetIds.contains(id);
+        if (id == QLatin1String("autocompact")) return cfg.autoCompactEnabled;
+        if (id == QLatin1String("review")) return listed || cfg.reviewEnabledByDefault || m_req.review;
+        if (id == QLatin1String("verify")) return listed || cfg.verifyEnabledByDefault || m_req.verify;
+        if (id == QLatin1String("verify_ui")) return listed || cfg.verifyUiEnabledByDefault;
+        return listed;
+    }
+
+    void applyOption(const QString &sessionId, const QString &id, bool on) {
+        if (id == QLatin1String("autocompact")) m_orch->setSessionAutoCompactEnabled(sessionId, on);
+        else m_orch->setSessionPresetActive(sessionId, id, on);
+    }
+
+    // Before the first prompt the choice is only remembered, so leaving still leaves no session.
+    void setOption(const QString &id, bool on) {
+        if (m_sid.isEmpty()) m_options.insert(id, on);
+        else applyOption(m_sid, id, on);
+    }
+
+    void pickOptions() {
+        const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
+        QList<Term::Choice> choices;
+        for (const Option &option : options()) {
+            const QString id = option.id;
+            QString hint = id;
+            if (id == QLatin1String("worktree") && s && !s->worktreePath.isEmpty()) hint += QStringLiteral(" · already made, stays in use");
+            choices << Term::Choice{option.label, hint, [this, id] { setOption(id, !optionOn(id)); },
+                                    [this, id] { return optionOn(id); }};
+        }
+        m_box.pick(QStringLiteral("Options for this session"), choices);
+    }
+
+    void optionsCommand(const QString &arg) {
+        if (arg.isEmpty() && composer) return pickOptions();
+        if (arg.isEmpty()) {
+            for (const Option &option : options()) {
+                err(QStringLiteral("  [%1] %2 %3").arg(optionOn(option.id) ? QStringLiteral("x") : QStringLiteral(" "),
+                        Term::sanitized(option.id).leftJustified(18), Term::sanitized(option.label)));
+            }
+            return;
+        }
+        const QString id = arg.section(QLatin1Char(' '), 0, 0);
+        const QString state = arg.section(QLatin1Char(' '), 1).trimmed();
+        const QList<Option> all = options();
+        const bool known = std::any_of(all.begin(), all.end(), [&id](const Option &o) { return o.id == id; });
+        if (!known || (state != QLatin1String("on") && state != QLatin1String("off"))) {
+            err(QStringLiteral("Use /options <id> on|off; /options lists the ids."));
+            return;
+        }
+        setOption(id, state == QLatin1String("on"));
+        err(QStringLiteral("  %1 %2").arg(id, state));
     }
 
     // What to do once nothing is running.
@@ -961,6 +1051,7 @@ private:
     std::optional<ReasoningEffort> m_effort;
     bool m_overridden = false; // a command changed the three above
     QStringList m_listed;      // what /resume last showed, by number
+    QMap<QString, bool> m_options; // chosen before the session exists
     QSet<QString> m_existing;
     QSet<QString> m_mine; // sessions this process created
     QString m_sid;

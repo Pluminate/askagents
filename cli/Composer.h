@@ -28,6 +28,7 @@ struct Choice {
     QString label;
     QString hint;
     std::function<void()> run;
+    std::function<bool()> checked; // set for a checkbox: picking it toggles and the list stays open
 };
 
 // Terminal cells a character takes.
@@ -62,6 +63,7 @@ public:
     std::function<void(bool)> onAnswer;    // to ask()
     std::function<void()> onEscape;        // Esc with nothing else to dismiss
     std::function<void()> onEof;           // Ctrl-D on an empty box
+    std::function<void()> onOptions;       // Ctrl-O
     std::function<QString()> activity;     // the working line; empty hides it
     std::function<QString()> partial;      // the reply line still being written
     std::function<QString()> footer;
@@ -143,6 +145,7 @@ public:
         m_choices = choices;
         m_filter.clear();
         m_at = qBound(0, current, qMax(0, int(choices.size()) - 1));
+        m_top = 0;
         refresh();
     }
 
@@ -175,11 +178,16 @@ private:
         QList<int> widths;    // cells used by each row
         int cursorRow = 0;
         int cursorColumn = 0;
+        int firstChoiceRow = 0; // where the list's rows are, for the mouse
+        int firstChoice = 0;    // which of the filtered choices the first of them shows
+        int choiceRows = 0;
     };
 
     static void restore() {
         if (!s_raw) return;
         s_raw = false;
+        if (s_mouse) std::fputs("\x1b[?1000l\x1b[?1006l", stderr);
+        s_mouse = false;
         std::fputs("\x1b[?2004l\x1b[?25h", stderr);
         std::fflush(stderr);
         ::tcsetattr(STDIN_FILENO, TCSANOW, &s_saved);
@@ -213,12 +221,19 @@ private:
 
     QString place(const Frame &frame) {
         m_shown = frame;
+        m_top = frame.firstChoice;
         m_columns = columns();
         QString out = frame.text;
         const int up = frame.widths.size() - 1 - frame.cursorRow;
         if (up > 0) out += QStringLiteral("\x1b[%1A").arg(up);
         out += QLatin1Char('\r');
         if (frame.cursorColumn > 0) out += QStringLiteral("\x1b[%1C").arg(frame.cursorColumn);
+        // Clicks are only asked for while a list is open: otherwise the terminal keeps its own
+        // selecting and scrolling.
+        if (const bool mouse = !m_choices.isEmpty(); mouse != s_mouse) {
+            s_mouse = mouse;
+            out += mouse ? QStringLiteral("\x1b[?1000h\x1b[?1006h") : QStringLiteral("\x1b[?1000l\x1b[?1006l");
+        }
         return out;
     }
 
@@ -295,17 +310,22 @@ private:
         if (!m_choices.isEmpty()) {
             const QList<int> found = filtered();
             const int shown = qBound(3, size().ws_row - 10, 10);
-            const int top = qBound(0, m_at - shown / 2, qMax(0, int(found.size()) - shown));
+            // Scrolls only when the selection leaves the window, so a click never moves the rows.
+            const int top = qBound(0, qBound(m_at - shown + 1, m_top, m_at), qMax(0, int(found.size()) - shown));
+            frame.firstChoiceRow = rows.size();
+            frame.firstChoice = top;
             for (int i = top; i < top + shown && i < found.size(); ++i) {
                 const Choice &choice = m_choices[found[i]];
-                QString line = (i == m_at ? QStringLiteral("❯ ") : QStringLiteral("  ")) + sanitized(choice.label);
+                QString line = i == m_at ? QStringLiteral("❯ ") : QStringLiteral("  ");
+                if (choice.checked) line += choice.checked() ? QStringLiteral("[x] ") : QStringLiteral("[ ] ");
+                line += sanitized(choice.label);
                 if (!choice.hint.isEmpty()) line += QStringLiteral("  ") + sanitized(choice.hint);
                 plain(line, i == m_at ? "36" : "0");
+                ++frame.choiceRows;
             }
-            plain(found.isEmpty() ? QStringLiteral("  Nothing matches · Esc to leave")
-                                  : QStringLiteral("  %1 of %2 · ↑↓ move · type to filter · Enter select · Esc cancel")
-                                        .arg(m_at + 1).arg(found.size()),
-                  "2");
+            const QString keys = checklist() ? QStringLiteral("  %1 of %2 · ↑↓ move · click or Space toggles · type to filter · Esc done")
+                                             : QStringLiteral("  %1 of %2 · ↑↓ move · type to filter · Enter select · Esc cancel");
+            plain(found.isEmpty() ? QStringLiteral("  Nothing matches · Esc to leave") : keys.arg(m_at + 1).arg(found.size()), "2");
             frame.text = rows.join(QLatin1Char('\n'));
             return frame;
         }
@@ -385,8 +405,35 @@ private:
         const QList<int> found = filtered();
         if (m_at >= found.size()) return;
         const auto run = m_choices[found[m_at]].run;
-        m_choices.clear();
+        if (!m_choices[found[m_at]].checked) m_choices.clear();
         if (run) run();
+    }
+
+    bool checklist() const { return !m_choices.isEmpty() && m_choices.first().checked != nullptr; }
+
+    // "<button;column;rowM" for a press, ending in "m" for a release.
+    void mouse(const QByteArray &code) {
+        const QList<QByteArray> fields = code.mid(1, code.size() - 2).split(';');
+        if (m_choices.isEmpty() || !code.endsWith('M') || fields.size() != 3) return;
+        const int button = fields[0].toInt();
+        if (button == 64) move(-1); // the wheel
+        else if (button == 65) move(1);
+        else if (button == 0) {
+            // Rows are counted from the top of the screen and the region does not know where it is,
+            // so the click waits until the terminal says which row the cursor is on.
+            m_click = fields[2].toInt();
+            write(QStringLiteral("\x1b[6n"));
+        }
+    }
+
+    // "row;columnR", the answer to that question.
+    void clicked(const QByteArray &code) {
+        const int cursorRow = code.left(code.indexOf(';')).toInt();
+        const int row = m_click - (cursorRow - m_shown.cursorRow) - m_shown.firstChoiceRow;
+        m_click = 0;
+        if (m_choices.isEmpty() || row < 0 || row >= m_shown.choiceRows) return;
+        m_at = m_shown.firstChoice + row;
+        choose();
     }
 
     void read() {
@@ -446,6 +493,8 @@ private:
             const QByteArray code = m_bytes.mid(2, end - 1);
             m_bytes.remove(0, end + 1);
             if (code == "200~") m_pasting = true;
+            else if (code.startsWith('<')) mouse(code);
+            else if (m_click && code.endsWith('R')) clicked(code);
             else if (m_question.isEmpty()) key(code);
             return true;
         }
@@ -501,6 +550,7 @@ private:
     }
 
     void typed(char32_t c) {
+        if (checklist() && c == U' ') return choose();
         if (!m_choices.isEmpty()) {
             m_filter += QString::fromUcs4(&c, 1);
             m_at = 0;
@@ -561,6 +611,9 @@ private:
             break;
         case 0x17: deleteWord(); break;
         case 0x0c: clearScreen(); break;
+        case 0x0f:
+            if (onOptions) onOptions();
+            break;
         case 0x04:
             if (m_text.isEmpty()) {
                 if (!(busy && busy()) && onEof) onEof();
@@ -676,6 +729,7 @@ private:
 
     static inline termios s_saved{};
     static inline bool s_raw = false;
+    static inline bool s_mouse = false;
 
     bool m_active = false;
     bool m_pasting = false;
@@ -691,6 +745,8 @@ private:
     QString m_filter;
     QList<Choice> m_choices;
     int m_at = 0;
+    int m_top = 0;   // the first choice on show
+    int m_click = 0; // the screen row of a click not yet placed
     QElapsedTimer m_quiet;
     QByteArray m_bytes;
     std::unique_ptr<QSocketNotifier> m_input;

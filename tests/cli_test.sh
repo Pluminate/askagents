@@ -177,4 +177,13 @@ grep -q "agent AGY · model m1 · effort high" "$work/err" || fail "overrides we
 printf '/model opus\n' | "$coder" -C "$work/proj" --yes > /dev/null 2>"$work/err"
 grep -q "Choose an agent with /cli" "$work/err" || fail "a model was accepted without an agent"
 
+# Options without the input box: listed, set before the first prompt, kept by the session.
+rm "$work"/sessions/*.json
+printf '/options review on\n/options review off\n/options solid on\n/options nope on\n/options\nhi\n' \
+    | "$coder" -C "$work/proj" --review --cli agy --yes > /dev/null 2>"$work/err" || fail "/options: $(cat "$work/err")"
+grep -q "\[x\] solid" "$work/err" || fail "an option was not switched on: $(cat "$work/err")"
+grep -q "\[ \] review" "$work/err" || fail "--review could not be switched off: $(cat "$work/err")"
+grep -q "Use /options <id> on|off" "$work/err" || fail "a wrong option was accepted"
+grep -Eq '"reviewEnabled": ?false' "$work"/sessions/*.json || fail "the session still reviews"
+
 echo "PASS"
