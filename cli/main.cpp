@@ -297,8 +297,26 @@ private:
             return Busy;
         }
         m_orch->openSession(id);
+        load(id);
+        // Options given on the command line go on top of what the session had.
+        if (m_req.cli) {
+            if (m_cli != m_req.cli) m_model.clear(); // model ids belong to one agent
+            m_cli = m_req.cli;
+        }
+        if (!m_req.model.isEmpty()) m_model = m_req.model;
+        if (m_req.effort) m_effort = m_req.effort;
         use(id);
         return Ok;
+    }
+
+    // Takes over an earlier session's own agent, model and effort.
+    void load(const QString &id) {
+        const HarnessSession *s = m_orch->session(id);
+        if (!s) return;
+        m_cli = s->manualProvider;
+        m_model = s->manualModel;
+        m_effort = s->manualEffort;
+        m_overridden = false;
     }
 
     void use(const QString &id) {
@@ -463,8 +481,10 @@ private:
             err(QStringLiteral("That session is running in another process."));
         } else {
             m_orch->openSession(id);
+            load(id);
             use(id);
             err(Term::paint(QStringLiteral("Resumed: ") + Term::sanitized(stored->title), "1"));
+            err(Term::paint(QStringLiteral("  ") + setup(), "2"));
             // The last exchange, as a reminder of where things stand.
             for (const SessionTurn &turn : stored->turns.mid(qMax(0, stored->turns.size() - 2))) {
                 const QString first = Term::sanitized(turn.text.trimmed()).section(QLatin1Char('\n'), 0, 0).left(100);
@@ -500,6 +520,11 @@ private:
 
     // True when the prompt comes back later, once the agent has listed its models.
     bool modelCommand(const QString &arg) {
+        if (!arg.isEmpty() && arg != QLatin1String("auto") && !m_cli) {
+            // Routing may pick any agent, and an id only means something to one of them.
+            err(QStringLiteral("Choose an agent with /cli before naming a model."));
+            return false;
+        }
         if (!arg.isEmpty()) {
             m_model = arg == QLatin1String("auto") ? QString() : arg;
             overridesChanged();
@@ -578,6 +603,8 @@ private:
 
     void finishTurn(int code) {
         m_spinner.stop();
+        endLine();
+        m_markdown.reset();
         m_state = State::Idle;
         m_lastCode = code;
         if (m_req.chat) next();
@@ -590,6 +617,7 @@ private:
     }
 
     void answer(const QString &text) {
+        m_spinner.restart(); // the wait for an answer is not working time
         const QString reply = text.trimmed().toLower();
         m_state = State::Running;
         if (reply.isEmpty() || reply.startsWith(QLatin1Char('y'))) {
@@ -659,7 +687,7 @@ private:
     }
 
     void endLine() {
-        const QString rest = m_markdown.finish();
+        const QString rest = m_markdown.flush();
         if (!rest.isEmpty()) out(rest);
         if (m_midLine) out(QStringLiteral("\n"));
         m_midLine = false;

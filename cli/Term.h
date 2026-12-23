@@ -11,6 +11,7 @@
 
 #include <cstdio>
 #include <functional>
+#include <sys/ioctl.h>
 #include <unistd.h>
 
 namespace Term {
@@ -28,6 +29,10 @@ inline QString paint(const QString &text, const char *code, int fd = STDERR_FILE
 
 // Agents echo file contents and command output; their escape codes must not drive the terminal.
 inline QString sanitized(QString text) {
+    // Whole colour and title sequences first, so their tails do not stay behind as text.
+    static const QRegularExpression sequence(
+        QStringLiteral("\\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\\x07\\x1b]*(?:\\x07|\\x1b\\\\))"));
+    text.remove(sequence);
     static const QRegularExpression control(QStringLiteral("[\\x00-\\x08\\x0b-\\x1f\\x7f-\\x9f]"));
     return text.remove(control);
 }
@@ -53,6 +58,8 @@ public:
         clear();
     }
 
+    void restart() { m_elapsed.restart(); }
+
     static void clear() {
         if (!s_shown) return;
         std::fputs("\r\x1b[2K", stderr);
@@ -67,8 +74,13 @@ private:
             return;
         }
         static const char *frames[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
-        const QString line = paint(QString::fromUtf8(frames[m_frame++ % 10]), "36") + QLatin1Char(' ') + label
-            + paint(QStringLiteral("  %1s · Ctrl-C to stop").arg(m_elapsed.elapsed() / 1000), "2");
+        // A line that wraps cannot be cleared again, so it is cut to the terminal's width.
+        struct winsize size {};
+        const int columns = ::ioctl(STDERR_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col ? size.ws_col : 80;
+        const QString tail = QStringLiteral("  %1s · Ctrl-C to stop").arg(m_elapsed.elapsed() / 1000);
+        const QString shown = label.left(qMax(0, columns - 3));
+        const QString line = paint(QString::fromUtf8(frames[m_frame++ % 10]), "36") + QLatin1Char(' ') + shown
+            + (shown.size() + tail.size() + 3 <= columns ? paint(tail, "2") : QString());
         std::fputs(("\r\x1b[2K" + line).toUtf8().constData(), stderr);
         std::fflush(stderr);
         s_shown = true;
@@ -94,12 +106,14 @@ public:
         return ready;
     }
 
-    QString finish() {
+    // Ends an unfinished line. An open code block stays open: events can arrive inside one.
+    QString flush() {
         const QString rest = m_pending.isEmpty() ? QString() : line(m_pending) + QLatin1Char('\n');
         m_pending.clear();
-        m_inCode = false;
         return rest;
     }
+
+    void reset() { m_inCode = false; }
 
 private:
     static QString color(const QString &text, const char *code) { return paint(text, code, STDOUT_FILENO); }
@@ -123,15 +137,23 @@ private:
         return inlined(text);
     }
 
-    // `code` and **bold**; markers inside code are left alone.
+    // `code`, **bold** and [links](url); markers inside code are left alone.
     static QString inlined(const QString &text) {
-        static const QRegularExpression span(QStringLiteral("`([^`]+)`|\\*\\*([^*]+)\\*\\*"));
+        static const QRegularExpression span(QStringLiteral("`([^`]+)`|\\*\\*([^*]+)\\*\\*|\\[([^\\]]+)\\]\\(([^)\\s]+)\\)"));
         QString result;
         qsizetype at = 0;
         for (auto it = span.globalMatch(text); it.hasNext();) {
             const auto m = it.next();
             result += text.mid(at, m.capturedStart() - at);
-            result += m.capturedStart(1) >= 0 ? color(m.captured(1), "33") : color(m.captured(2), "1");
+            if (m.capturedStart(1) >= 0) {
+                result += color(m.captured(1), "33");
+            } else if (m.capturedStart(2) >= 0) {
+                result += color(m.captured(2), "1");
+            } else {
+                // A local file's address only repeats its name; a web address is worth keeping.
+                result += color(m.captured(3), "4");
+                if (m.captured(4).startsWith(QLatin1String("http"))) result += color(QStringLiteral(" (%1)").arg(m.captured(4)), "2");
+            }
             at = m.capturedEnd();
         }
         return result + text.mid(at);

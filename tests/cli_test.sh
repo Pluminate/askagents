@@ -169,4 +169,12 @@ grep -q "Resumed: " "$work/err" || fail "did not resume: $(cat "$work/err")"
 reply=$(printf '/tmp/x is a path\n' | "$coder" -C "$work/proj" --cli agy --yes 2>/dev/null)
 [ "$reply" = "fake reply" ] || fail "a path was taken for a command"
 
+# A resumed session keeps its own agent and effort, also when the model is changed.
+rm "$work"/sessions/*.json
+printf '/cli agy\n/effort high\nhi\n' | "$coder" -C "$work/proj" --yes > /dev/null 2>&1 || fail "could not save the overrides"
+printf '/status\n/resume\n/resume 1\n/model m1\n/status\n' | "$coder" -C "$work/proj" --yes > /dev/null 2>"$work/err" || fail "resume overrides"
+grep -q "agent AGY · model m1 · effort high" "$work/err" || fail "overrides were lost: $(cat "$work/err")"
+printf '/model opus\n' | "$coder" -C "$work/proj" --yes > /dev/null 2>"$work/err"
+grep -q "Choose an agent with /cli" "$work/err" || fail "a model was accepted without an agent"
+
 echo "PASS"
