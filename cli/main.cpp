@@ -656,7 +656,7 @@ private:
             err(Term::paint(QStringLiteral("  Enter sends · Shift-Enter, Alt-Enter or Ctrl-J new line · Cmd-←/→ line start/end · ↑↓ history · Tab completes\n"
                                            "  Ctrl-V attaches the image on the clipboard; pasting or dropping image files attaches them\n"
                                            "%2"
-                                           "  A middle click in the right pane scrolls it with the pointer until the next click\n"
+                                           "  A middle click in either pane or the conversation scrolls it with the pointer until the next click\n"
                                            "  Ctrl-O options, which you can click\n"
                                            "  The wheel or Shift-PgUp and Shift-PgDn scroll · dragging, a double or a triple click selects, and %1 copies that\n"
                                            "  Esc or Ctrl-C stops a run · Ctrl-C clears the box · Ctrl-D leaves").arg(Term::Composer::copyKey(),

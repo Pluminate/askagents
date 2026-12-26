@@ -68,8 +68,8 @@ last commit, so edits of your own that are not committed are in there too. Every
 On a wide terminal (130 columns or more beside the session list) a pane opens on the right once there is something to
 browse. **Changes** lists the changed files; click one to unfold its diff. **Media** lists the images and videos you
 attached and those the agents looked at, made or named, such as screenshots taken to check their work; click one to open
-it in your system's viewer. The wheel scrolls the pane, `×` hides it, and `/diff` or `/media` brings it back. A middle
-click in the pane starts autoscroll: move the pointer above or below the `◆`, faster the further you go, and click again
+it in your system's viewer. The wheel scrolls the pane (and the session list, when it does not fit), `×` hides it, and `/diff` or `/media` brings it back. A middle
+click in this pane, the session list or the conversation starts autoscroll there: move the pointer above or below the `◆`, faster the further you go, and click again
 or press Esc to stop. It follows the macOS **Natural scrolling** setting: off, the view moves towards the pointer as in
 a browser; on, the content does. `PL_AI_NATURAL_SCROLL=0` or `1` overrides it. On a narrower terminal both commands list in the chat.
 

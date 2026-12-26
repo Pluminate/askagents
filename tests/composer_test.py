@@ -1316,6 +1316,46 @@ def switching(work):
     chat.expect(r"│ > Ask anything")
     chat.expect_pane(r"▸  Number 12")
 
+    # The wheel and a middle click scroll the list to what did not fit.
+    resting = chat.screen.pane()
+    chat.send("\x1b[<65;5;10M" * 40)
+    chat.expect_pane(r"Number 00 +×$")
+    chat.send("\x1b[<64;5;10M" * 40)
+    if chat.screen.pane() != resting:
+        fail(f"the list did not come back:\n{chat.screen.pane()}")
+    middle = "\x1b[<1;5;10M\x1b[<1;5;10m"
+    chat.send(middle, 0.5)
+    if "◆" not in chat.screen.pane() or "◆" in chat.screen.text():
+        fail(f"no marker in the list, or one elsewhere:\n{chat.screen.pane()}")
+    chat.send("\x1b[<35;5;24M", 1.5)
+    chat.expect_pane(r"Number 00 +×$")
+    chat.send(middle, 0.5)
+    if "◆" in chat.screen.pane():
+        fail("a second middle click left the marker")
+    click_pane(chat, "Number 00")
+    chat.expect(r"> question 0\n")
+    chat.expect_pane(r"▸  Number 00")  # and is in sight
+    chat.send("\x1b[<65;5;10M" * 40)  # which has pushed this one out of sight
+    click_pane(chat, "Number 12")
+    chat.expect(r"> question 12\n")
+    chat.send("\x1b[<64;5;10M" * 40)
+    chat.expect_pane(r"▸  Number 12")
+
+    # And the conversation, once there is more of it than fits.
+    chat.send("/help\r")
+    chat.send("/help\r")
+    end = chat.screen.text()
+    middle = "\x1b[<1;45;6M\x1b[<1;45;6m"
+    chat.send(middle, 0.5)
+    if "◆" not in chat.screen.text() or "◆" in chat.screen.pane():
+        fail(f"no marker in the conversation, or one elsewhere:\n{chat.screen.text()}")
+    chat.send("\x1b[<35;45;1M", 0.5)
+    chat.expect(r"more rows · Esc for the latest")
+    chat.send("\x1b[<35;45;24M", 2.5)
+    chat.send("\x1b", 0.5)
+    if chat.screen.text() != end:
+        fail(f"scrolling down did not get back to the end:\n{chat.screen.text()}")
+
     chat.send("explain this\r")
     chat.expect(r"│ Run with AGY\?")
     click_pane(chat, "Number 15")
@@ -1593,10 +1633,50 @@ def voice(work):
     chat.leave()
 
 
+def history(work):
+    """The list of closed sessions scrolls on its own."""
+    shutil.rmtree(work + "/sessions")
+    os.makedirs(work + "/sessions")
+    index = []
+    for n in range(32):
+        summary = {"id": f"s-{n}", "title": f"Number {n:02}", "projectPath": work + "/proj", "createdMs": 1000 + n,
+                   "updatedMs": 1000 + n, "isOpenTab": n >= 30, "turnCount": 2}
+        index.append(summary)
+        with open(f"{work}/sessions/s-{n}.json", "w") as f:
+            json.dump({**summary, "turns": [{"id": "t1", "role": "user", "text": f"question {n}"}],
+                       "timeline": [{"id": "u1", "kind": "user", "title": "You", "body": f"question {n}"}]}, f)
+    with open(work + "/sessions/index.json", "w") as f:
+        json.dump(index, f)
+    chat = Chat(work, cols=80, high=24)
+    open_tabs(chat, ["s-30", "s-31"])
+    chat.expect_pane(r"History \(30\)")
+    click_pane(chat, "History (30)")
+    resting = chat.expect(r"Number 29\n(?:.*\n)*   \+\d+ more$", where="pane")
+    above = resting.split("▾ History")[0]
+    row = chat.screen.pane_top() + resting.split("\n").index(next(l for l in resting.split("\n") if "Number 29" in l and "×" not in l)) + 1
+    chat.send(f"\x1b[<65;5;{row}M" * 40)
+    end = chat.expect(r"Number 00$", where="pane")
+    if end.split("▾ History")[0] != above or "more" in end:
+        fail(f"the wrong list moved:\n{end}")
+    chat.send(f"\x1b[<64;5;{row}M" * 40)
+    if chat.screen.pane() != resting:
+        fail(f"the history did not come back:\n{chat.screen.pane()}")
+    middle = f"\x1b[<1;5;{row}M\x1b[<1;5;{row}m"
+    chat.send(middle, 0.5)
+    if "◆" not in chat.screen.pane() or "◆" in chat.screen.text():
+        fail(f"no marker in the history:\n{chat.screen.pane()}")
+    chat.send("\x1b[<35;5;24M", 2.5)
+    chat.expect_pane(r"Number 00$")
+    chat.send(middle, 0.5)
+    click_pane(chat, "Number 00")
+    chat.expect(r"> question 0\n")
+    chat.leave()
+
+
 def main():
     # Side by side, each with its own folder, as they mostly wait.
     sections = {}
-    for section in (basics, agents, tabs, parallel, pages, extras, options, during, copying, commits, splits, scrolling, switching, beside, voice):
+    for section in (basics, agents, tabs, parallel, pages, extras, options, during, copying, commits, splits, scrolling, history, switching, beside, voice):
         pid = os.fork()
         if pid == 0:
             work = folder()

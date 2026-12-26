@@ -223,6 +223,7 @@ public:
         QList<SideItem> changes, media;
     };
     enum Tab { Changes, Media };
+    enum class Zone { Side, Conversation, Sessions, History }; // what can be scrolled
     std::function<Side()> side;
     QList<Command> commands;
 
@@ -647,6 +648,7 @@ private:
             m_sideOpen.clear();
             m_sideTop[Changes] = m_sideTop[Media] = 0;
             m_sideSeek.clear();
+            m_paneTop[0] = 0; // the one just opened goes first
         }
         m_sideData = std::move(now);
         s_side = !m_sideClosed && !(m_sideData.changes.isEmpty() && m_sideData.media.isEmpty());
@@ -713,12 +715,9 @@ private:
         if (m_sideRows.isEmpty()) {
             rows[2] = paint(m_tab == Changes ? QStringLiteral("  No changes yet") : QStringLiteral("  Nothing shared yet"), "2");
         }
-        if (m_glide.on) { // where scrolling started, over whatever is there
+        if (m_glide.on && m_glide.zone == Zone::Side) {
             const int y = qBound(2, m_glide.anchor.y(), high - 1);
-            const int x = qBound(0, m_glide.anchor.x() - textLeft() - columns() - 2, inner - 1);
-            const QString before = cellsOf(rows[y], 0, x);
-            rows[y] = before + QString(qMax(0, x - paintedWidth(before)), QLatin1Char(' '))
-                + paint(QStringLiteral("◆"), "1;7;36") + cellsOf(rows[y], x + 1, inner);
+            rows[y] = marked(rows[y], m_glide.anchor.x() - textLeft() - columns() - 2, inner);
         }
         for (QString &row : rows) row = paint(QStringLiteral("│ "), "2") + row;
         return rows;
@@ -726,12 +725,40 @@ private:
 
     bool inSide(QPoint at) const { return sideWidth() > 0 && at.x() >= textLeft() + columns(); }
 
+    // A painted row with the mark of where scrolling started over whatever is at that cell.
+    static QString marked(const QString &row, int x, int width) {
+        x = qBound(0, x, width - 1);
+        const QString before = cellsOf(row, 0, x);
+        return before + QString(qMax(0, x - paintedWidth(before)), QLatin1Char(' '))
+            + paint(QStringLiteral("◆"), "1;7;36") + cellsOf(row, x + 1, width);
+    }
+
+    // Which list of the left pane is meant there: the one under the pointer, or the other if only it scrolls.
+    Zone paneZone(QPoint at) const {
+        const bool history = m_paneMax[1] > 0 && (at.y() >= m_historyRow || m_paneMax[0] == 0);
+        return history ? Zone::History : Zone::Sessions;
+    }
+
+    // Moves what is in that zone by so many rows; drawing keeps the panes off their ends.
+    void scrollZone(Zone zone, int rows) {
+        if (zone == Zone::Conversation) scroll(rows);
+        else if (zone == Zone::Side) m_sideTop[m_tab] = qMax(0, m_sideTop[m_tab] + rows);
+        else {
+            const int list = zone == Zone::History;
+            m_paneTop[list] = qBound(0, m_paneTop[list] + rows, m_paneMax[list]);
+        }
+    }
+
     // Middle-click scrolling: faster the further the pointer is from where it was clicked, until the next
     // click or key. The view moves towards the pointer as in a browser, or with natural scrolling the
     // content does, so the view moves away from it.
     void startGlide(QPoint at) {
-        if (m_sideRows.size() <= size().ws_row - 2) return; // it all fits
+        const Zone zone = inSide(at) ? Zone::Side : at.x() < paneWidth() ? paneZone(at) : Zone::Conversation;
+        // Nothing to do where it all fits.
+        if (zone == Zone::Side ? m_sideRows.size() <= size().ws_row - 2
+                : zone == Zone::Conversation ? end() == 0 : m_paneMax[zone == Zone::History] == 0) return;
         m_glide.on = true;
+        m_glide.zone = zone;
         m_glide.anchor = m_glide.pointer = at;
         m_glide.owed = 0;
 #ifdef __APPLE__
@@ -758,7 +785,7 @@ private:
         const int rows = int(m_glide.owed);
         if (!rows) return;
         m_glide.owed -= rows;
-        m_sideTop[m_tab] = qMax(0, m_sideTop[m_tab] + rows); // drawing it keeps it off the end
+        scrollZone(m_glide.zone, rows);
         paintAll();
     }
 
@@ -805,6 +832,9 @@ private:
                             + cellsOf(text, b, columns());
                     }
                 }
+            }
+            if (m_glide.on && m_glide.zone == Zone::Conversation && shown > 0 && y == qBound(0, m_glide.anchor.y(), shown - 1)) {
+                text = marked(text, m_glide.anchor.x() - left, wide - 1);
             }
             // Erasing to the end of the line would take the right pane with it.
             const QString rest = right ? QString(qMax(0, wide - paintedWidth(text)), QLatin1Char(' ')) : QStringLiteral("\x1b[K");
@@ -859,9 +889,12 @@ private:
                             : (avail > 3 ? 2 : 0);
         const int fits = qMax(1, avail - histReserve);
         const QList<Item> all = items ? items(title, fits) : QList<Item>();
-        const int shown = all.size() > fits ? fits - 1 : all.size();
+        // Scrolled short of its end, a list gives up a row to say how many are still below.
+        m_paneMax[0] = qMax(0, int(all.size()) - fits);
+        const int skip = m_paneTop[0] = qBound(0, m_paneTop[0], m_paneMax[0]);
+        const int shown = skip < m_paneMax[0] ? fits - 1 : all.size() - skip;
         for (int i = 0; i < shown; ++i) {
-            const Item &item = all[i];
+            const Item &item = all[skip + i];
             const QString name = fit(item.title, title);
             const QString lead = item.current ? QStringLiteral("▸") : QStringLiteral(" ");
             const QString mark = item.running ? spinner() : item.mark.isEmpty() ? QStringLiteral(" ") : item.mark;
@@ -875,22 +908,27 @@ private:
             m_paneHits << Frame::Hit{y, width - 3, width, item.close} << Frame::Hit{y, 0, width - 3, item.open};
         }
         int y = first + shown;
-        if (shown < all.size() && y < listBottom) put(y++, QStringLiteral("   +%1 more").arg(all.size() - shown), "2", onMore);
+        if (skip + shown < all.size() && y < listBottom) put(y++, QStringLiteral("   +%1 more").arg(all.size() - skip - shown), "2", onMore);
+        m_paneMax[1] = 0;
+        m_historyRow = high;
         if (!hist.isEmpty() && y + 1 < listBottom) {
             ++y; // blank separator under open sessions
+            m_historyRow = y;
             const QString header = QStringLiteral(" %1 History (%2)")
                 .arg(m_historyOpen ? QStringLiteral("▾") : QStringLiteral("▸")).arg(hist.size());
             put(y++, header, "2", [this] { m_historyOpen = !m_historyOpen; refresh(); });
             if (m_historyOpen && y < listBottom) {
                 const int room = listBottom - y;
-                const int shownHist = hist.size() > room ? room - 1 : hist.size();
+                m_paneMax[1] = qMax(0, int(hist.size()) - room);
+                const int past = m_paneTop[1] = qBound(0, m_paneTop[1], m_paneMax[1]);
+                const int shownHist = past < m_paneMax[1] ? room - 1 : hist.size() - past;
                 for (int i = 0; i < shownHist; ++i) {
-                    const Item &item = hist[i];
+                    const Item &item = hist[past + i];
                     const QString name = fit(item.title, histTitle);
                     put(y++, QStringLiteral("   ") + name, item.code, item.open);
                 }
-                if (shownHist < hist.size() && y < listBottom) {
-                    put(y, QStringLiteral("   +%1 more").arg(hist.size() - shownHist), "2", onMore);
+                if (past + shownHist < hist.size() && y < listBottom) {
+                    put(y, QStringLiteral("   +%1 more").arg(hist.size() - past - shownHist), "2", onMore);
                 }
             }
         }
@@ -933,6 +971,10 @@ private:
                 rows[headY] = paint(label + QString(width - widthOf(label), QLatin1Char(' ')), "36");
                 if (head.openPluminate) m_paneHits << Frame::Hit{headY, 0, width, head.openPluminate};
             }
+        }
+        if (m_glide.on && (m_glide.zone == Zone::Sessions || m_glide.zone == Zone::History)) {
+            const int at = qBound(first, m_glide.anchor.y(), high - 1);
+            rows[at] = marked(rows[at], m_glide.anchor.x(), width);
         }
         return rows;
     }
@@ -1194,12 +1236,15 @@ private:
             }
             if (button == 64 || button == 65) endGlide(); // and the wheel takes over
         }
-        if (button == 1 && code.endsWith('M') && inSide(at) && !m_mouse.down) {
+        if (button == 1 && code.endsWith('M') && !m_mouse.down) {
             startGlide(at);
             paintAll();
         } else if (button == 64 || button == 65) { // the wheel
             if (inSide(at)) {
-                m_sideTop[m_tab] = qMax(0, m_sideTop[m_tab] + (button == 64 ? -3 : 3));
+                scrollZone(Zone::Side, button == 64 ? -3 : 3);
+                paintAll();
+            } else if (at.x() < paneWidth() && (m_paneMax[0] > 0 || m_paneMax[1] > 0)) {
+                scrollZone(paneZone(at), button == 64 ? -1 : 1);
                 paintAll();
             } else if (!m_choices.isEmpty()) move(button == 64 ? -1 : 1);
             else if (!m_mouse.down) scroll(button == 64 ? -2 : 2);
@@ -1834,8 +1879,11 @@ private:
         Selection selected;
         QElapsedTimer moved, held;
     } m_mouse;
+    int m_paneTop[2] = {}, m_paneMax[2] = {}; // the left pane's two lists: rows scrolled past, and how many can be
+    int m_historyRow = 0;                     // where the second one's header is
     struct Glide {
         bool on = false, natural = false;
+        Zone zone = Zone::Side;
         QPoint anchor, pointer;
         double owed = 0; // the part of a row not yet scrolled
         QTimer timer;
