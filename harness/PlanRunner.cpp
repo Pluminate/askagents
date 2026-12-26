@@ -1,5 +1,6 @@
 // HarnessOrchestrator, the part that splits a request into steps and runs them.
 
+#include "MemoryStore.h"
 #include "HarnessOrchestrator.h"
 #include "Images.h"
 #include "ModelFacts.h"
@@ -395,7 +396,8 @@ void HarnessOrchestrator::startStep(const QString &sessionId, int index, const S
     QString prompt = stepPrompt(plan, index, work.cheap, resumed, before);
     if (!imagesIn(prompt).isEmpty() && !modelSeesImages(route->provider, route->model)) prompt = withImagesRead(prompt, nullptr);
     const QString packet = ContextPacketBuilder::buildForProvider(view, route->provider, QString());
-    const QString preamble = InstructionComposer::composePreamble(m_config, s->activePresetIds, !s->worktreePath.isEmpty());
+    const QString preamble = InstructionComposer::composePreamble(m_config, s->activePresetIds, !s->worktreePath.isEmpty(),
+                                                                  MemoryStore(s->projectPath).promptText());
     opts.prompt = InstructionComposer::assemblePrompt(prompt, preamble, packet);
     opts.cwd = cwd;
     opts.model = route->model;
@@ -467,10 +469,12 @@ void HarnessOrchestrator::startStep(const QString &sessionId, int index, const S
         noteTool(*session, w->run, tool, detail, display, index, !live);
         m_plans[sessionId].plan.steps[index].activity = tool + QLatin1Char('\n') + detail;
     });
-    connect(proc, &AiProcess::sessionCaptured, this, [this, sessionId, mine, native](const QString &id) {
+    connect(proc, &AiProcess::sessionCaptured, this, [this, sessionId, mine, native](const QString &id, const QString &model) {
         StepRun *w = mine();
         auto *session = mutableSession(sessionId);
-        if (!w || !session || !native) return;
+        if (!w || !session) return;
+        w->run.reportedModel = model;
+        if (!native) return;
         session->cliSessionIds[w->run.route.provider] = id;
         m_plans[sessionId].conversations << id;
     });

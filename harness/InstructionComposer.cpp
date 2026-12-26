@@ -12,7 +12,8 @@ QList<InstructionPreset> InstructionComposer::allPresets(const HarnessConfig &cf
 
 QString InstructionComposer::composePreamble(const HarnessConfig &cfg,
                                              const QStringList &activePresetIds,
-                                             bool worktreeActive) {
+                                             bool worktreeActive,
+                                             const QString &memory) {
     const QSet<QString> activeSet(activePresetIds.begin(), activePresetIds.end());
     const QList<InstructionPreset> presets = allPresets(cfg);
 
@@ -27,7 +28,7 @@ QString InstructionComposer::composePreamble(const HarnessConfig &cfg,
     }
 
     const QString custom = cfg.customGlobalInstructions.trimmed();
-    if (lines.isEmpty() && custom.isEmpty()) {
+    if (lines.isEmpty() && custom.isEmpty() && memory.isEmpty()) {
         return QString();
     }
 
@@ -38,6 +39,10 @@ QString InstructionComposer::composePreamble(const HarnessConfig &cfg,
     if (!custom.isEmpty()) {
         if (!lines.isEmpty()) out += QStringLiteral("\n");
         out += QStringLiteral("Additional workspace instructions:\n") + custom + QStringLiteral("\n");
+    }
+    if (!memory.isEmpty()) {
+        if (!lines.isEmpty() || !custom.isEmpty()) out += QStringLiteral("\n");
+        out += memory + QStringLiteral("\n");
     }
     out += QStringLiteral("</common_instructions>");
     return out;

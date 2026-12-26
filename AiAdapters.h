@@ -73,6 +73,7 @@ struct AiEvent {
     QString detail;
     QString display;
     QString cliSessionId;
+    QString model; // Session: the model the CLI says it is running
     bool isError = false;
     AiUsage usage;
     qint64 resetsAt = 0;

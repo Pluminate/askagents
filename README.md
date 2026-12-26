@@ -12,7 +12,7 @@ pluminate-ai -p "explain this repo"                # one task, then exit (also: 
 pluminate-ai sessions                              # --all for every project
 ```
 
-In chat, `/resume`, `/new`, `/clear`, `/steps`, `/cli`, `/model`, `/effort`, `/status`, `/agents`, `/options` and `/exit` are available
+In chat, `/resume`, `/new`, `/clear`, `/review`, `/steps`, `/cli`, `/model`, `/effort`, `/status`, `/agents`, `/memory`, `/options` and `/exit` are available
 (`/help` lists them). On a terminal, chat keeps an input box at the bottom: you can type while an agent
 works (Enter queues the message; `/` commands run at once, and the options, agent, model, effort or budget they change hold from the next message), Ctrl-J or Alt-Enter adds a line, ↑↓ recalls earlier prompts, Tab
 completes a command, and Esc or Ctrl-C stops a run. `/options` (or Ctrl-O) switches review, verify, worktree, auto-compact and the
@@ -30,10 +30,11 @@ new sessions; `/options <name> off` skips it for one, and `/options remove <name
 The pane on the left lists the open sessions of the project: click one to switch to it, `×` to close it, or `+ new`. A terminal
 under 72 columns has no room for it, and shows them as tabs above the agents. `/close` closes the current one from the keyboard. Closing only removes the tab (in the IDE too); `/resume`
 brings the session back. Each shows its own conversation, and only sessions of the folder you are in are listed.
+After a restart, earlier sessions are under History until you open them again.
 New sessions get a title of at most 20 characters; a longer one slides through its row. Each session keeps one context, whichever agents you switch between.
 
 Tabs work side by side: switch away while an agent works (or `/new`) and it carries on, so another tab can run its own.
-`◐` marks a working tab, `?` one waiting for your answer and `✓` one that finished while you were elsewhere. The terminal's bell rings, with a desktop
+A spinner marks a working tab, `?` one waiting for your answer and `●` one that finished while you were elsewhere. The terminal's bell rings, with a desktop
 notification where the terminal supports it, when another tab finishes or needs an answer, or when a run of over ten
 seconds in this one finishes. Agents in the
 same folder can edit the same files, so turn on `worktree` in `/options` when both will write.
@@ -43,14 +44,39 @@ Attach images by dropping or pasting image files, with Ctrl-V for the one on the
 images goes to an agent whose model can see them. If you chose the agent yourself, or none that is on can see, the text in
 the images is read on this computer (macOS Vision, or `tesseract` elsewhere) and sent instead.
 
+Voice input is offered only once it is set up: until a recorder, `whisper-cli` and the speech model are all found, Ctrl-R
+does nothing and `/voice` is not listed. Type `/voice setup` to see what is missing. Once set up, press Ctrl-R in the input box (or type `/voice`) to start recording from your microphone, and again to stop: what you said
+is turned into text in the box, and is not sent until you press Enter. Esc or Ctrl-C cancels voice input; switching tabs
+or leaving cancels it too. `/voice setup` offers to download the base speech model (about
+148 MB) when only the model is absent. Transcription is local, through whisper.cpp: audio never leaves this computer,
+and the only network access is that model download. You need SoX (`brew install sox` on macOS; `sudo apt install sox
+libsox-fmt-all` on Linux, where `arecord` from `alsa-utils` works instead), whisper.cpp's `whisper-cli` on PATH (`brew
+install whisper.cpp` on macOS; a release binary or a build from whisper.cpp elsewhere), and the model, saved in the
+application data directory (`models/ggml-base.bin`) or pointed to by `PL_AI_WHISPER_MODEL`. On macOS the terminal app
+asks for microphone access; if it was denied, allow it in System Settings > Privacy & Security > Microphone and restart
+the terminal.
+
+The chat currently runs on macOS and Linux only. The recorder and speech-to-text classes are portable and include
+Windows support, but Windows chat support needs a separate port (its signal handling is POSIX-only), so voice input is
+not reachable from a Windows chat yet.
+
 The agents' thinking is shown as they work, where they report it (AGY does not); `/thinking off` hides it. This setting is
 shared with the IDE. Files an agent changed are listed after its reply, and `/diff` shows the changes: each file against the
 last commit, so edits of your own that are not committed are in there too. Every turn ends with a line saying how it went:
 `✓ Done`, `▲` finished with something open, `■ Stopped` or `✗ Failed`.
 
-The line under the box has the folder, branch, agent and model, permission mode, the lines added and removed since the last commit (git repos only,
-untracked files not counted), and the session's tokens and cost, where
-the agent reports one. Beside each agent is how often it ran in this session and its tokens; `/usage` splits that by model.
+On a wide terminal (130 columns or more beside the session list) a pane opens on the right once there is something to
+browse. **Changes** lists the changed files; click one to unfold its diff. **Media** lists the images and videos you
+attached and those the agents looked at, made or named, such as screenshots taken to check their work; click one to open
+it in your system's viewer. The wheel scrolls the pane, `×` hides it, and `/diff` or `/media` brings it back. A middle
+click in the pane starts autoscroll: move the pointer above or below the `◆`, faster the further you go, and click again
+or press Esc to stop. It follows the macOS **Natural scrolling** setting: off, the view moves towards the pointer as in
+a browser; on, the content does. `PL_AI_NATURAL_SCROLL=0` or `1` overrides it. On a narrower terminal both commands list in the chat.
+
+The line under the box has the folder, branch, agent and model, permission mode, and the session's tokens, where
+the agent reports them. The top of the session list shows the lines added and removed since the last commit (git
+repos only, untracked files not counted) next to a button that opens Pluminate; a terminal under 72 columns has no
+session list, so shows neither. Beside each agent is how often it ran in this session and its tokens; `/usage` splits that by model.
 
 A request with several parts is split into steps. "Review the changes, then commit and push" is split as it is worded; for a
 larger one an agent first looks at the project and works out the steps, what each needs and which files it touches. The list
@@ -72,6 +98,21 @@ goes back to routing by task difficulty. Change a level with `/budget saver orde
 `--json` prints one JSON object per line. Exit codes: 0 done, 1 failed, 2 usage, 3 session busy,
 4 review findings or incomplete verification, 130 stopped. Without a terminal, pass `--yes` if Pluminate AI is set to
 ask before running a route. It is not yet bundled, signed or licence-gated in releases.
+
+## Memory
+
+The engine can remember how you like to work and give it to every agent, on all four CLIs.
+
+- `/memory add <text>` saves something for all projects; `/memory add --project <text>` for this one.
+- `/memory update` reads your messages in this session and suggests additions, changes and removals. Nothing is saved
+  until `/memory keep <numbers|all>`; `/memory drop` discards them. Agent and tool output is not read.
+- The same suggestions are queued by themselves when a session tab is closed or compacted after at least three new
+  messages. `/memory auto off` stops that.
+- `/memory` lists what is saved and what is waiting; `/memory edit <n> <text>` and `/memory forget <n>` change it.
+
+The entries are plain markdown files in the app data folder (`ai/memory`), outside the repository, limited to
+2000 characters for all projects and 2000 per project. They are sent with execute, fix, plan and review prompts.
+Suggestions use the summarizer; if you configured its HTTP endpoint, your messages are sent there.
 
 ## Build
 

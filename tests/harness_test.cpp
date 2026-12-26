@@ -19,6 +19,7 @@
 #include "harness/HarnessTypes.h"
 #include "harness/Images.h"
 #include "harness/InstructionComposer.h"
+#include "harness/MemoryStore.h"
 #include "harness/ModelFacts.h"
 #include "harness/TaskPlan.h"
 #include "harness/ScopeContext.h"
@@ -49,6 +50,7 @@ private slots:
         QVERIFY(m_sessionDir.isValid());
         QVERIFY(m_worktreesDir.isValid());
         qputenv("PL_AI_SESSION_DIR", m_sessionDir.path().toUtf8());
+        qputenv("PL_AI_MEMORY_DIR", m_sessionDir.filePath("memory").toUtf8()); // not the user's own
         qputenv("PL_WORKTREES_DIR", m_worktreesDir.path().toUtf8());
         // Agents start through a login shell, whose profile can put the developer's real CLIs
         // ahead of the fakes. An empty HOME and a system-only PATH keep the tests off them.
@@ -410,6 +412,93 @@ private slots:
             QStringLiteral("Add logging"), preamble, QStringLiteral("<ctx>prior</ctx>"));
         QVERIFY(full.indexOf(QStringLiteral("<common_instructions>")) < full.indexOf(QStringLiteral("<ctx>")));
         QVERIFY(full.indexOf(QStringLiteral("<ctx>")) < full.indexOf(QStringLiteral("Add logging")));
+    }
+
+    void testMemory() {
+        QTemporaryDir dir;
+        qputenv("PL_AI_MEMORY_DIR", dir.path().toUtf8());
+        const auto restore = qScopeGuard([this] { qputenv("PL_AI_MEMORY_DIR", m_sessionDir.filePath("memory").toUtf8()); });
+        using Scope = MemoryStore::Scope;
+        MemoryStore memory(QStringLiteral("/tmp/one"));
+        QVERIFY(memory.promptText().isEmpty());
+        QVERIFY(memory.add(Scope::Global, QStringLiteral("  Keep answers\nshort. ")));
+        QVERIFY(memory.add(Scope::Global, QStringLiteral("keep answers short.")));
+        QVERIFY(memory.add(Scope::Project, QStringLiteral("Commit to main.")));
+        QCOMPARE(memory.entries().size(), 2);
+        QCOMPARE(memory.entries().first().text, QStringLiteral("Keep answers short."));
+        QCOMPARE(MemoryStore(QStringLiteral("/tmp/two")).entries().size(), 1); // the other project's stays there
+        QVERIFY(InstructionComposer::composePreamble(HarnessConfig(), {}, false, memory.promptText())
+                    .contains(QStringLiteral("- Commit to main.")));
+
+        const auto found = MemoryStore::parse(
+            QStringLiteral("Sure:\nADD project: Use tabs.\nREPLACE 1: Be brief.\nREMOVE 2\nREMOVE 9"), memory.entries());
+        QVERIFY(found);
+        QCOMPARE(found->size(), 3);
+        QVERIFY(!MemoryStore::parse(QStringLiteral("I cannot help."), memory.entries()));
+        QVERIFY(!MemoryStore::parse(QString(), memory.entries()));
+        QVERIFY(MemoryStore::parse(QStringLiteral("NONE"), memory.entries())->isEmpty());
+
+        QCOMPARE(memory.queue(*found), 3);
+        QCOMPARE(memory.queue(*found), 0);
+        QCOMPARE(memory.entries().size(), 2); // nothing is saved until accepted
+        for (const auto &suggestion : memory.pending()) QVERIFY(memory.accept(suggestion));
+        QVERIFY(memory.pending().isEmpty());
+        QCOMPARE(memory.promptText().count(QStringLiteral("- ")), 2);
+        QVERIFY(memory.promptText().contains(QStringLiteral("Be brief.")));
+        QVERIFY(memory.promptText().contains(QStringLiteral("Use tabs.")));
+
+        QString error;
+        QVERIFY(!memory.add(Scope::Global, QString(301, QLatin1Char('y')), &error));
+        QVERIFY(error.contains(QStringLiteral("Too long")));
+        QDir().mkpath(dir.filePath("real"));
+        QVERIFY(QFile::link(dir.filePath("real"), dir.filePath("link")));
+        QCOMPARE(MemoryStore(dir.filePath("link")).file(Scope::Project), MemoryStore(dir.filePath("real")).file(Scope::Project));
+
+        error.clear();
+        for (int i = 0; i < 20 && error.isEmpty(); ++i) {
+            memory.add(Scope::Global, QString::number(i) + QString(280, QLatin1Char('x')), &error);
+        }
+        QVERIFY(error.contains(QStringLiteral("full")));
+    }
+
+    void testMemorySuggestedOnClose() {
+        QTemporaryDir dir;
+        qputenv("PL_AI_MEMORY_DIR", dir.filePath("memory").toUtf8());
+        const auto restore = qScopeGuard([this] { qputenv("PL_AI_MEMORY_DIR", m_sessionDir.filePath("memory").toUtf8()); });
+        QFile fake(dir.filePath("agy"));
+        QVERIFY(fake.open(QIODevice::WriteOnly));
+        fake.write("#!/bin/sh\n"
+                   "echo '{\"event\":\"init\",\"conversation_id\":\"f\"}'\n"
+                   "echo '{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"ADD global: Likes tea.\"}}'\n"
+                   "echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\"}}'\n");
+        fake.close();
+        fake.setPermissions(QFile::ReadOwner | QFile::ExeOwner);
+        const auto path = useFakeClis(dir.path());
+        AiRunner::detectInstalledClis(true);
+
+        HarnessOrchestrator orch;
+        orch.setProjectPath(dir.path());
+        QSignalSpy suggested(&orch, &HarnessOrchestrator::memoriesSuggested);
+        const QString sid = orch.createSession(QStringLiteral("Tea"));
+        for (int i = 1; i <= 3; ++i) {
+            SessionTurn turn;
+            turn.role = QStringLiteral("user");
+            turn.text = QStringLiteral("I like tea");
+            turn.timestampMs = i;
+            orch.mutableSession(sid)->turns.append(turn);
+        }
+        orch.closeSessionTab(sid);
+        QTRY_COMPARE_WITH_TIMEOUT(suggested.size(), 1, 20000);
+        MemoryStore memory(dir.path());
+        QCOMPARE(memory.pending().size(), 1);
+        QVERIFY(memory.entries().isEmpty());
+
+        // Dropped, and nothing new was said: closing again asks no more.
+        memory.drop(memory.pending().first());
+        orch.openSession(sid);
+        orch.closeSessionTab(sid);
+        QTest::qWait(1000);
+        QVERIFY(memory.pending().isEmpty());
     }
 
     void testSharedContextPacketAndCompaction() {

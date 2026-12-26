@@ -26,12 +26,15 @@ qt_add_library(pluminate_harness STATIC
   harness/TaskPlan.cpp
   harness/ComplexityClassifier.cpp
   harness/InstructionComposer.cpp
+  harness/MemoryStore.cpp
   harness/ContextPacketBuilder.cpp
   harness/ScopeContext.cpp
   harness/ScreenshotCodeLocator.cpp
   harness/HarnessSessionStore.cpp
   harness/WorktreeManager.cpp
-  harness/HarnessOrchestrator.cpp)
+  harness/HarnessOrchestrator.cpp
+  harness/VoiceRecorder.cpp
+  harness/SpeechToText.cpp)
 target_include_directories(pluminate_harness PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/harness)
@@ -71,7 +74,7 @@ if(PROJECT_IS_TOP_LEVEL AND NOT WIN32) # signal handling is POSIX
   endif()
 endif()
 
-foreach(name aiadapters goalworkflow aimodelrouter harness)
+foreach(name aiadapters goalworkflow aimodelrouter harness voice)
   qt_add_executable(${name}_test tests/${name}_test.cpp)
   target_link_libraries(${name}_test PRIVATE pluminate_harness Qt6::Test)
   set_target_properties(${name}_test PROPERTIES MACOSX_BUNDLE FALSE)

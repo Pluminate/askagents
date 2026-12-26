@@ -325,7 +325,7 @@ void AiProcess::handleEvent(const AiEvent &ev) {
         break;
     case AiEventType::Session:
         m_sessionId = ev.cliSessionId;
-        emit sessionCaptured(ev.cliSessionId);
+        emit sessionCaptured(ev.cliSessionId, ev.model);
         break;
     case AiEventType::Usage:
         accumulateUsage(m_pendingUsage, ev.usage);

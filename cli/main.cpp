@@ -6,6 +6,9 @@
 #include "harness/HarnessSessionStore.h"
 #include "harness/Images.h"
 #include "harness/InstructionComposer.h"
+#include "harness/MemoryStore.h"
+#include "harness/SpeechToText.h"
+#include "harness/VoiceRecorder.h"
 #include "AiModelRouter.h"
 #include "Clipboard.h"
 #include "Composer.h"
@@ -27,6 +30,7 @@
 #include <QSet>
 #include <QSettings>
 #include <QSocketNotifier>
+#include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
 
@@ -71,7 +75,10 @@ const QList<Term::Command> chatCommands = {
     {"model", "[id|auto]", "show or choose the model"},
     {"effort", "[level|auto]", "low, medium, high, xhigh or max"},
     {"image", "[file]", "attach an image, or the one on the clipboard (Ctrl-V)"},
+    {"voice", "[setup]", "record what you say into the box (Ctrl-R); setup checks what it needs"},
+    {"media", "", "see the images and videos shared in this session"},
     {"diff", "[file|all]", "show what the agents changed in this session"},
+    {"review", "[focus]", "review the current git changes"},
     {"thinking", "[on|off]", "show the agents' thinking as they work"},
     {"steps", "[on|off]", "split larger requests into steps, side by side where they can be"},
     {"usage", "", "runs and tokens per agent and model, for this session and today"},
@@ -79,6 +86,7 @@ const QList<Term::Command> chatCommands = {
     {"agents", "[name on|off]", "switch agents on or off"},
     {"budget", "[level]", "saver, balanced, quality or off: which agents and models are used first"},
     {"close", "", "close this session's tab (/resume reopens it)"},
+    {"memory", "[add|update|…]", "what is remembered about how you work"},
     {"options", "[id on|off]", "turn review, verify and more on or off; add your own"},
     {"help", "", "commands and keys"},
     {"exit", "", "leave (also Ctrl-D)"},
@@ -324,6 +332,7 @@ public:
 
 private:
     enum class State { Idle, Running, Asking };
+    enum class Voice { Off, Recording, Transcribing, Downloading };
 
     // What was printed last. A blank line goes between one kind and another.
     enum class Block { None, Prompt, Tools, Text, Thinking, Event };
@@ -367,12 +376,14 @@ private:
 
     void startBox() {
         m_scroll.start();
-        m_box.commands = chatCommands;
+        refreshVoice();
         m_box.onSubmit = [this](const QString &text) { received(text); };
         m_box.onAnswer = [this](bool yes) { answer(yes ? QStringLiteral("y") : QStringLiteral("n")); };
         m_box.onEscape = [this] {
+            if (dropVoice()) return; // only the voice input: a run carries on
             if (m_state != State::Idle) interrupted(SIGINT);
         };
+        m_box.onVoice = [this] { toggleVoice(); };
         m_box.buttons = [this] { return strip(); };
         m_box.onEof = [this] { leave(m_lastCode); };
         m_box.onOptions = [this] {
@@ -396,16 +407,34 @@ private:
         m_box.items = [this](int width, int most) { return paneItems(width, most); };
         m_box.history = [this](int width, int most) { return paneHistory(width, most); };
         m_box.onNew = [this] { newTab(); };
+        m_box.paneHeader = [this] {
+            Term::Composer::PaneHeader f;
+            if (!branch().isEmpty()) {
+                refreshDiff(m_req.dir);
+                f.insertions = m_diffIns;
+                f.deletions = m_diffDel;
+                f.openChanges = [this] { openInPluminate(true); };
+            }
+            f.openPluminate = [this] { openInPluminate(false); };
+            return f;
+        };
+        m_box.side = [this] { return sideContent(); };
         m_box.onMore = [this] { pickSession(); };
         m_box.queued = [this] { return m_queue; };
         m_box.activity = [this] {
             const QString what = working();
-            return what.isEmpty() ? what : what + QStringLiteral("  %1s · Esc to stop").arg(m_turn.elapsed() / 1000);
+            if (what.isEmpty()) return what;
+            const bool escStops = m_voice != Voice::Recording && m_voice != Voice::Transcribing;
+            return what + QStringLiteral("  %1s").arg(m_turn.elapsed() / 1000)
+                + (escStops ? QStringLiteral(" · Esc to stop") : QString());
         };
         m_box.notice = [this] {
+            // A live microphone comes before anything said for a moment.
+            if (const QString voice = voiceNotice(); !voice.isEmpty() && m_voice != Voice::Downloading) return voice;
             if (m_exitConfirmAge.isValid() && m_exitConfirmAge.elapsed() < 3000)
                 return QStringLiteral("  Press Ctrl-C again to exit");
-            return m_copiedAge.isValid() && m_copiedAge.elapsed() < 2500 ? m_copied : QString();
+            if (m_copiedAge.isValid() && m_copiedAge.elapsed() < 2500) return m_copied;
+            return voiceNotice(); // the box redraws on its own timer, with or without a run
         };
         m_box.footer = [this] {
             const int room = Term::Composer::columns() - 3;
@@ -417,6 +446,7 @@ private:
         m_box.start();
         if (!m_box.active()) return m_input.start();
         composer = &m_box;
+        connectVoice();
         // A warning printed straight to the terminal would land inside the box.
         qInstallMessageHandler([](QtMsgType type, const QMessageLogContext &, const QString &message) {
             if (type != QtDebugMsg && type != QtInfoMsg) err(Term::paint(Term::sanitized(message), "2"));
@@ -485,6 +515,7 @@ private:
 
     void use(const QString &id) {
         m_sid = id;
+        m_opened.insert(id);
         m_tabsAge.invalidate();
         if (m_cli || !m_model.isEmpty() || m_effort || m_overridden) {
             m_orch->setSessionManualOverride(id, m_cli, m_model, m_effort);
@@ -578,6 +609,8 @@ private:
             budgetCommand(arg);
         } else if (name == QLatin1String("agents")) {
             agentsCommand(arg);
+        } else if (name == QLatin1String("memory")) {
+            if (memoryCommand(arg)) return; // asks an agent
         } else if (name == QLatin1String("options")) {
             optionsCommand(arg);
         } else if (name == QLatin1String("status")) {
@@ -588,6 +621,12 @@ private:
             imageCommand(arg);
         } else if (name == QLatin1String("diff")) {
             diffCommand(arg);
+        } else if (name == QLatin1String("review")) {
+            if (reviewCommand(arg)) return; // runs asynchronously
+        } else if (name == QLatin1String("voice")) {
+            voiceCommand(arg);
+        } else if (name == QLatin1String("media")) {
+            mediaCommand();
         } else if (name == QLatin1String("thinking")) {
             thinkingCommand(arg);
         } else if (name == QLatin1String("steps")) {
@@ -607,16 +646,22 @@ private:
     }
 
     void help() {
+        refreshVoice();
         for (const Term::Command &command : chatCommands) {
+            if ((!composer || !m_voiceReady) && QLatin1String(command.name) == QLatin1String("voice")) continue;
             const QString usage = QStringLiteral("/%1 %2").arg(QLatin1String(command.name), QLatin1String(command.args));
             err(QStringLiteral("  ") + Term::paint(usage.leftJustified(22), "36") + QLatin1String(command.help));
         }
         if (composer) {
             err(Term::paint(QStringLiteral("  Enter sends · Shift-Enter, Alt-Enter or Ctrl-J new line · Cmd-←/→ line start/end · ↑↓ history · Tab completes\n"
                                            "  Ctrl-V attaches the image on the clipboard; pasting or dropping image files attaches them\n"
+                                           "%2"
+                                           "  A middle click in the right pane scrolls it with the pointer until the next click\n"
                                            "  Ctrl-O options, which you can click\n"
                                            "  The wheel or Shift-PgUp and Shift-PgDn scroll · dragging, a double or a triple click selects, and %1 copies that\n"
-                                           "  Esc or Ctrl-C stops a run · Ctrl-C clears the box · Ctrl-D leaves").arg(Term::Composer::copyKey()), "2"));
+                                           "  Esc or Ctrl-C stops a run · Ctrl-C clears the box · Ctrl-D leaves").arg(Term::Composer::copyKey(),
+                     m_voiceReady ? QStringLiteral("  Ctrl-R records your voice, and again writes it into the box · Esc cancels\n")
+                                  : QString()), "2"));
         }
     }
 
@@ -746,12 +791,15 @@ private:
 
     // Each tab has the screen to itself. What was printed in the one being left is kept for coming back.
     void turnTo(const QString &id) {
+        // What was being said belongs to the tab being left. A model download can go on.
+        if (m_voice == Voice::Recording || m_voice == Voice::Transcribing) cancelVoice();
+        const QString from = std::exchange(m_sid, id); // first: turning the page paints what goes with the new one
+        m_opened.insert(id);
         if (composer) {
             const Term::Composer::Page left = m_box.turnPage(m_pages.take(id));
-            if (!m_sid.isEmpty()) m_pages.insert(m_sid, left);
+            if (!from.isEmpty()) m_pages.insert(from, left);
             m_scroll.start();
         }
-        m_sid = id;
         m_tabsAge.invalidate();
     }
 
@@ -1000,6 +1048,108 @@ private:
         overridesChanged();
     }
 
+    // Returns whether it goes on in the background and calls next() itself.
+    bool memoryCommand(const QString &arg) {
+        static const QRegularExpression spaces(QStringLiteral("\\s+"));
+        const QString verb = arg.section(spaces, 0, 0);
+        QString rest = arg.section(spaces, 1);
+        MemoryStore memory(m_req.dir);
+        const QList<MemoryStore::Entry> entries = memory.entries();
+        const QList<MemoryStore::Suggestion> pending = memory.pending();
+        QString error;
+        if (verb.isEmpty()) {
+            if (entries.isEmpty()) err(QStringLiteral("Nothing is remembered yet. /memory add <text> saves something."));
+            listMemory(entries);
+            if (!pending.isEmpty()) listSuggestions(pending);
+        } else if (verb == QLatin1String("add")) {
+            auto where = MemoryStore::Scope::Global;
+            if (rest.section(spaces, 0, 0) == QLatin1String("--project")) {
+                where = MemoryStore::Scope::Project;
+                rest = rest.section(spaces, 1);
+            }
+            if (!memory.add(where, rest, &error)) err(error);
+            else err(QStringLiteral("Remembered for %1.").arg(where == MemoryStore::Scope::Global ? QStringLiteral("all projects")
+                                                                                                 : QStringLiteral("this project")));
+        } else if (verb == QLatin1String("forget") || verb == QLatin1String("edit")) {
+            const int n = rest.section(spaces, 0, 0).toInt();
+            const QString text = verb == QLatin1String("edit") ? rest.section(spaces, 1) : QString();
+            if (n < 1 || n > entries.size() || (verb == QLatin1String("edit") && text.isEmpty())) {
+                err(QStringLiteral("Use /memory forget <number> or /memory edit <number> <text>; /memory lists them."));
+            } else if (!memory.replace(entries[n - 1].scope, entries[n - 1].text, text, &error)) {
+                err(error);
+            } else {
+                err(text.isEmpty() ? QStringLiteral("Forgotten.") : QStringLiteral("Changed."));
+                if (text.isEmpty()) listMemory(memory.entries());
+            }
+        } else if (verb == QLatin1String("keep") || verb == QLatin1String("drop")) {
+            QList<MemoryStore::Suggestion> chosen;
+            if (rest == QLatin1String("all")) {
+                chosen = pending;
+            } else {
+                for (const QString &word : rest.split(spaces, Qt::SkipEmptyParts)) {
+                    const int n = word.toInt();
+                    if (n >= 1 && n <= pending.size()) chosen << pending[n - 1];
+                }
+            }
+            if (chosen.isEmpty()) err(QStringLiteral("Use /memory %1 <numbers> or all; /memory lists the suggestions.").arg(verb));
+            int done = 0;
+            for (const MemoryStore::Suggestion &s : std::as_const(chosen)) {
+                if (verb == QLatin1String("drop")) memory.drop(s);
+                else if (!memory.accept(s, &error)) { err(error); continue; }
+                ++done;
+            }
+            if (done) err(QStringLiteral("%1 %2.").arg(verb == QLatin1String("keep") ? QStringLiteral("Saved") : QStringLiteral("Dropped")).arg(done));
+            if (done && !memory.pending().isEmpty()) listSuggestions(memory.pending());
+        } else if (verb == QLatin1String("auto") && (rest == QLatin1String("on") || rest == QLatin1String("off"))) {
+            MemoryStore::setAutomatic(rest == QLatin1String("on"));
+            err(QStringLiteral("Automatic suggestions are %1.").arg(rest));
+        } else if (verb == QLatin1String("update")) {
+            if (m_sid.isEmpty()) {
+                err(QStringLiteral("There is no session to learn from yet."));
+                return false;
+            }
+            if (m_learning) {
+                err(QStringLiteral("Still reading the session."));
+                return false;
+            }
+            m_learning = true;
+            err(Term::paint(QStringLiteral("  Reading your messages…"), "2"));
+            m_orch->suggestMemories(m_sid, m_req.dir, 0, [this](int added, const QString &error) {
+                m_learning = false;
+                const QList<MemoryStore::Suggestion> waiting = MemoryStore(m_req.dir).pending();
+                if (!error.isEmpty()) err(error);
+                else if (waiting.isEmpty()) err(QStringLiteral("Nothing new to remember."));
+                else listSuggestions(waiting);
+                Q_UNUSED(added)
+                next();
+            });
+            return true;
+        } else {
+            err(QStringLiteral("Use /memory [add [--project] <text> | update | keep | drop | edit | forget | auto on|off]."));
+        }
+        return false;
+    }
+
+    void listMemory(const QList<MemoryStore::Entry> &entries) {
+        for (int i = 0; i < entries.size(); ++i) {
+            err(QStringLiteral("  %1  %2 %3").arg(i + 1, 2).arg(Term::sanitized(entries[i].text), Term::paint(
+                entries[i].scope == MemoryStore::Scope::Global ? QStringLiteral("global") : QStringLiteral("project"), "2")));
+        }
+    }
+
+    void listSuggestions(const QList<MemoryStore::Suggestion> &pending) {
+        err(QStringLiteral("Suggested, not saved yet:"));
+        for (int i = 0; i < pending.size(); ++i) {
+            const MemoryStore::Suggestion &s = pending[i];
+            const QString what = s.old.isEmpty() ? QStringLiteral("add \"%1\"").arg(s.text)
+                : s.text.isEmpty()               ? QStringLiteral("remove \"%1\"").arg(s.old)
+                                                 : QStringLiteral("change \"%1\" to \"%2\"").arg(s.old, s.text);
+            err(QStringLiteral("  %1  %2 %3").arg(i + 1, 2).arg(Term::sanitized(what), Term::paint(
+                s.scope == MemoryStore::Scope::Global ? QStringLiteral("global") : QStringLiteral("project"), "2")));
+        }
+        err(QStringLiteral("/memory keep <numbers|all> saves them, /memory drop <numbers|all> discards them."));
+    }
+
     struct Option {
         QString id;
         QString label;
@@ -1154,14 +1304,19 @@ private:
         return buttons << agents;
     }
 
-    // This project's sessions that are open as tabs, here or in the IDE, oldest first.
+    // The stored flag outlives a run, so it alone would bring every old session back as a tab: here
+    // only the ones opened since starting have one, and the rest are in the history.
+    bool isTab(const SessionSummary &s) const {
+        return s.id == m_sid || (m_opened.contains(s.id) && s.isOpenTab && !s.archived && s.turnCount > 0);
+    }
+
+    // This project's sessions that are open as tabs, the current one first, then the latest.
     QList<SessionSummary> openTabs() const {
         QList<SessionSummary> tabs;
         for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) {
             if (canonical(s.projectPath) != m_req.dir) continue;
-            if (s.id == m_sid || (s.isOpenTab && !s.archived && s.turnCount > 0)) tabs << s;
+            if (isTab(s)) tabs << s;
         }
-        // The current one, then the latest.
         std::sort(tabs.begin(), tabs.end(), [this](const SessionSummary &a, const SessionSummary &b) {
             if ((a.id == m_sid) != (b.id == m_sid)) return a.id == m_sid;
             return a.updatedMs > b.updatedMs;
@@ -1187,7 +1342,7 @@ private:
         m_history.clear();
         for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) {
             if (canonical(s.projectPath) != m_req.dir) continue;
-            if (s.id == m_sid || (s.isOpenTab && !s.archived && s.turnCount > 0)) m_tabs << s;
+            if (isTab(s)) m_tabs << s;
             else if (s.turnCount > 0) m_history << s;
         }
         std::sort(m_tabs.begin(), m_tabs.end(), [this](const SessionSummary &a, const SessionSummary &b) {
@@ -1212,19 +1367,23 @@ private:
         for (const SessionSummary &s : std::as_const(tabs)) {
             const QString id = s.id;
             const bool current = id == m_sid;
-            // ◐ working, ? waiting for an answer, ● finished while you were elsewhere (unread).
+            // A spinner while working, ? waiting for an answer, ● finished while you were elsewhere (unread).
             QString mark;
             const char *code = current ? "1;30;46" : "0"; // the one on screen is filled in
             const State state = current ? m_state : m_parked.value(id).state;
-            if (state != State::Idle) {
-                mark = state == State::Running ? QStringLiteral("◐") : QStringLiteral("?");
-                if (!current) code = "33";
+            const char *markCode = nullptr;
+            const bool running = state == State::Running;
+            if (running) {
+                if (!current) markCode = "36";
+            } else if (state != State::Idle) {
+                mark = QStringLiteral("?");
+                if (!current) code = "1;33"; // it needs you
             } else if (m_parked.contains(id)) {
                 mark = QStringLiteral("●");
                 code = "32";
             }
             items << Term::Composer::Item{mark, code, tabTitle(s.title, width), current,
-                                          [this, id] { if (id != m_sid) resumeCommand(id); }, [this, id] { closeTab(id); }};
+                                          [this, id] { if (id != m_sid) resumeCommand(id); }, [this, id] { closeTab(id); }, running, markCode};
         }
         return items;
     }
@@ -1248,9 +1407,10 @@ private:
         const int shown = items.size() > most ? most - 1 : items.size();
         QList<Term::Button> buttons;
         for (const Term::Composer::Item &item : items.mid(0, shown)) {
-            const QString text = (item.current ? QStringLiteral("▸ ") : QString()) + (item.mark.isEmpty() ? QString() : item.mark + QLatin1Char(' '))
+            const QString text = (item.current ? QStringLiteral("▸ ") : QString()) + (item.running ? m_box.spinner() + QLatin1Char(' ')
+                    : item.mark.isEmpty() ? QString() : item.mark + QLatin1Char(' '))
                 + item.title;
-            buttons << Term::Button{item.current ? QLatin1Char(' ') + text + QLatin1Char(' ') : text, item.code, item.open};
+            buttons << Term::Button{item.current ? QLatin1Char(' ') + text + QLatin1Char(' ') : text, item.markCode ? item.markCode : item.code, item.open};
             buttons << Term::Button{QStringLiteral("×"), "2", item.close, true};
         }
         if (items.size() > shown) {
@@ -1323,6 +1483,128 @@ private:
         }
     }
 
+    void connectVoice() {
+        connect(&m_recorder, &VoiceRecorder::finished, this, [this](const QString &wavPath) {
+            m_voice = Voice::Transcribing; // the recorder also stops by itself, at its limit
+            m_speech.transcribe(wavPath);  // may fail before it returns
+        });
+        connect(&m_recorder, &VoiceRecorder::failed, this, [this](const QString &message) { voiceFailed(message); });
+        connect(&m_speech, &SpeechToText::failed, this, [this](const QString &message) { voiceFailed(message); });
+        connect(&m_speech, &SpeechToText::done, this, [this](const QString &text) {
+            m_voice = Voice::Off;
+            // Into the box, never sent: it is for the user to read over first.
+            const QString draft = m_box.draft();
+            const bool apart = draft.isEmpty() || draft.back().isSpace();
+            m_box.type((apart ? QString() : QStringLiteral(" ")) + Term::sanitized(text));
+        });
+        connect(&m_speech, &SpeechToText::downloadProgress, this, [this](qint64 received, qint64 total) {
+            m_received = received;
+            m_total = total;
+        });
+        connect(&m_speech, &SpeechToText::downloaded, this, [this] {
+            m_voice = Voice::Off;
+            refreshVoice();
+            err(m_voiceReady ? QStringLiteral("  The speech model is downloaded. Ctrl-R records.")
+                             : QStringLiteral("  The speech model is downloaded. /voice setup says what else is needed."));
+        });
+    }
+
+    // Voice input is offered only once everything it needs is here.
+    void refreshVoice() {
+        m_voiceReady = !VoiceRecorder::findTool().isEmpty() && SpeechToText::setupProblem().isEmpty();
+        m_box.commands.clear();
+        for (const Term::Command &command : chatCommands) {
+            if (m_voiceReady || QLatin1String(command.name) != QLatin1String("voice")) m_box.commands << command;
+        }
+    }
+
+    // Ctrl-R and /voice: starts recording, or ends it to be written down.
+    void toggleVoice() {
+        if (!composer) return err(QStringLiteral("Voice input needs the full-screen chat."));
+        if (m_voice == Voice::Recording) return finishRecording();
+        if (m_voice != Voice::Off) return; // one thing at a time
+        // Asked again each time: a tool or the model may have come or gone.
+        refreshVoice();
+        if (!m_voiceReady) return;
+        QString problem;
+        if (!m_recorder.start(&problem)) return voiceFailed(problem);
+        m_voice = Voice::Recording;
+    }
+
+    void finishRecording() {
+        m_voice = Voice::Transcribing;
+        m_recorder.stop();
+    }
+
+    void voiceFailed(const QString &message) {
+        m_voice = Voice::Off;
+        err(Term::sanitized(message));
+    }
+
+    // Ends whatever voice input is under way, leaving nothing behind. False if there was none.
+    bool cancelVoice() {
+        if (m_voice == Voice::Off) return false;
+        m_voice = Voice::Off;
+        m_recorder.cancel();
+        m_speech.cancel();
+        return true;
+    }
+
+    // For Esc and Ctrl-C. During a run they stop that, rather than a download in the background.
+    bool dropVoice() {
+        const bool download = m_voice == Voice::Downloading;
+        if ((download && m_state != State::Idle) || !cancelVoice()) return false;
+        if (download) err(QStringLiteral("  Download cancelled."));
+        return true;
+    }
+
+    QString voiceNotice() const {
+        // A question keeps its own hint: Esc declines it.
+        if (m_voice == Voice::Off || m_state == State::Asking) return {};
+        if (m_voice == Voice::Recording) return QStringLiteral("  Recording… Ctrl-R to finish, Esc to cancel");
+        if (m_voice == Voice::Transcribing) return QStringLiteral("  Transcribing…");
+        QString text = QStringLiteral("  Downloading the speech model…");
+        if (m_total > 0) text += QStringLiteral(" %1% of %2 MB").arg(m_received * 100 / m_total).arg((m_total + 500000) / 1000000);
+        if (m_state == State::Idle) text += QStringLiteral(" · Esc to cancel");
+        return text;
+    }
+
+    void voiceCommand(const QString &arg) {
+        refreshVoice();
+        if (arg.isEmpty()) {
+            if (composer && m_voice == Voice::Off && !m_voiceReady)
+                return err(QStringLiteral("  Voice input is not set up. /voice setup says what is needed."));
+            return toggleVoice();
+        }
+        if (arg != QLatin1String("setup")) return err(QStringLiteral("Use /voice to start and stop recording, or /voice setup."));
+        if (m_voice == Voice::Downloading) return err(QStringLiteral("  The speech model is still downloading."));
+        const bool recorder = !VoiceRecorder::findTool().isEmpty();
+        if (!recorder) {
+            QString error;
+            m_recorder.start(&error); // with no tool it only says which one to install
+            err(Term::sanitized(error));
+        }
+        const QString problem = SpeechToText::setupProblem();
+        if (!problem.isEmpty()) err(Term::sanitized(problem));
+        else if (recorder) err(QStringLiteral("  Voice input is ready. Ctrl-R records."));
+        // Offered only when the model is all that is missing, and is the one that can be fetched.
+        if (!composer || !recorder || problem.isEmpty() || SpeechToText::findTool().isEmpty()
+            || !qEnvironmentVariableIsEmpty("PL_AI_WHISPER_MODEL") || m_voice != Voice::Off) {
+            return;
+        }
+        // A list, not ask(): a yes to that answers the route.
+        m_box.pick(QStringLiteral("Download the speech model (about 148 MB)?"),
+                   {{QStringLiteral("Download"), QStringLiteral("about 148 MB"), [this] { downloadModel(); }, {}},
+                    {QStringLiteral("Not now"), QString(), [] {}, {}}});
+    }
+
+    void downloadModel() {
+        if (m_voice != Voice::Off) return;
+        m_voice = Voice::Downloading;
+        m_received = m_total = 0;
+        m_speech.downloadModel(); // may fail before it returns
+    }
+
     // What to do once nothing is running.
     void next() {
         // A command that answers late may find that a prompt has started a run meanwhile.
@@ -1346,6 +1628,31 @@ private:
             if (cfg.isProviderEnabled(cli)) enabled << cli;
         }
         return enabled;
+    }
+
+    bool reviewCommand(const QString &arg) {
+        if (m_state != State::Idle) {
+            err(QStringLiteral("Wait for the current run to finish before running /review."));
+            return false;
+        }
+        if (enabledClis().isEmpty() && !AiRunner::detectInstalledClis().isEmpty()) {
+            err(QStringLiteral("Every agent is off. Click one above the box, or use /agents <name> on."));
+            return false;
+        }
+        if (m_sid.isEmpty()) newSession();
+        m_leaveWarned = false;
+        m_exitConfirmAge.invalidate();
+        m_state = State::Running;
+        m_findings = 0;
+        m_unverified = false;
+        m_declined = false;
+        const Block last = m_tally.block;
+        m_tally = tallyFrom(m_orch->session(m_sid));
+        m_tally.block = last;
+        m_turn.start();
+        if (!m_req.json && !composer) m_spinner.start([this] { return working(); });
+        m_orch->runReviewNow(m_sid, arg);
+        return true;
     }
 
     void submit(const QString &prompt) {
@@ -1494,9 +1801,8 @@ private:
         return QStringLiteral("+%1 −%2").arg(file.value(QStringLiteral("ins")).toInt()).arg(file.value(QStringLiteral("del")).toInt());
     }
 
-    // Every file changed in this session, as its latest change left it, that change first.
-    void diffCommand(const QString &arg) {
-        const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
+    // Every file changed in a session, as its latest change left it, that change first.
+    static QList<QJsonObject> changedFiles(const HarnessSession *s) {
         QList<QJsonObject> files;
         QSet<QString> seen;
         for (qsizetype i = s ? s->timeline.size() : 0; i-- > 0;) {
@@ -1507,7 +1813,191 @@ private:
                 seen.insert(path);
             }
         }
+        return files;
+    }
+
+    static bool isMediaFile(const QString &path) {
+        static const QStringList videos = {QStringLiteral("mp4"), QStringLiteral("mov"), QStringLiteral("webm")};
+        return isImageFile(path) || videos.contains(QFileInfo(path).suffix().toLower());
+    }
+
+    // The images and videos a piece of an agent's text names.
+    static QStringList mediaNamed(const QString &text) {
+        static const QString ext = QStringLiteral(R"(\.(?:png|jpe?g|gif|webp|bmp|tiff?|heic|avif|mp4|mov|webm))");
+        // Quoted, linked or in backticks, a name may hold spaces; bare, it may not.
+        static const QRegularExpression named(
+            QStringLiteral(R"x(`([^`\n]+%1)`|\]\(<?([^)\n>]+%1)>?\)|"([^"\n]+%1)"|'([^'\n]+%1)'|([^\s`"'()\[\]<>=:,;*]+%1)\b)x").arg(ext),
+            QRegularExpression::CaseInsensitiveOption);
+        QStringList found;
+        for (auto it = named.globalMatch(text); it.hasNext();) {
+            const auto m = it.next();
+            found << m.captured(m.lastCapturedIndex());
+        }
+        return found;
+    }
+
+    // What the user attached, and what an agent looked at, made or named, the newest first. Only files still there.
+    QList<Term::Composer::SideItem> sharedMedia(const HarnessSession &s) {
+        struct Shared {
+            QString path, by;
+            qint64 at;
+        };
+        QList<Shared> found;
+        QSet<QString> seen;
+        const QDir project(s.projectPath.isEmpty() ? m_req.dir : s.projectPath);
+        const auto add = [&](const QString &name, const QString &by, qint64 at) {
+            if (name.isEmpty() || !isMediaFile(name)) return false;
+            const QFileInfo file(project.absoluteFilePath(name));
+            if (!file.isFile()) return false;
+            const QString path = file.canonicalFilePath();
+            if (!seen.contains(path)) found << Shared{path, by, at};
+            seen.insert(path);
+            return true;
+        };
+        for (const TimelineEvent &ev : s.timeline) { // first, so that what the user sent stays theirs
+            if (ev.kind != TimelineEventKind::UserMessage) continue;
+            for (const QJsonValue &v : ev.meta.value(QStringLiteral("attachments")).toArray()) add(v.toString(), QStringLiteral("you"), ev.timestampMs);
+        }
+        for (const TimelineEvent &ev : s.timeline) {
+            const QString by = ev.provider ? cliLabel(*ev.provider) : QStringLiteral("agent");
+            QString text;
+            if (ev.kind == TimelineEventKind::ToolCall) {
+                // What a tool was asked for, never what it said back: one listing would flood the tab.
+                text = Term::toolTarget(QJsonDocument::fromJson(ev.detail.toUtf8()).object());
+                if (add(text, by, ev.timestampMs)) continue;
+            } else if (ev.kind == TimelineEventKind::AssistantText || ev.kind == TimelineEventKind::VerifyReport) {
+                text = ev.body;
+            } else if (ev.kind == TimelineEventKind::ChangesDiff) {
+                for (const QJsonValue &v : ev.meta.value(QStringLiteral("files")).toArray()) {
+                    add(v.toObject().value(QStringLiteral("path")).toString(), by, ev.timestampMs);
+                }
+                continue;
+            }
+            for (const QString &name : mediaNamed(text)) add(name, by, ev.timestampMs);
+        }
+        std::stable_sort(found.begin(), found.end(), [](const Shared &a, const Shared &b) { return a.at > b.at; });
+        QList<Term::Composer::SideItem> items;
+        for (const Shared &one : std::as_const(found)) {
+            const QFileInfo file(one.path);
+            const QString size = QLocale::c().formattedDataSize(file.size(), 1, QLocale::DataSizeTraditionalFormat);
+            items << Term::Composer::SideItem{one.path, file.fileName(), {}, one.by + QStringLiteral(" · ") + size, {},
+                                              [this, path = one.path] { openMedia(path); }};
+        }
+        return items;
+    }
+
+    // In whatever the system shows such files with.
+    void openMedia(const QString &path) {
+#ifdef __APPLE__
+        const QString opener = QStringLiteral("open");
+#else
+        const QString opener = QStringLiteral("xdg-open");
+#endif
+        if (!QProcess::startDetached(opener, {path})) err(QStringLiteral("Could not open %1").arg(path));
+    }
+
+    // Where Pluminate is installed, matching PlumTerm's launch.rs.
+    static QString findPluminate(bool allowLite = true) {
+        QStringList candidates;
+#ifdef __APPLE__
+        const QString home = QDir::homePath();
+        const QStringList apps = allowLite
+            ? QStringList{QStringLiteral("Pluminate.app"), QStringLiteral("Pluminate (Lite).app")}
+            : QStringList{QStringLiteral("Pluminate.app")};
+        for (const QString &app : apps) {
+            candidates << QStringLiteral("/Applications/") + app << home + QStringLiteral("/Applications/") + app;
+        }
+#elif defined(_WIN32)
+        Q_UNUSED(allowLite)
+        const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
+        if (!localAppData.isEmpty()) candidates << QDir(localAppData).filePath(QStringLiteral("Pluminate/pluminate.exe"));
+#else
+        Q_UNUSED(allowLite)
+        if (const QString onPath = QStandardPaths::findExecutable(QStringLiteral("pluminate")); !onPath.isEmpty())
+            candidates << onPath;
+        candidates << QDir::homePath() + QStringLiteral("/.local/bin/pluminate");
+#endif
+        for (const QString &c : std::as_const(candidates)) {
+            if (QFileInfo::exists(c)) return c;
+        }
+        return {};
+    }
+
+    static bool launchPluminate(const QString &app, const QString &target) {
+#ifdef __APPLE__
+        return QProcess::startDetached(QStringLiteral("open"), {QStringLiteral("-a"), app, target});
+#else
+        return QProcess::startDetached(app, {target});
+#endif
+    }
+
+    void openInPluminate(bool changes) {
+        const QString target = m_req.dir;
+        if (changes) {
+            QDir d(target);
+            QString git;
+            for (int depth = 0; depth < 32; ++depth) {
+                const QString cand = d.filePath(QStringLiteral(".git"));
+                if (QFileInfo::exists(cand)) { git = cand; break; }
+                if (!d.cdUp()) break;
+            }
+            const QString app = findPluminate(/*allowLite=*/false);
+            if (!git.isEmpty() && !app.isEmpty() && launchPluminate(app, git)) return;
+            // Fallback when Pluminate isn't installed: open the diff view in the chat.
+            showDiff({});
+            return;
+        }
+        const QString app = findPluminate(/*allowLite=*/true);
+        if (!app.isEmpty() && QFileInfo(target).isDir() && launchPluminate(app, target)) return;
+        m_copied = app.isEmpty()
+            ? QStringLiteral("  Pluminate is not installed (pluminate.com/download.html)")
+            : QStringLiteral("  Could not open folder in Pluminate");
+        m_copiedAge.start();
+        if (m_box.active()) m_box.refresh();
+    }
+
+    // For the right pane, gathered again only once the session has moved on.
+    Term::Composer::Side sideContent() {
+        const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
+        if (!s) return {};
+        const QString revision = s->timeline.isEmpty() ? QString()
+            : QStringLiteral("%1/%2/%3").arg(s->timeline.size()).arg(s->timeline.last().id).arg(m_state == State::Idle);
+        if (m_side.session == m_sid && m_side.revision == revision) return m_side;
+        m_side = {m_sid, revision, {}, {}};
+        for (const QJsonObject &file : changedFiles(s)) {
+            const QString path = file.value(QStringLiteral("path")).toString();
+            m_side.changes << Term::Composer::SideItem{path, path, counts(file), {}, diffLines(file, {}, 3000), {}};
+        }
+        m_side.media = sharedMedia(*s);
+        return m_side;
+    }
+
+    void mediaCommand() {
+        const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
+        const QList<Term::Composer::SideItem> media = s ? sharedMedia(*s) : QList<Term::Composer::SideItem>();
+        if (media.isEmpty()) return err(QStringLiteral("No images or videos shared in this session yet."));
+        if (composer && m_box.showSide(Term::Composer::Media)) return;
+        if (composer) {
+            QList<Term::Choice> choices;
+            for (const Term::Composer::SideItem &item : media) choices << Term::Choice{item.label, item.note, item.act};
+            return m_box.pick(QStringLiteral("Media"), choices);
+        }
+        for (const Term::Composer::SideItem &item : media) err(item.key + QStringLiteral("  ") + item.note);
+    }
+
+    void diffCommand(const QString &arg) {
+        const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
+        const QList<QJsonObject> files = changedFiles(s);
         if (files.isEmpty()) return err(QStringLiteral("No changes recorded in this session yet."));
+        if (composer && Term::Composer::sideFits()) { // beside the conversation, where there is room
+            QStringList matching;
+            for (const QJsonObject &file : files) {
+                const QString path = file.value(QStringLiteral("path")).toString();
+                if (!arg.isEmpty() && (arg == QLatin1String("all") || path.contains(arg, Qt::CaseInsensitive))) matching << path;
+            }
+            if (!arg.isEmpty() && matching.isEmpty()) return err(QStringLiteral("No changed file matches '%1'.").arg(arg));
+            if (m_box.showSide(Term::Composer::Changes, matching)) return;
+        }
         if (arg.isEmpty() && composer && files.size() > 1) {
             QList<Term::Choice> choices{{QStringLiteral("all"), QStringLiteral("%1 files").arg(files.size()),
                                          [this] { diffCommand(QStringLiteral("all")); }}};
@@ -1526,8 +2016,7 @@ private:
         if (!found) err(QStringLiteral("No changed file matches '%1'.").arg(arg));
     }
 
-    static QStringList diffLines(const QJsonObject &file, const QString &indent = {}) {
-        static constexpr int most = 500;
+    static QStringList diffLines(const QJsonObject &file, const QString &indent = {}, int most = 500) {
         QStringList shown;
         // From the first hunk on: what comes before only repeats the name.
         QString rawDiff = file.value(QStringLiteral("diff")).toString();
@@ -1633,6 +2122,7 @@ private:
 
     struct Used {
         QString agent, model;
+        QString reported; // the model the CLI said it ran
         int runs = 0;
         qint64 in = 0, out = 0;
         double cost = 0;
@@ -1672,9 +2162,10 @@ private:
             m_runsRead += line.size();
             const QJsonObject o = QJsonDocument::fromJson(line).object();
             if (o.isEmpty()) continue;
-            Used used{o.value(QStringLiteral("provider")).toString(), o.value(QStringLiteral("model")).toString(), 1};
+            Used used{o.value(QStringLiteral("provider")).toString(), o.value(QStringLiteral("model")).toString(), {}, 1};
             const qint64 in = o.value(QStringLiteral("inputTokens")).toInteger(-1);
             used.estimated = in < 0;
+            used.reported = o.value(QStringLiteral("reportedModel")).toString();
             used.in = in < 0 ? o.value(QStringLiteral("estPromptTokens")).toInteger() : in;
             used.out = qMax<qint64>(0, o.value(QStringLiteral("outputTokens")).toInteger());
             used.cost = qMax(0.0, o.value(QStringLiteral("costUsd")).toDouble());
@@ -1741,23 +2232,33 @@ private:
                 if (model.isEmpty()) model = last->used.model;
             }
         }
-        facts << Term::Button{model.isEmpty() ? agent : agent + QLatin1Char(' ') + model, "33", {}};
+        QString who = model.isEmpty() ? agent : agent + QLatin1Char(' ') + model;
+        // Claude's model name says enough by itself: "claude-sonnet".
+        const QString claude = cliLabel(CliAgent::Claude);
+        if (agent == claude && model.isEmpty() && m_orch) model = m_orch->reportedModel(m_sid);
+        if (agent == claude && model.isEmpty()) {
+            // Its own default: what the last such run turned out to be, this session's first.
+            QString elsewhere;
+            const auto &all = runs();
+            for (auto run = all.crbegin(); run != all.crend() && model.isEmpty(); ++run) {
+                if (run->used.agent != claude || !run->used.model.isEmpty()) continue;
+                if (!m_sid.isEmpty() && run->session == m_sid) model = run->used.reported;
+                if (elsewhere.isEmpty()) elsewhere = run->used.reported;
+            }
+            if (model.isEmpty()) model = elsewhere;
+        }
+        if (agent == claude && !model.isEmpty()) {
+            who = model.startsWith(QLatin1String("claude-")) ? model : QStringLiteral("claude-") + model;
+        }
+        facts << Term::Button{who, "33", {}};
         switch (permissionModeFromString(QSettings().value(QStringLiteral("ai/permissionMode"), QStringLiteral("autoEdit")).toString())) {
         case PermissionMode::FullAuto: facts << Term::Button{QStringLiteral("full auto"), "31", {}}; break;
         case PermissionMode::AutoEdit: facts << Term::Button{QStringLiteral("auto-edit"), "35", {}}; break;
         default: facts << Term::Button{QStringLiteral("read-only"), "35", {}};
         }
-        if (!on.isEmpty()) {
-            refreshDiff(m_req.dir);
-            if (m_diffIns > 0 || m_diffDel > 0) {
-                facts << Term::Button{QStringLiteral("+%1").arg(m_diffIns), "32", {}};
-                facts << Term::Button{QStringLiteral("-%1").arg(m_diffDel), "31", {}, true};
-            }
-        }
         if (s && s->totalInputTokens + s->totalOutputTokens > 0) {
             facts << Term::Button{QStringLiteral("↑%1 ↓%2").arg(compact(s->totalInputTokens), compact(s->totalOutputTokens)), "32", {}};
         }
-        if (s && s->totalCostUsd > 0) facts << Term::Button{QStringLiteral("$%1").arg(s->totalCostUsd, 0, 'f', 2), "31", {}};
         const auto working = std::count_if(m_parked.cbegin(), m_parked.cend(), [](const Parked &p) { return p.state != State::Idle; });
         if (working > 0) facts << Term::Button{QStringLiteral("%1 working in other tabs").arg(working), "36", {}};
         return facts;
@@ -1853,6 +2354,7 @@ private:
     }
 
     void quit(int code) {
+        cancelVoice(); // no recorder is left running
         m_code = code;
         m_app.quit();
     }
@@ -1916,6 +2418,8 @@ private:
 
     void ask(const RouteProposal &proposal) {
         m_state = State::Asking;
+        // Ctrl-R is ignored while a question is up, so what was said is written down now.
+        if (m_voice == Voice::Recording) finishRecording();
         Term::Spinner::clear();
         const QString model = proposal.model.isEmpty() ? QString() : QStringLiteral(" · ") + proposal.model;
         const TaskPlan *plan = m_orch->plan(m_sid);
@@ -1992,6 +2496,7 @@ private:
     void interrupted(int sig) {
         if (composer && sig == SIGINT && m_box.copySelected()) return; // once: the next one stops or leaves
         if (composer && sig == SIGINT && m_box.closeList()) return;
+        if (sig == SIGINT && dropVoice()) return;
         if (m_state == State::Idle) {
             if (composer && sig == SIGINT && !m_box.empty()) return m_box.setDraft(QString());
             if (sig == SIGINT && m_req.chat) {
@@ -2176,6 +2681,9 @@ private:
 
     void connectOrchestrator() {
         HarnessOrchestrator *orch = m_orch.get();
+        connect(orch, &HarnessOrchestrator::memoriesSuggested, this, [](int count) {
+            err(Term::paint(QStringLiteral("  %1 memory suggestion(s) waiting · /memory shows them").arg(count), "2"));
+        });
         connect(orch, &HarnessOrchestrator::liveTextDelta, this, [this](const QString &id, const QString &delta) {
             if (id != m_sid && !m_parked.contains(id)) return;
             if (m_req.json) {
@@ -2390,7 +2898,7 @@ private:
             const HarnessSession *s = m_orch->session(id);
             if (!s) continue;
             if (s->turns.isEmpty() && s->timeline.isEmpty()) blank << id;
-            else if (m_orch->openTabIds().size() > 1) m_orch->closeSessionTab(id);
+            else if (m_orch->openTabIds().size() > 1) m_orch->closeSessionTab(id, true, false); // nobody would be left to hear
         }
         m_orch.reset();
         for (const QString &id : std::as_const(blank)) HarnessSessionStore().deleteSession(id);
@@ -2403,12 +2911,19 @@ private:
     Input m_input;
     Term::Spinner m_spinner;
     Term::Composer m_box;
+    VoiceRecorder m_recorder;
+    SpeechToText m_speech;
+    Voice m_voice = Voice::Off;
+    bool m_voiceReady = false;
+    qint64 m_received = 0; // of the model download
+    qint64 m_total = 0;
     QElapsedTimer m_turn;
     Term::Markdown m_markdown;
     std::optional<CliAgent> m_cli;
     QString m_model;
     std::optional<ReasoningEffort> m_effort;
     bool m_overridden = false; // a command changed the three above
+    bool m_learning = false;   // /memory update is waiting for its answer
     QStringList m_listed;      // what /resume last showed, by number
     QMap<QString, bool> m_options; // chosen before the session exists
     QMap<QString, Parked> m_parked; // by session id
@@ -2417,6 +2932,7 @@ private:
     QMap<QString, Term::Composer::Page> m_pages; // what other tabs had on screen, by session id
     QElapsedTimer m_scroll;             // moves the long tab titles
     bool m_leaveWarned = false;
+    QSet<QString> m_opened;       // sessions that have been on screen in this run
     QList<SessionSummary> m_tabs; // as of m_tabsAge
     QList<SessionSummary> m_history; // previous sessions in this folder, as of m_tabsAge
     QElapsedTimer m_tabsAge;
@@ -2430,6 +2946,7 @@ private:
     QElapsedTimer m_exitConfirmAge; // first Ctrl-C arms exit confirmation
     QStringList m_images;   // by the number of their placeholder, from 1
     QStringList m_attached; // go with the next prompt, having no placeholder
+    Term::Composer::Side m_side; // what the right pane shows
     std::optional<QString> m_thinking; // the thought still being written; none while there is no thinking
     QString m_branch;       // as of m_branchAge
     QElapsedTimer m_branchAge;

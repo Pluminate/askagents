@@ -214,11 +214,12 @@ private slots:
         QCOMPARE(ev->tool, QString("read_file"));
 
         // Session init
-        const QString sessLine = R"({"type":"system","subtype":"init","session_id":"claude-sess-42"})";
+        const QString sessLine = R"({"type":"system","subtype":"init","session_id":"claude-sess-42","model":"claude-sonnet-5-6"})";
         ev = parseLine(CliAgent::Claude, sessLine);
         QVERIFY(ev.has_value());
         QCOMPARE(ev->type, AiEventType::Session);
         QCOMPARE(ev->cliSessionId, QString("claude-sess-42"));
+        QCOMPARE(ev->model, QString("claude-sonnet-5-6"));
 
         // Result with tokens and cost
         const QString resLine = R"({"type":"result","result":"Done","is_error":false,"usage":{"input_tokens":100,"cache_creation_input_tokens":50,"cache_read_input_tokens":25,"output_tokens":40},"total_cost_usd":0.0052})";

@@ -86,6 +86,17 @@ bool macCmdCPressed() {
     return macSeesCmdC() && isTerminalFrontmost() && isCommandKeyDown(kKeyC);
 }
 
+// The system's "natural scrolling" switch, which is on until turned off. Over SSH the mouse is another
+// machine's. PL_AI_NATURAL_SCROLL=0 or 1 overrides it.
+bool macNaturalScrolling() {
+    if (qEnvironmentVariableIsSet("PL_AI_NATURAL_SCROLL")) return qEnvironmentVariableIntValue("PL_AI_NATURAL_SCROLL") != 0;
+    if (qEnvironmentVariableIsSet("SSH_TTY") || qEnvironmentVariableIsSet("SSH_CONNECTION")) return false;
+    @autoreleasepool {
+        NSNumber *natural = [[NSUserDefaults standardUserDefaults] objectForKey:@"com.apple.swipescrolldirection"];
+        return natural ? natural.boolValue : true;
+    }
+}
+
 bool hasClipboardImage() {
     @autoreleasepool {
         NSPasteboard *board = [NSPasteboard generalPasteboard];

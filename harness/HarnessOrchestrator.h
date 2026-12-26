@@ -62,7 +62,7 @@ public:
     QString createSession(const QString &title = QString());
     bool openSession(const QString &sessionId);
     // With replaceLast, closing the only tab opens a blank session in its place.
-    void closeSessionTab(const QString &sessionId, bool replaceLast = true);
+    void closeSessionTab(const QString &sessionId, bool replaceLast = true, bool suggest = true);
     void deleteSession(const QString &sessionId);
     void renameSession(const QString &sessionId, const QString &newTitle);
     void setSessionPinned(const QString &sessionId, bool pinned);
@@ -78,6 +78,8 @@ public:
     HarnessSession *mutableSession(const QString &sessionId);
     int runningSessionCount() const;
     bool isSessionRunning(const QString &sessionId) const;
+    // The model the running CLI says it is using; empty when nothing runs or it does not say.
+    QString reportedModel(const QString &sessionId) const { return m_activeRuns.value(sessionId).reportedModel; }
 
     // Session settings & toggles
     void setSessionPresetActive(const QString &sessionId, const QString &presetId, bool active);
@@ -115,13 +117,16 @@ public:
     void continueInterrupted(const QString &sessionId);
 
     // Review, verify, fix, compaction, worktree actions
-    void runReviewNow(const QString &sessionId);
+    void runReviewNow(const QString &sessionId, const QString &focus = {});
     void runVerifyNow(const QString &sessionId);
     void runUiVerifyNow(const QString &sessionId);
     void runAutoFix(const QString &sessionId);
     void runFixRemainingVerify(const QString &sessionId);
     void ignoreReviewFindings(const QString &sessionId);
     void compactNow(const QString &sessionId);
+    // Queues changes to what is remembered, from the user's own messages, for them to accept.
+    void suggestMemories(const QString &sessionId, const QString &projectPath, qint64 since,
+                         std::function<void(int added, const QString &error)> done);
     void reinjectFullHistory(const QString &sessionId);
     bool revertFile(const QString &sessionId, const QString &relPath, QString *errorOut = nullptr);
     bool mergeWorktree(const QString &sessionId, QString *errorOut = nullptr);
@@ -132,6 +137,7 @@ public:
 
 signals:
     void sessionsListChanged();
+    void memoriesSuggested(int count);
     void sessionUpdated(const QString &sessionId);
     void timelineEventAdded(const QString &sessionId, const AiAgent::TimelineEvent &event);
     void liveTextDelta(const QString &sessionId, const QString &delta);
@@ -174,6 +180,7 @@ private:
         int packetChars = 0;
         int commitBlockChars = 0;
         bool freshCliSession = true;
+        QString reportedModel; // what the CLI says it ran; empty if it does not say
         std::shared_ptr<void> hold;
     };
 
@@ -241,7 +248,9 @@ private:
     void preSummarizeIfNeeded(const QString &sessionId, const QString &prompt, int contextChars,
                               const QStringList &attachedPaths = {}, const QString &scopedCommit = {});
     void runCheapSummarization(const QString &cwd, const QString &prompt,
-                               std::function<void(const QString &summary, std::optional<CliAgent> usedCli)> done);
+                               std::function<void(const QString &summary, std::optional<CliAgent> usedCli)> done,
+                               FastHttpClient *http = nullptr);
+    void suggestMemoriesQuietly(const QString &sessionId);
     void summarizeSessionTitleAsync(const QString &sessionId, const QString &prompt, const QString &initialTitle);
     std::optional<CliAgent> resolveSummarizerCli() const;
     void startExecution(const QString &sessionId, const RouteProposal &proposal, const QString &prompt, RunPhase phase);

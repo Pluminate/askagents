@@ -16,7 +16,8 @@ public:
     // Returns empty string if no instructions are active.
     static QString composePreamble(const HarnessConfig &cfg,
                                    const QStringList &activePresetIds,
-                                   bool worktreeActive = false);
+                                   bool worktreeActive = false,
+                                   const QString &memory = QString());
 
     // Combine optional context packet, common instructions, and user prompt into the final CLI prompt.
     static QString assemblePrompt(const QString &userPrompt,

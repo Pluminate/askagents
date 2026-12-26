@@ -17,6 +17,7 @@ say() {
 printf '%s\n' "$*" >> "$work/prompts"
 echo '{"event":"init","conversation_id":"fake"}'
 case "$*" in
+*'long-term memory of how one user'*) say 'ADD global: Likes tea.' ;;
 *'output ONLY the title'*) say "Fake Title" ;;
 *'codebase scout'*) say "file.txt" ;;
 *'"findings"'*) echo review >> "$work/calls"; say "$(cat "$work/review.json")" ;;
@@ -34,6 +35,7 @@ chmod +x "$work/bin/agy"
 echo "PATH=\"$work/bin:\$PATH\"" > "$work/home/.profile"
 export HOME="$work/home" CFFIXED_USER_HOME="$work/home" SHELL=/bin/sh
 export PATH="$work/bin:/usr/bin:/bin" PL_AI_SESSION_DIR="$work/sessions"
+export PL_AI_MEMORY_DIR="$work/memory"
 export PL_SETTINGS_DIR="$work/settings"
 unset PL_AI_MOCK
 cat > "$work/settings/Pluminate/Pluminate.ini" <<'EOF'
@@ -225,5 +227,25 @@ printf '/budget saver\nhello\n/budget saver model agy alpha-1\nhello again\n/bud
 grep -q "model gemini-4-neon-low" "$work/prompts" || fail "the budget's model was not used: $(cat "$work/prompts")"
 grep -q "model alpha-1" "$work/prompts" || fail "the changed model was not used"
 grep -q "saver (in use): agy → claude" "$work/err" || fail "the order was not changed: $(cat "$work/err")"
+
+# /memory: added entries reach the agent; suggestions wait to be accepted.
+chat() { printf '%s\n' "$@" | "$coder" -C "$work/proj" --cli agy --yes 2>&1; }
+: > "$work/prompts"
+out=$(chat "/memory add Answer in French." "hello" "/memory update" "/memory") || fail "memory chat: $out"
+grep -q 'Answer in French' "$work/prompts" || fail "the memory did not reach the agent: $out"
+echo "$out" | grep -q 'add "Likes tea."' || fail "no suggestion: $out"
+grep -q tea "$work"/memory/global.md && fail "a suggestion was saved without being accepted"
+out=$(chat "/memory keep all") || fail "keep: $out"
+grep -q '^- Likes tea.$' "$work"/memory/global.md || fail "the accepted suggestion was not saved: $out"
+
+# /review: reviews current git changes and passes any focus to the reviewer.
+: > "$work/calls"
+: > "$work/prompts"
+echo '{"findings":[],"evidence":"fine"}' > "$work/review.json"
+echo reviewed >> "$work/repo/file.txt"
+printf '/review check error handling\n' | "$coder" -C "$work/repo" --cli agy --yes > "$work/out" 2>"$work/err" \
+    || fail "/review exited $?: $(cat "$work/err" "$work/out")"
+[ "$(tr '\n' ' ' < "$work/calls")" = "review " ] || fail "/review calls were: $(cat "$work/calls")"
+grep -q "check error handling" "$work/prompts" || fail "/review focus did not reach reviewer"
 
 echo "PASS"

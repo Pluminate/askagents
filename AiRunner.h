@@ -31,7 +31,7 @@ signals:
     void toolUsed(const QString &tool, const QString &detail, const QString &display);
     void permissionDenied(const QString &tool, const QString &detail);
     void rateLimited(const QString &detail, qint64 resetsAt);
-    void sessionCaptured(const QString &sessionId);
+    void sessionCaptured(const QString &sessionId, const QString &model);
     void finished(const QString &resultText, bool isError, const AiAgent::AiUsage &usage);
 
 private slots:

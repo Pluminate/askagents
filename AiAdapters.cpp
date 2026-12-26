@@ -395,6 +395,7 @@ std::optional<AiEvent> parseLine(CliAgent cli, const QString &line) {
             AiEvent ev;
             ev.type = AiEventType::Session;
             ev.cliSessionId = obj.value("session_id").toString();
+            ev.model = obj.value("model").toString();
             return ev;
         }
         if (type == "result") {

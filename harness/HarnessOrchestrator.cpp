@@ -1,3 +1,4 @@
+#include "MemoryStore.h"
 #include "HarnessOrchestrator.h"
 #include "AiDataPaths.h"
 #include "Images.h"
@@ -616,8 +617,9 @@ bool HarnessOrchestrator::openSession(const QString &sessionId) {
     return true;
 }
 
-void HarnessOrchestrator::closeSessionTab(const QString &sessionId, bool replaceLast) {
+void HarnessOrchestrator::closeSessionTab(const QString &sessionId, bool replaceLast, bool suggest) {
     refreshFromDisk(sessionId);
+    if (suggest) suggestMemoriesQuietly(sessionId);
     m_openTabs.removeAll(sessionId);
     if (m_sessions.contains(sessionId)) {
         m_sessions[sessionId].isOpenTab = false;
@@ -925,7 +927,8 @@ std::optional<CliAgent> HarnessOrchestrator::resolveSummarizerCli() const {
 void HarnessOrchestrator::runCheapSummarization(
     const QString &cwd,
     const QString &prompt,
-    std::function<void(const QString &summary, std::optional<CliAgent> usedCli)> done)
+    std::function<void(const QString &summary, std::optional<CliAgent> usedCli)> done,
+    FastHttpClient *http)
 {
     const RouterConfig rcfg = AiModelRouter::loadConfig();
     if (rcfg.fastHttp.enabled && !rcfg.fastHttp.endpoint.isEmpty() && !rcfg.fastHttp.model.isEmpty()) {
@@ -937,7 +940,7 @@ void HarnessOrchestrator::runCheapSummarization(
         req.maxTokens = 1024;
         req.temperature = 0.1;
         QPointer<HarnessOrchestrator> self(this);
-        m_compactHttp->send(req, [self, done = std::move(done)](const FastHttpResult &res) {
+        (http ? http : m_compactHttp)->send(req, [self, done = std::move(done)](const FastHttpResult &res) {
             if (!self) return;
             done(res.ok() ? res.text.trimmed() : QString(), std::nullopt);
         });
@@ -1004,6 +1007,56 @@ void HarnessOrchestrator::runCheapSummarization(
     });
 
     proc->start(*cli, opts);
+}
+
+void HarnessOrchestrator::suggestMemories(const QString &sessionId, const QString &projectPath, qint64 since,
+                                          std::function<void(int added, const QString &error)> done) {
+    // Only what the user wrote: text from agents, tools and files must not become a standing rule.
+    static const QRegularExpression attached(QStringLiteral(R"(^\s*(?:<(\w+)>.*?</\1>\s*)+)"),
+                                             QRegularExpression::DotMatchesEverythingOption);
+    const HarnessSession *s = session(sessionId);
+    const std::optional<HarnessSession> stored = s ? std::nullopt : m_store.loadSession(sessionId);
+    if (stored) s = &*stored;
+    QStringList messages;
+    qint64 newest = 0;
+    int chars = 0;
+    for (int i = s ? s->turns.size() - 1 : -1; i >= 0 && chars < 12000; --i) {
+        const SessionTurn &turn = s->turns[i];
+        if (turn.role != QLatin1String("user") || turn.timestampMs <= since) continue;
+        const QString text = QString(turn.text).remove(attached).trimmed().left(2000);
+        if (text.isEmpty()) continue;
+        messages.prepend(text);
+        chars += text.size();
+        newest = qMax(newest, turn.timestampMs);
+    }
+    if (messages.isEmpty()) return done(0, QStringLiteral("There is nothing of yours in this session to learn from yet."));
+
+    const MemoryStore memory(projectPath);
+    const QList<MemoryStore::Entry> entries = memory.entries();
+    // A client of its own: a request on a shared one cancels the one before, such as a compaction's.
+    auto *http = new FastHttpClient(this);
+    runCheapSummarization(projectPath, memory.extractionPrompt(messages),
+        [sessionId, projectPath, entries, newest, done = std::move(done)](const QString &reply, std::optional<CliAgent>) {
+            const auto found = MemoryStore::parse(reply, entries);
+            if (!found) return done(0, QStringLiteral("The summarizer gave no usable answer. Try again, or use /memory add."));
+            MemoryStore::setSeenUpTo(sessionId, newest);
+            done(MemoryStore(projectPath).queue(*found), QString());
+        }, http);
+}
+
+void HarnessOrchestrator::suggestMemoriesQuietly(const QString &sessionId) {
+    if (!MemoryStore::automatic()) return;
+    const HarnessSession *s = session(sessionId);
+    if (!s) return;
+    // A few new messages, so that a call is not spent on every short session.
+    const qint64 seen = MemoryStore::seenUpTo(sessionId);
+    int fresh = 0;
+    for (const SessionTurn &turn : s->turns) fresh += turn.role == QLatin1String("user") && turn.timestampMs > seen;
+    if (fresh < 3) return;
+    QPointer<HarnessOrchestrator> self(this);
+    suggestMemories(sessionId, s->projectPath, seen, [self](int added, const QString &) {
+        if (self && added > 0) emit self->memoriesSuggested(added);
+    });
 }
 
 void HarnessOrchestrator::preSummarizeIfNeeded(const QString &sessionId,
@@ -1541,18 +1594,29 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
             ? ContextPacketBuilder::buildCompactHandoff(prevView, route.provider, diffStat)
             : ContextPacketBuilder::buildForProvider(prevView, route.provider, diffStat);
         const QString preamble = InstructionComposer::composePreamble(
-            m_config, s->activePresetIds, !s->worktreePath.isEmpty());
+            m_config, s->activePresetIds, !s->worktreePath.isEmpty(), MemoryStore(s->projectPath).promptText());
         finalPrompt = InstructionComposer::assemblePrompt(sent, preamble, packet);
         preambleChars = preamble.size();
         packetChars = packet.size();
         cliSessionId = s->cliSessionIds.value(route.provider);
     }
 
+    // Review takes none of the common instructions, but should know what the user wants.
+    if (phase == RunPhase::Review) {
+        const QString preamble = InstructionComposer::composePreamble(
+            HarnessConfig(), {}, false, MemoryStore(s->projectPath).promptText());
+        finalPrompt = InstructionComposer::assemblePrompt(sent, preamble);
+        preambleChars = preamble.size();
+    }
+
     if (planning) { // on its own, so that the conversation does not carry it along
         HarnessSession fresh = *s;
         fresh.cliSessionIds.clear();
         const QString packet = ContextPacketBuilder::buildForProvider(fresh, route.provider, QString());
-        finalPrompt = InstructionComposer::assemblePrompt(sent, QString(), packet);
+        const QString preamble = InstructionComposer::composePreamble(
+            HarnessConfig(), {}, false, MemoryStore(s->projectPath).promptText());
+        finalPrompt = InstructionComposer::assemblePrompt(sent, preamble, packet);
+        preambleChars = preamble.size();
         packetChars = packet.size();
     }
 
@@ -1614,9 +1678,10 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
         if (auto *sess = mutableSession(sessionId)) noteTool(*sess, m_activeRuns[sessionId], tool, detail, display);
     });
 
-    connect(proc, &AiProcess::sessionCaptured, this, [this, sessionId](const QString &capturedId) {
+    connect(proc, &AiProcess::sessionCaptured, this, [this, sessionId](const QString &capturedId, const QString &model) {
         if (!m_activeRuns.contains(sessionId)) return;
-        const auto &r = m_activeRuns[sessionId];
+        auto &r = m_activeRuns[sessionId];
+        r.reportedModel = model;
         if (r.phase == RunPhase::Review || r.phase == RunPhase::Plan) return;
         if (auto *sess = mutableSession(sessionId)) {
             sess->cliSessionIds[r.route.provider] = capturedId;
@@ -1771,6 +1836,7 @@ void HarnessOrchestrator::recordRun(HarnessSession &s, const QString &phaseKey, 
         rec[QStringLiteral("phase")] = phaseKey;
         rec[QStringLiteral("provider")] = cliLabel(run.route.provider);
         rec[QStringLiteral("model")] = run.route.model;
+        rec[QStringLiteral("reportedModel")] = run.reportedModel;
         rec[QStringLiteral("freshCliSession")] = run.freshCliSession;
         rec[QStringLiteral("promptChars")] = run.promptChars;
         rec[QStringLiteral("estPromptTokens")] = (run.promptChars + 3) / 4;
@@ -2231,7 +2297,7 @@ void HarnessOrchestrator::continueInterrupted(const QString &sessionId) {
     submitPrompt(sessionId, QStringLiteral("Continue from where you left off."));
 }
 
-void HarnessOrchestrator::runReviewNow(const QString &sessionId) {
+void HarnessOrchestrator::runReviewNow(const QString &sessionId, const QString &focus) {
     auto *s = mutableSession(sessionId);
     if (!s || isSessionRunning(sessionId)) return;
     const auto hold = holdSession(sessionId);
@@ -2282,6 +2348,9 @@ void HarnessOrchestrator::runReviewNow(const QString &sessionId) {
     if (beforeCommit) {
         reviewPrompt += QStringLiteral("\nA commit follows if there are no findings. List as findings only what should stop it (bugs, a broken "
                                        "build, lost data, secrets), and put smaller remarks in the evidence.");
+    }
+    if (!focus.trimmed().isEmpty()) {
+        reviewPrompt += QStringLiteral("\nAdditional review focus from the user: %1").arg(focus.trimmed());
     }
     startExecution(sessionId, revRoute, reviewPrompt, RunPhase::Review);
 }
@@ -2574,6 +2643,8 @@ void HarnessOrchestrator::startCompaction(const QString &sessionId,
         }
         return;
     }
+
+    suggestMemoriesQuietly(sessionId); // before the older messages are summarised away
 
     s->state = SessionRunState::Compacting;
     emit sessionUpdated(sessionId);

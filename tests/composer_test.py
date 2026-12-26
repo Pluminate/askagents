@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Drives the chat's input box in a pseudo-terminal and checks what is on screen.
 
-Usage: composer_test.py <pluminate-ai> [--show]. Everything lives in a temporary folder, with a fake agy.
+Usage: composer_test.py <pluminate-ai> [--show]. Everything lives in a temporary folder, with a fake agy, and
+for voice input a fake sox and whisper-cli, so no microphone or speech model is needed.
 """
 import codecs
 import fcntl, json, os, pty, re, select, shutil, signal, struct, sys, tempfile, termios, time, unicodedata
@@ -82,8 +83,15 @@ class Screen:
         if self.normal is not None:
             for at in (23, 26):
                 if all(len(row) > at and row[at] == "│" for row in self.rows):
-                    return at + 1
+                    return at + 2  # the edge and the blank cell after it
         return 0
+
+    def right(self):
+        """Where the edge of the pane on the right is, if there is one."""
+        for at in range(self.left() + 80, self.cols):
+            if self.normal is not None and all(len(row) > at and row[at] == "│" for row in self.rows):
+                return at
+        return None
 
     def marked(self):
         return "".join(cell for row in self.rows for cell in row if isinstance(cell, Marked))
@@ -91,18 +99,35 @@ class Screen:
     def text(self):
         """The conversation and the box."""
         left = self.left()
-        return "\n".join("".join(row[left:]).rstrip() for row in self.rows).rstrip()
+        right = self.right()
+        return "\n".join("".join(row[left:right]).rstrip() for row in self.rows).rstrip()
+
+    def side(self):
+        """The pane on the right, without its edge."""
+        right = self.right()
+        return "" if right is None else "\n".join("".join(row[right + 2:]).rstrip() for row in self.rows).rstrip()
 
     def pane(self):
-        return "\n".join("".join(row[:max(0, self.left() - 1)]).rstrip() for row in self.rows).rstrip()
+        """The session list, without the header above it."""
+        return "\n".join(self.whole_pane().split("\n")[self.pane_top():])
+
+    def pane_top(self):
+        """How many rows the header takes."""
+        rows = self.whole_pane().split("\n")
+        return 2 if len(rows) > 1 and "✻" in rows[0] and rows[1].startswith("─") else 0
+
+    def whole_pane(self):
+        return "\n".join("".join(row[:max(0, self.left() - 2)]).rstrip() for row in self.rows).rstrip()
 
 
 class Chat:
-    def __init__(self, work, cols=80, extra="", high=150, pane=True):
+    def __init__(self, work, cols=80, extra="", high=150, pane=True, more=None):
         env = {"HOME": work + "/home", "CFFIXED_USER_HOME": work + "/home", "SHELL": "/bin/sh",
                "PATH": work + "/bin:/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "en_US.UTF-8",
-               "PL_AI_SESSION_DIR": work + "/sessions", "PL_SETTINGS_DIR": work + "/settings"}
-        cols += 0 if not pane else 27 if cols >= 63 else 24  # cols are the conversation's
+               "PL_AI_SESSION_DIR": work + "/sessions", "PL_AI_MEMORY_DIR": work + "/memory",
+               "PL_AI_NATURAL_SCROLL": "0",
+               "PL_SETTINGS_DIR": work + "/settings", **(more or {})}
+        cols += 0 if not pane else 28 if cols >= 63 else 25  # cols are the conversation's
         self.screen, self.raw, self.stty = Screen(cols, high), b"", work + "/stty"
         self.decoder = codecs.getincrementaldecoder("utf-8")("ignore")
         if os.path.exists(self.stty):
@@ -226,6 +251,9 @@ def find(chat, word):
     return left + rows[row].index(word) + 1, row + 1
 
 
+SPINNER = "[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]"
+
+
 def click_word(chat, word, slip=0):
     press(chat, *find(chat, word), slip)
 
@@ -236,7 +264,7 @@ def click_pane(chat, word, slip=0, on=None):
     row = next((i for i, line in enumerate(rows) if word in line), None)
     if row is None:
         fail(f"nothing to click for {word!r}:\n{chat.screen.pane()}")
-    press(chat, rows[row].index(on or word) + 1, row + 1, slip)
+    press(chat, rows[row].index(on or word) + 1, chat.screen.pane_top() + row + 1, slip)
 
 
 def drag(chat, start, end):
@@ -285,6 +313,14 @@ def agents(work):
     chat.leave()
     if mouse_on(chat):
         fail("the mouse stayed taken after leaving")
+
+
+def open_tabs(chat, ids):
+    """A new run has no tabs, so open these sessions and leave none of them current."""
+    chat.expect(r"│ > Ask anything")
+    for sid in ids:
+        chat.send(f"/resume {sid}\r", 0.3)
+    click_pane(chat, "+ new")
 
 
 def tabs(work):
@@ -352,10 +388,10 @@ def parallel(work):
         chat.send("y")
 
     run("explain this")
-    chat.expect_pane(r"▸◐ ")
+    chat.expect_pane(r"▸" + SPINNER + " ")
     click_pane(chat, "+ new")
     chat.expect(r"next prompt starts a new session")
-    chat.expect_pane(r"◐ [^\n]*×")
+    chat.expect_pane(SPINNER + r" [^\n]*×")
     chat.expect(r"has finished", 30)
     if b"\x1b]9;pluminate-ai: " not in chat.raw:
         fail("no alert when the other tab finished")
@@ -364,10 +400,10 @@ def parallel(work):
     chat.expect(r"still thinking")
     click_pane(chat, "●")
     chat.expect(r"All done\.")  # what was missed
-    chat.expect_pane(r"◐ [^\n]*×")
+    chat.expect_pane(SPINNER + r" [^\n]*×")
     chat.send("\x04")
     chat.expect(r"still working in other tabs")
-    click_pane(chat, "◐")
+    click_pane(chat, re.search(SPINNER, chat.screen.pane()).group())  # the one still working
     chat.expect(r"Esc to stop")
     chat.send("\x1b", 1)
     chat.expect(r"Stopping…")
@@ -399,10 +435,18 @@ def pages(work):
 
     def other_session():  # by its row, as its title is sliding
         row = next(i for i, line in enumerate(chat.screen.pane().split("\n")) if "×" in line and "Explain" not in line)
-        press(chat, 6, row + 1)
+        press(chat, 6, chat.screen.pane_top() + row + 1)
 
     chat = Chat(work)
     chat.expect(r"● AGY")
+    # What was open when leaving is history now, until it is opened again.
+    chat.expect_pane(r"▸ History \(1\)$")
+    if "×" in chat.screen.pane():
+        fail("a tab came back after restarting")
+    click_pane(chat, "History")
+    click_pane(chat, "A Title")
+    chat.expect(r"old answer")
+    click_pane(chat, "+ new")
     chat.expect_pane(r"   A Title Much Too Lon ×")  # 20 characters
     chat.expect_pane(r"Long For Any Tab ×")  # it slid to its end
     if "Elsewhere" in chat.screen.pane():
@@ -411,7 +455,7 @@ def pages(work):
     chat.expect(r"│ Run with AGY\?")
     chat.pump(0.8)
     chat.send("y")
-    chat.expect_pane(r"▸◐ Explain The Whole +×")  # cut to whole words, with no "Of The"
+    chat.expect_pane(r"▸" + SPINNER + r" Explain The Whole +×")  # cut to whole words, with no "Of The"
     chat.expect(r"The answer has")
     chat.send("/thinking on\r", 0.2)  # a command does not cut the reply in two
     other_session()
@@ -517,7 +561,8 @@ def extras(work):
     chat.expect(r"\n\n✓ Done in \d+s · 2 files changed · ↑1\.2k ↓34\n")
     chat.expect(r"Changes · 2 files [^\n]*\n(?:  [^\n]*\n)*  ▸ file\.txt  \+1 −0")
     chat.expect(r"● OpenCode ×1 1\.2k")
-    chat.expect(r"╯\n  proj │ trunk │ OpenCode opencode/big-pickle │ auto-edit │ \+2 -0 │ ↑1\.2k ↓34 │ \$0\.25\n")
+    chat.expect(r"╯\n  proj │ trunk │ OpenCode opencode/big-pickle │ auto-edit │ ↑1\.2k ↓34\n")
+    chat.expect(r"^ \+2 -0 +✻ Pluminate\n─", where="whole_pane")
     chat.pump(1)
     # Clicking a changed file expands its diff in place; clicking it again collapses it.
     click_word(chat, "file.txt")
@@ -686,7 +731,7 @@ def during(work):
     chat.expect(r"/help for commands")
     chat.expect(r"│ > Ask anything")
     title = next(line for line in chat.screen.pane().split("\n") if "×" in line)
-    press(chat, 6, chat.screen.pane().split("\n").index(title) + 1)
+    press(chat, 6, chat.screen.whole_pane().split("\n").index(title) + 1)
     chat.expect(r"Working with AGY")
     chat.expect(r"model beta-2 · effort high")
     chat.send("/options\r")
@@ -1128,7 +1173,7 @@ def splits(work):
     chat.expect(r"\n  \S Build the models  AGY · \d+s · Edit x\.txt\n  \S Build the player  AGY · \d+s · Edit x\.txt\n"
                 r"  ○ Extend the models  AGY\n  ○ Wire it all up  AGY · after 1, 2, 3\n[^\n]*0 of 4 steps done, 2 running side by side…")
     chat.send("/new\r")  # and carries on in the background
-    chat.expect_pane(r"◐ Fake Title")
+    chat.expect_pane(SPINNER + " Fake Title")
     if "Build the" in chat.screen.text():
         fail("the plan is shown in another tab")
     chat.expect_pane(r"● Fake Title")
@@ -1166,7 +1211,7 @@ def splits(work):
     # Without a terminal it is all there as plain text, and as JSON.
     os.unlink(work + "/slow")
     env = (f"env -i HOME='{work}/home' CFFIXED_USER_HOME='{work}/home' SHELL=/bin/sh PATH='{work}/bin:/usr/bin:/bin' "
-           f"PL_AI_SESSION_DIR='{work}/sessions' PL_SETTINGS_DIR='{work}/settings' '{BINARY}' -C '{work}/proj' -p '{ask}' --cli agy")
+           f"PL_AI_SESSION_DIR='{work}/sessions' PL_AI_MEMORY_DIR='{work}/memory' PL_SETTINGS_DIR='{work}/settings' '{BINARY}' -C '{work}/proj' -p '{ask}' --cli agy")
     plain, lines = os.popen(env + " 2>&1 < /dev/null"), os.popen(env + " --json 2>/dev/null < /dev/null")
     shown = plain.read()
     if plain.close() or "◆ Plan · 4 steps" not in shown or shown.count("and the rest.") != 4 or "4 of 4 steps done" not in shown or "\x1b" in shown:
@@ -1228,7 +1273,7 @@ def scrolling(work):
     if chat.screen.text().split("\n")[0] != first or first == "":
         fail(f"it moved from {first!r}:\n{chat.screen.text()}")
     chat.resize(120, 30)
-    chat.expect(r"╭─{90}╮")
+    chat.expect(r"╭─{89}╮")
     if chat.screen.text().split("\n")[0] != first:
         fail(f"another width moved it from {first!r}:\n{chat.screen.text()}")
     chat.send("/usage\r")
@@ -1262,8 +1307,9 @@ def switching(work):
     with open(work + "/sessions/index.json", "w") as f:
         json.dump(index, f)
     chat = Chat(work, cols=60, high=24)
-    chat.expect_pane(r"^ Sessions\n \+ new\n\n   Number 10 +×\n(?:   Number \d+ +×\n){19}   \+10 more$")
-    click_pane(chat, "+10 more")
+    open_tabs(chat, [f"s-{n}" for n in range(30)])
+    chat.expect_pane(r"^ Sessions\n \+ new\n\n   Number 12 +×\n(?:   Number \d+ +×\n){17}   \+12 more$")
+    click_pane(chat, "+12 more")
     chat.expect(r"Resume a session")
     click_pane(chat, "Number 12")  # closes the list
     chat.expect(r"> question 12\n")
@@ -1289,10 +1335,268 @@ def switching(work):
         fail("SIGTERM did not give the terminal back")
 
 
+def beside(work):
+    """A wide terminal shows the changes and the shared media in a pane on the right."""
+    shutil.rmtree(work + "/sessions")
+    os.makedirs(work + "/sessions")
+    script(work, "open", '#!/bin/sh\necho "$1" >> "$(dirname "$0")/../opened"\n')
+    script(work, "xdg-open", '#!/bin/sh\necho "$1" >> "$(dirname "$0")/../opened"\n')
+    for name in ("mine.png", "their shot.png", "checked.png", "listed.png"):
+        open(f"{work}/proj/{name}", "w").write("image")
+    diff = "@@ -1 +1,40 @@\n-one\n" + "".join(f"+added line {n}\n" for n in range(1, 41)) + "+\tindented\n+" + "long " * 30 + "end\n"
+    events = [
+        {"id": "u1", "kind": "user", "title": "You", "body": "look at this", "meta": {"attachments": [work + "/proj/mine.png"]}},
+        {"id": "t1", "kind": "tool", "title": "read_file", "body": "read", "detail":
+            json.dumps({"parameters": {"Path": work + "/proj/their shot.png"}, "output": "listed.png"})},
+        {"id": "a1", "kind": "assistant", "title": "AGY", "body": "I checked `checked.png` and mine.png, not gone.png."},
+        {"id": "d1", "kind": "diff", "title": "1 file changed", "body": "", "meta":
+            {"files": [{"path": "src/file.txt", "ins": 41, "del": 1, "diff": diff}]}},
+    ]
+    index = []
+    for n, timeline in ((1, events), (2, []), (3, events[:1])):
+        summary = {"id": f"s-{n}", "title": f"Number {n}", "projectPath": work + "/proj", "createdMs": 1000 + n, "updatedMs": 1000 + n,
+                   "isOpenTab": True, "turnCount": 1}
+        index.append(summary)
+        with open(f"{work}/sessions/s-{n}.json", "w") as f:
+            json.dump({**summary, "turns": [{"id": "t1", "role": "user", "text": f"question {n}"}], "timeline": timeline}, f)
+    with open(work + "/sessions/index.json", "w") as f:
+        json.dump(index, f)
+
+    chat = Chat(work, cols=150, high=24)
+    open_tabs(chat, ["s-1", "s-2", "s-3"])
+    if chat.screen.right() is not None:
+        fail(f"a pane with nothing to show:\n{chat.screen.side()}")
+    chat.expect_pane(r"Number 1")
+    click_pane(chat, "Number 1")
+    def press_side(word):
+        rows = chat.screen.side().split("\n")
+        row = next((i for i, line in enumerate(rows) if word in line), None)
+        if row is None:
+            fail(f"nothing to click for {word!r}:\n{chat.screen.side()}")
+        press(chat, chat.screen.right() + 2 + rows[row].index(word), row + 1, 0)
+
+    chat.expect(r"Media \(3\)", where="side")
+    press_side("Changes (1)")  # opening the others left it on Media
+    chat.expect(r"Changes \(1\)  +Media \(3\) +×\n─+\n▸ src/file.txt  \+41 −1$", where="side")
+    chat.expect(r"╭─{87}╮")  # the conversation keeps to what is left
+
+    press_side("src/file.txt")
+    chat.expect(r"▾ src/file.txt.*\n  @@ -1 \+1,40 @@\n  -one\n  \+added line 1\n(?:.*\n)*  ↓ \d+ more rows", where="side")
+    before = chat.screen.text()
+    at = chat.screen.right() + 10
+    chat.send(f"\x1b[<65;{at};5M" * 30)
+    chat.expect(r"\+    indented\n  \+long.*\n(?:.*\n)*  long.*end$", where="side")  # tabs as spaces, wrapped not cut
+    if chat.screen.text() != before:
+        fail("the wheel over the pane moved the conversation")
+    chat.send("typed", 0.5)
+    chat.expect(r"│ > typed")
+    chat.expect(r"long.*end$", where="side")
+    chat.send("\x15")
+
+    # A middle click scrolls the pane towards the pointer until the next click or Esc.
+    chat.send(f"\x1b[<64;{at};5M" * 30)
+    top = chat.screen.side()
+    middle = f"\x1b[<1;{at};6M\x1b[<1;{at};6m"
+    chat.send(middle, 0.5)
+    if "◆" not in chat.screen.side() or "@@ -1 +1,40 @@" not in chat.screen.side():
+        fail(f"no marker, or it scrolled at once:\n{chat.screen.side()}")
+    chat.send(f"\x1b[<35;{at};20M", 0.3)  # once, and it keeps going
+    chat.expect(r"long.*end$", where="side")
+    chat.send(f"\x1b[<35;{at};1M", 0.3)
+    chat.expect(r"  -one\n", where="side")
+    chat.send(middle, 0.5)
+    if "◆" in chat.screen.side():
+        fail("a second middle click left the marker")
+    chat.send(f"\x1b[<64;{at};5M" * 30)
+    chat.send(middle)
+    press_side("src/file.txt")  # only ends it
+    if "◆" in chat.screen.side() or chat.screen.side() != top:
+        fail(f"a click did more than end the scrolling:\n{chat.screen.side()}")
+    chat.send(middle)
+    chat.send("\x1b", 0.5)
+    if "◆" in chat.screen.side():
+        fail("Esc left the marker")
+    if not mouse_on(chat):
+        fail("scrolling gave the mouse away")
+
+    press_side("Media (3)")
+    side = chat.expect(r"◇ checked.png\n  AGY|◇ checked.png\n  agent", where="side")
+    if "their shot.png" not in side or "mine.png\n  you" not in side or "listed.png" in side or "gone.png" in side:
+        fail(f"the wrong media:\n{side}")
+    press_side("their shot.png")
+    for _ in range(300):
+        chat.pump(0.1)
+        if os.path.exists(work + "/opened") and os.path.getsize(work + "/opened"):
+            break
+    if not os.path.exists(work + "/opened") or not open(work + "/opened").read().strip().endswith("/proj/their shot.png"):
+        fail("the image was not opened")
+
+    press_side("×")
+    chat.expect(r"╭─{147}╮")
+    chat.send("/diff file\r")
+    chat.expect(r"▾ src/file.txt", where="side")
+    press_side("×")
+    chat.expect(r"╭─{147}╮")
+    chat.send("/media\r")
+    chat.expect(r"◇ mine.png", where="side")
+    chat.send("/diff nothing\r")
+    chat.expect(r"No changed file matches 'nothing'")
+
+    click_pane(chat, "Number 2")
+    chat.expect(r"╭─{147}╮")
+    click_pane(chat, "Number 1")
+    chat.expect(r"Changes \(1\)", where="side")
+
+    click_pane(chat, "Number 3")  # nothing but an attachment
+    chat.expect(r"◇ mine.png", where="side")
+    click_pane(chat, "Number 1")
+    chat.expect(r"▸ src/file.txt|▾ src/file.txt|◇ their shot.png", where="side")
+
+    chat.resize(120, 24)  # too narrow for it
+    chat.expect(r"╭─{89}╮")
+    chat.send("/media\r")
+    chat.expect(r"Media: .*\n(?:[^\n]*\n)*❯ ")
+    chat.send("\x1b", 0.3)
+    chat.resize(177, 24)
+    chat.expect(r"Media \(3\)", where="side")
+    chat.leave()
+    if chat.raw.rfind(b"\x1b[?1003l") < chat.raw.rfind(b"\x1b[?1003h"):
+        fail("every movement of the mouse is still reported")
+
+    # With natural scrolling the content follows the pointer, so the view goes the other way.
+    chat = Chat(work, cols=150, high=24, more={"PL_AI_NATURAL_SCROLL": "1"})
+    open_tabs(chat, ["s-1", "s-2", "s-3"])
+    click_pane(chat, "Number 1")
+    chat.expect(r"Media \(3\)", where="side")
+    press_side("Changes (1)")
+    press_side("src/file.txt")
+    chat.expect(r"  -one\n", where="side")
+    at = chat.screen.right() + 10
+    chat.send(f"\x1b[<1;{at};6M\x1b[<1;{at};6m", 0.5)
+    chat.send(f"\x1b[<35;{at};1M", 0.3)  # above the marker: further down the diff
+    chat.expect(r"long.*end$", where="side")
+    chat.send(f"\x1b[<35;{at};20M", 0.3)
+    chat.expect(r"  -one\n", where="side")
+    chat.send("\x1b", 0.5)
+    chat.leave()
+
+
+# Records until it is stopped. exec, so the pid noted is that of what has to be gone afterwards; noted once the audio
+# is out, so a recording stopped after that is never empty.
+FAKE_SOX = r'''#!/bin/sh
+[ $# -eq 0 ] && exit 0
+printf 'not-quite-silence!'
+echo $$ >> "$(dirname "$0")/../pids"
+exec sleep 60
+'''
+
+FAKE_WHISPER = r'''#!/bin/sh
+[ $# -eq 0 ] && exit 0
+work="$(dirname "$0")/.."
+while [ $# -gt 0 ]; do [ "$1" = -f ] && wav=$2; shift; done
+[ -s "$wav" ] || exit 1
+echo "$wav" >> "$work/heard"
+cat "$work/said"
+'''
+
+
+def voice(work):
+    """What is said is written into the box, for the user to send; no recorder is left behind."""
+    for name, text in (("sox", FAKE_SOX), ("whisper-cli", FAKE_WHISPER)):
+        script(work, name, text)
+        os.system(f"'{work}/bin/{name}' < /dev/null")  # the slow first run, before the chat is waiting for it
+    model = {"PL_AI_WHISPER_MODEL": work + "/model.bin"}
+    with open(work + "/model.bin", "w") as f:
+        f.write("dummy")  # an empty one counts as missing
+
+    def lines(name):
+        return open(f"{work}/{name}").read().split() if os.path.exists(f"{work}/{name}") else []
+
+    def running():
+        return [pid for pid in lines("pids") if os.system(f"kill -0 {pid} 2>/dev/null") == 0]
+
+    def gone():
+        for _ in range(30):  # far less than the fake would run by itself
+            if not running():
+                return
+            chat.pump(0.1)
+        fail(f"a recorder is still running: {running()}")
+
+    def record(key="\x12"):
+        before = len(lines("pids"))
+        chat.send(key, 0.1)
+        chat.expect(r"Recording… Ctrl-R to finish, Esc to cancel")
+        for _ in range(100):
+            if len(lines("pids")) > before:
+                return
+            chat.pump(0.1)
+        fail("the recorder did not start")
+
+    def written(said, key):
+        with open(work + "/said", "w") as f:
+            f.write(f" {said}\n")
+        record(key)
+        chat.send(key, 0.1)
+        chat.expect(rf"│ > {re.escape(said)} +│")
+        chat.pump(1)
+        shown = chat.screen.text()
+        if f"│ > {said}" not in shown or re.search(rf"(?m)^> {re.escape(said)}|Run with AGY|Working with", shown):
+            fail(f"the transcript did not stay in the box, unsent:\n{shown}")
+        gone()
+        chat.send("\x15")
+        chat.expect(r"│ > Ask anything")
+
+    chat = Chat(work, more=model)
+    chat.expect(r"│ > Ask anything")
+    chat.send("/voi", 1)
+    chat.expect(r"record what you say")
+    chat.send("\x15")
+    written("words spoken after Ctrl-R", "\x12")
+    written("words spoken after the command", "/voice\r")
+    if len(lines("heard")) != 2:
+        fail(f"transcribed {len(lines('heard'))} times, not twice")
+
+    chat.send("keep this")
+    record()
+    chat.send("\x1b", 1)
+    chat.expect(r"│ > keep this +│")
+    gone()
+    if "Recording…" in chat.screen.text() or "Transcribing…" in chat.screen.text() or len(lines("heard")) != 2:
+        fail(f"Esc did not cancel the voice input:\n{chat.screen.text()}")
+
+    chat.send("\x15")
+    record()
+    chat.leave()
+    if len(lines("pids")) != 4:
+        fail(f"recorded {len(lines('pids'))} times, not 4")
+    gone()
+
+    # Not set up: voice input is not offered, and Ctrl-R does nothing. The model is what is taken away,
+    # as the tools are also looked for outside PATH, where real ones may be.
+    chat = Chat(work, more={"PL_AI_WHISPER_MODEL": work + "/missing.bin"})
+    chat.expect(r"│ > Ask anything")
+    chat.send("/voi", 1)
+    if "record what you say" in chat.screen.text():
+        fail(f"/voice is listed without a model:\n{chat.screen.text()}")
+    chat.send("\x15")
+    chat.send("still here")
+    chat.send("\x12", 1)
+    chat.expect(r"│ > still here +│")
+    if "Recording…" in chat.screen.text() or "speech model" in chat.screen.text():
+        fail(f"Ctrl-R did something without a model:\n{chat.screen.text()}")
+    chat.send("\x15")
+    chat.send("/help\r", 1)
+    if "records your voice" in chat.screen.text() or "record what you say" in chat.screen.text():
+        fail(f"/help offers voice input without a model:\n{chat.screen.text()}")
+    chat.send("/voice setup\r", 1)
+    chat.expect(r"points to")
+    chat.leave()
+
+
 def main():
     # Side by side, each with its own folder, as they mostly wait.
     sections = {}
-    for section in (basics, agents, tabs, parallel, pages, extras, options, during, copying, commits, splits, scrolling, switching):
+    for section in (basics, agents, tabs, parallel, pages, extras, options, during, copying, commits, splits, scrolling, switching, beside, voice):
         pid = os.fork()
         if pid == 0:
             work = folder()

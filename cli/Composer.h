@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <poll.h>
 #include <termios.h>
+#include <tuple>
 #include <utility>
 #include <wchar.h>
 
@@ -24,6 +25,7 @@ uint64_t macKeyModifiers(); // Clipboard_mac.mm
 bool macCmdVPressed();      // Clipboard_mac.mm
 bool macCmdCPressed();
 bool macSeesCmdC();
+bool macNaturalScrolling(); // Clipboard_mac.mm
 bool hasClipboardImage();   // Clipboard_mac.mm
 #endif
 
@@ -176,6 +178,7 @@ public:
     std::function<QList<Button>()> status; // the facts under the box, the most telling first
     std::function<QString(const QString &)> onPaste; // what to insert for a paste
     std::function<void()> onPasteImage;    // Ctrl-V, or a paste with no text in it
+    std::function<void()> onVoice;         // Ctrl-R, to start recording and again to stop
     std::function<QStringList()> queued;
     std::function<QList<Button>()> buttons; // an empty list hides the strip
     std::function<bool()> busy;
@@ -186,11 +189,41 @@ public:
         QString title;
         bool current;
         std::function<void()> open, close;
+        bool running = false; // a moving spinner takes the mark's place
+        const char *markCode = nullptr; // the mark's own colour, else the row's
     };
+    // The frame of the moment.
+    QString spinner() const {
+        static const char *frames[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
+        return QString::fromUtf8(frames[m_frame % 10]);
+    }
     std::function<QList<Item>(int width, int most)> items; // titles cut to width; more than `most` are counted only
     std::function<QList<Item>(int width, int most)> history; // previous sessions in this folder, newest first
     std::function<void()> onNew;
     std::function<void()> onMore;
+    // Header at the top of the left pane: git +M -M count and an icon button to open in Pluminate.
+    struct PaneHeader {
+        int insertions = 0;
+        int deletions = 0;
+        std::function<void()> openChanges;
+        std::function<void()> openPluminate;
+    };
+    std::function<PaneHeader()> paneHeader;
+    // Something to browse in the pane on the right: it unfolds to show body, or else a click runs act.
+    struct SideItem {
+        QString key, label;
+        QString stats; // painted, after the label
+        QString note;  // a row of its own under it
+        QStringList body;
+        std::function<void()> act;
+    };
+    // What the right pane holds: one list per tab. The revision changes whenever the lists do.
+    struct Side {
+        QString session, revision;
+        QList<SideItem> changes, media;
+    };
+    enum Tab { Changes, Media };
+    std::function<Side()> side;
     QList<Command> commands;
 
     // One item in the conversation log; a collapsible one also holds its open header and body.
@@ -216,8 +249,30 @@ public:
         return !s_alone || all < 72 ? 0 : all < 90 ? 24 : 27;
     }
 
+    // Where the conversation starts: past the pane, with a blank cell after its edge.
+    static int textLeft() { return paneWidth() > 0 ? paneWidth() + 1 : 0; }
+
+    // The right pane's cells, its edge included. It takes a wide terminal and something to show.
+    static int sideWidth() { return s_side && sideFits() ? qBound(50, (size().ws_col - textLeft()) * 2 / 5, size().ws_col - textLeft() - 80) : 0; }
+    static bool sideFits() { return s_alone && size().ws_col - textLeft() >= 130; }
+
     // What is left for the conversation.
-    static int columns() { return qMax<int>(size().ws_col - paneWidth(), 20); }
+    static int columns() { return qMax<int>(size().ws_col - textLeft() - sideWidth(), 20); }
+
+    // Opens a tab of the right pane, with those items unfolded and the first of them at the top.
+    // Says no when there is no room for the pane or nothing for the tab.
+    bool showSide(Tab tab, const QStringList &keys = {}) {
+        if (!m_active || !sideFits() || !side) return false;
+        updateSide();
+        if ((tab == Changes ? m_sideData.changes : m_sideData.media).isEmpty()) return false;
+        m_sideClosed = false;
+        m_tab = tab;
+        for (const QString &key : keys) m_sideOpen.insert(key);
+        m_sideSeek = keys.value(0);
+        ++m_sideFolds;
+        refresh();
+        return true;
+    }
 
     void start() {
         if (m_active || ::tcgetattr(STDIN_FILENO, &s_saved) != 0) return;
@@ -240,6 +295,8 @@ public:
         m_escape.setSingleShot(true);
         m_escape.setInterval(60);
         connect(&m_escape, &QTimer::timeout, this, [this] { loneEscape(); });
+        m_glide.timer.setInterval(40);
+        connect(&m_glide.timer, &QTimer::timeout, this, [this] { glide(); });
         m_tick.setInterval(90);
         connect(&m_tick, &QTimer::timeout, this, [this] { refresh(); });
         m_tick.start(); // the first tick draws it, or the first print, which puts text above
@@ -273,6 +330,7 @@ public:
 
     void stop() {
         if (!m_active) return;
+        endGlide();
         m_active = false;
         m_tick.stop();
 #ifdef __APPLE__
@@ -444,7 +502,8 @@ private:
         if (!s_raw) return;
         s_raw = false;
         s_alone = false;
-        std::fputs("\x1b[>4;0m\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l", stderr);
+        s_side = false;
+        std::fputs("\x1b[>4;0m\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l", stderr);
         std::fflush(stderr);
         ::tcsetattr(STDIN_FILENO, TCSANOW, &s_saved);
     }
@@ -481,9 +540,10 @@ private:
     }
 
     // Breaks lines into rows as wide as the conversation.
-    int layTo(const QString &lines, QList<Row> &out) const {
+    static int layTo(const QString &lines, QList<Row> &out) { return layTo(lines, out, columns() - 1); } // the last column stays free
+
+    static int layTo(const QString &lines, QList<Row> &out, int width) {
         if (lines.isEmpty()) return 0;
-        const int width = columns() - 1; // the last column stays free, so no row wraps by itself
         const qsizetype before = out.size();
         for (const QString &line : lines.chopped(1).split(QLatin1Char('\n'))) {
             Join join = Join::None;
@@ -577,19 +637,149 @@ private:
         m_view = to >= end() ? -1 : to;
     }
 
+    // Takes in what there is to browse, which decides whether the right pane is there at all.
+    void updateSide() {
+        Side now = side ? side() : Side();
+        const bool fresh = now.session != m_sideData.session || (m_sideData.changes.isEmpty() && m_sideData.media.isEmpty());
+        if (fresh && now.changes.isEmpty() != now.media.isEmpty()) m_tab = now.media.isEmpty() ? Changes : Media;
+        if (now.session != m_sideData.session) {
+            endGlide();
+            m_sideOpen.clear();
+            m_sideTop[Changes] = m_sideTop[Media] = 0;
+            m_sideSeek.clear();
+        }
+        m_sideData = std::move(now);
+        s_side = !m_sideClosed && !(m_sideData.changes.isEmpty() && m_sideData.media.isEmpty());
+    }
+
+    // The open tab as rows as wide as the pane, laid out again only when something in it changes.
+    void laySide(int width) {
+        const QString key = m_sideData.session + QLatin1Char('|') + m_sideData.revision
+            + QStringLiteral("|%1|%2|%3").arg(int(m_tab)).arg(width).arg(m_sideFolds);
+        if (key == m_sideKey) return;
+        m_sideKey = key;
+        m_sideRows.clear();
+        for (const SideItem &item : m_tab == Changes ? std::as_const(m_sideData.changes) : std::as_const(m_sideData.media)) {
+            const bool folds = !item.body.isEmpty(), open = folds && m_sideOpen.contains(item.key);
+            const std::function<void()> run = folds ? std::function<void()>([this, id = item.key] {
+                if (!m_sideOpen.remove(id)) m_sideOpen.insert(id);
+                ++m_sideFolds;
+            }) : item.act;
+            if (item.key == m_sideSeek) m_sideTop[m_tab] = m_sideRows.size();
+            const int stats = item.stats.isEmpty() ? 0 : paintedWidth(item.stats) + 2;
+            const QString label = fit(sanitized(item.label), qMax(8, width - 2 - stats), true); // its end says most
+            m_sideRows << SideRow{paint(open ? QStringLiteral("▾ ") : folds ? QStringLiteral("▸ ") : QStringLiteral("◇ "), open ? "36" : "2")
+                                      + (open ? paint(label, "1") : label) + (stats ? QStringLiteral("  ") + item.stats : QString()),
+                                  run};
+            if (!item.note.isEmpty()) m_sideRows << SideRow{paint(QStringLiteral("  ") + fit(sanitized(item.note), width - 2), "2"), run};
+            if (!open) continue;
+            QList<Row> body;
+            layTo(normalize(item.body.join(QLatin1Char('\n'))), body, width - 2); // tabs as spaces
+            for (const Row &row : std::as_const(body)) m_sideRows << SideRow{QStringLiteral("  ") + row.painted, {}};
+        }
+        m_sideSeek.clear();
+    }
+
+    // The right pane: its two tabs, then as much of the open one as fits.
+    QStringList drawSide(int width, int high) {
+        QStringList rows(high);
+        const int inner = width - 3; // the edge, a space after it, and the last column left free
+        QString tabs;
+        int used = 0;
+        for (const Tab tab : {Changes, Media}) {
+            const QString label = tab == Changes ? QStringLiteral(" Changes (%1) ").arg(m_sideData.changes.size())
+                                                 : QStringLiteral(" Media (%1) ").arg(m_sideData.media.size());
+            tabs += paint(label, tab == m_tab ? "1;7" : "2") + QLatin1Char(' ');
+            m_sideHits << Frame::Hit{0, 2 + used, 2 + used + widthOf(label), [this, tab] { m_tab = tab; }};
+            used += widthOf(label) + 1;
+        }
+        rows[0] = tabs + QString(qMax(0, inner - used - 3), QLatin1Char(' ')) + paint(QStringLiteral(" × "), "2");
+        m_sideHits << Frame::Hit{0, 2 + inner - 3, 2 + inner, [this] { m_sideClosed = true; }};
+        rows[1] = paint(QString(inner, QChar(0x2500)), "2");
+
+        laySide(inner);
+        const int visible = high - 2;
+        const int top = qBound(0, m_sideTop[m_tab], qMax(0, int(m_sideRows.size()) - visible));
+        m_sideTop[m_tab] = top;
+        for (int i = 0; i < visible && top + i < m_sideRows.size(); ++i) {
+            const SideRow &row = m_sideRows[top + i];
+            rows[i + 2] = row.painted;
+            if (row.run) m_sideHits << Frame::Hit{i + 2, 0, width, row.run};
+        }
+        if (top + visible < m_sideRows.size()) {
+            rows[high - 1] = paint(QStringLiteral("  ↓ %1 more rows").arg(m_sideRows.size() - top - visible + 1), "36");
+            if (!m_sideHits.isEmpty() && m_sideHits.last().row == high - 1) m_sideHits.removeLast();
+        }
+        if (m_sideRows.isEmpty()) {
+            rows[2] = paint(m_tab == Changes ? QStringLiteral("  No changes yet") : QStringLiteral("  Nothing shared yet"), "2");
+        }
+        if (m_glide.on) { // where scrolling started, over whatever is there
+            const int y = qBound(2, m_glide.anchor.y(), high - 1);
+            const int x = qBound(0, m_glide.anchor.x() - textLeft() - columns() - 2, inner - 1);
+            const QString before = cellsOf(rows[y], 0, x);
+            rows[y] = before + QString(qMax(0, x - paintedWidth(before)), QLatin1Char(' '))
+                + paint(QStringLiteral("◆"), "1;7;36") + cellsOf(rows[y], x + 1, inner);
+        }
+        for (QString &row : rows) row = paint(QStringLiteral("│ "), "2") + row;
+        return rows;
+    }
+
+    bool inSide(QPoint at) const { return sideWidth() > 0 && at.x() >= textLeft() + columns(); }
+
+    // Middle-click scrolling: faster the further the pointer is from where it was clicked, until the next
+    // click or key. The view moves towards the pointer as in a browser, or with natural scrolling the
+    // content does, so the view moves away from it.
+    void startGlide(QPoint at) {
+        if (m_sideRows.size() <= size().ws_row - 2) return; // it all fits
+        m_glide.on = true;
+        m_glide.anchor = m_glide.pointer = at;
+        m_glide.owed = 0;
+#ifdef __APPLE__
+        m_glide.natural = macNaturalScrolling(); // asked each time: it can be changed while we run
+#endif
+        m_glide.timer.start();
+        write(QStringLiteral("\x1b[?1003h")); // the pointer is told with no button held
+    }
+
+    void endGlide() {
+        if (!m_glide.on) return;
+        m_glide.on = false;
+        m_glide.timer.stop();
+        write(QStringLiteral("\x1b[?1003l\x1b[?1002h")); // to some terminals the first one ends all of it
+    }
+
+    void glide() {
+        const int away = m_glide.pointer.y() - m_glide.anchor.y();
+        if (qAbs(away) < 2) { // near enough to rest
+            m_glide.owed = 0;
+            return;
+        }
+        m_glide.owed += ((away > 0) != m_glide.natural ? 1 : -1) * (qAbs(away) - 1) * 0.12; // 3 rows a second for each row away
+        const int rows = int(m_glide.owed);
+        if (!rows) return;
+        m_glide.owed -= rows;
+        m_sideTop[m_tab] = qMax(0, m_sideTop[m_tab] + rows); // drawing it keeps it off the end
+        paintAll();
+    }
+
     // Puts everything on screen, writing only the rows that differ from what is there.
     void paintAll() {
         if (!m_active) return;
         const winsize now = size();
-        const int pane = paneWidth(), high = qMax<int>(now.ws_row, 4);
+        const int pane = paneWidth(), left = textLeft(), high = qMax<int>(now.ws_row, 4);
         QString out;
-        if (now.ws_col != m_size.ws_col || now.ws_row != m_size.ws_row || m_content.size() != high) {
-            const bool wider = now.ws_col != m_size.ws_col;
+        const bool resized = now.ws_col != m_size.ws_col || now.ws_row != m_size.ws_row;
+        if (!m_mouse.down || resized) updateSide(); // nothing may move under a selection
+        const int right = sideWidth(), wide = columns();
+        if (resized || right != m_rightWide) endGlide();
+        if (resized || m_content.size() != high || wide != m_wide || right != m_rightWide) {
             m_size = now;
             m_mouse = {};
             m_kept = {};
-            if (wider) layAgain();
-            m_content = m_left = QStringList(high, QString());
+            if (wide != m_wide) layAgain();
+            m_wide = wide;
+            m_rightWide = right;
+            m_content = m_left = m_right = QStringList(high, QString());
             out += QStringLiteral("\x1b[2J");
         }
         if (!m_mouse.down) {
@@ -616,9 +806,20 @@ private:
                     }
                 }
             }
+            // Erasing to the end of the line would take the right pane with it.
+            const QString rest = right ? QString(qMax(0, wide - paintedWidth(text)), QLatin1Char(' ')) : QStringLiteral("\x1b[K");
             if (text == m_content[y]) continue;
             m_content[y] = text;
-            out += QStringLiteral("\x1b[%1;%2H").arg(y + 1).arg(pane + 1) + text + QStringLiteral("\x1b[0m\x1b[K");
+            out += QStringLiteral("\x1b[%1;%2H").arg(y + 1).arg(left + 1) + text + QStringLiteral("\x1b[0m") + rest;
+        }
+        m_sideHits.clear();
+        if (right > 0) {
+            const QStringList beside = drawSide(right, high);
+            for (int y = 0; y < high; ++y) {
+                if (beside[y] == m_right[y]) continue;
+                m_right[y] = beside[y];
+                out += QStringLiteral("\x1b[%1;%2H").arg(y + 1).arg(left + wide + 1) + beside[y] + QStringLiteral("\x1b[0m\x1b[K");
+            }
         }
         m_paneHits.clear();
         if (pane > 0) {
@@ -631,7 +832,7 @@ private:
                     + QStringLiteral("\x1b[%1;%2H").arg(y + 1).arg(pane) + paint(QStringLiteral("│"), "2");
             }
         }
-        const QPoint cursor(pane + m_shown.cursorColumn + 1, shown + m_shown.cursorRow - m_skipped + 1);
+        const QPoint cursor(left + m_shown.cursorColumn + 1, shown + m_shown.cursorRow - m_skipped + 1);
         if (out.isEmpty() && cursor == m_cursorAt) return;
         m_cursorAt = cursor;
         const QString place = QStringLiteral("\x1b[%1;%2H").arg(cursor.y()).arg(cursor.x());
@@ -647,10 +848,11 @@ private:
             rows[y] = paint(shown + QString(width - widthOf(shown), QLatin1Char(' ')), code);
             if (run) m_paneHits << Frame::Hit{y, 0, width, run};
         };
-        static constexpr int first = 3;
-        put(0, QStringLiteral(" Sessions"), "1", {});
-        put(1, QStringLiteral(" + new"), "36", onNew);
-        const int avail = qMax(1, high - first), title = width - 6, histTitle = qMax(1, width - 4);
+        const bool hasHeader = paneHeader && high >= 6;
+        const int top = hasHeader ? 2 : 0, first = top + 3, listBottom = high;
+        put(top, QStringLiteral(" Sessions"), "1", {});
+        put(top + 1, QStringLiteral(" + new"), "36", onNew);
+        const int avail = qMax(1, listBottom - first), title = width - 6, histTitle = qMax(1, width - 4);
         const QList<Item> hist = history ? history(histTitle, avail) : QList<Item>();
         const int histReserve = hist.isEmpty() ? 0
             : m_historyOpen ? qMin(int(hist.size()) + 2, qMax(2, avail / 2))
@@ -661,32 +863,75 @@ private:
         for (int i = 0; i < shown; ++i) {
             const Item &item = all[i];
             const QString name = fit(item.title, title);
-            const QString text = (item.current ? QStringLiteral("▸") : QStringLiteral(" ")) + (item.mark.isEmpty() ? QStringLiteral(" ") : item.mark)
-                + QLatin1Char(' ') + name + QString(title - widthOf(name), QLatin1Char(' '));
+            const QString lead = item.current ? QStringLiteral("▸") : QStringLiteral(" ");
+            const QString mark = item.running ? spinner() : item.mark.isEmpty() ? QStringLiteral(" ") : item.mark;
+            const QString rest = QLatin1Char(' ') + name + QString(title - widthOf(name), QLatin1Char(' '));
             const int y = first + i;
-            if (y >= high) break;
+            if (y >= listBottom) break;
             const QString close = QStringLiteral(" × ");
-            rows[y] = item.current ? paint(text + close, item.code) : paint(text, item.code) + paint(close, "2");
+            // The one on screen stays filled in from end to end.
+            rows[y] = item.current ? paint(lead + mark + rest + close, item.code)
+                : paint(lead, item.code) + paint(mark, item.markCode ? item.markCode : item.code) + paint(rest, item.code) + paint(close, "2");
             m_paneHits << Frame::Hit{y, width - 3, width, item.close} << Frame::Hit{y, 0, width - 3, item.open};
         }
         int y = first + shown;
-        if (shown < all.size()) put(y++, QStringLiteral("   +%1 more").arg(all.size() - shown), "2", onMore);
-        if (!hist.isEmpty() && y + 1 < high) {
+        if (shown < all.size() && y < listBottom) put(y++, QStringLiteral("   +%1 more").arg(all.size() - shown), "2", onMore);
+        if (!hist.isEmpty() && y + 1 < listBottom) {
             ++y; // blank separator under open sessions
             const QString header = QStringLiteral(" %1 History (%2)")
                 .arg(m_historyOpen ? QStringLiteral("▾") : QStringLiteral("▸")).arg(hist.size());
             put(y++, header, "2", [this] { m_historyOpen = !m_historyOpen; refresh(); });
-            if (m_historyOpen && y < high) {
-                const int room = high - y;
+            if (m_historyOpen && y < listBottom) {
+                const int room = listBottom - y;
                 const int shownHist = hist.size() > room ? room - 1 : hist.size();
                 for (int i = 0; i < shownHist; ++i) {
                     const Item &item = hist[i];
                     const QString name = fit(item.title, histTitle);
                     put(y++, QStringLiteral("   ") + name, item.code, item.open);
                 }
-                if (shownHist < hist.size()) {
+                if (shownHist < hist.size() && y < listBottom) {
                     put(y, QStringLiteral("   +%1 more").arg(hist.size() - shownHist), "2", onMore);
                 }
+            }
+        }
+        if (hasHeader) {
+            const int headY = 0, sepY = 1;
+            rows[sepY] = paint(QString(width, QChar(0x2500)), "2");
+            const PaneHeader head = paneHeader();
+            const bool hasStats = head.insertions > 0 || head.deletions > 0;
+            if (hasStats) {
+                const QString ins = QStringLiteral("+%1").arg(head.insertions);
+                const QString del = QStringLiteral("-%1").arg(head.deletions);
+                const QString statsPlain = ins + QLatin1Char(' ') + del;
+                const int statsW = widthOf(statsPlain);
+                const QString fullBtn = QStringLiteral("✻ Pluminate");
+                const QString shortBtn = QStringLiteral("✻");
+                const int fullW = widthOf(fullBtn);
+                const int shortW = widthOf(shortBtn);
+                const bool useFull = (1 + statsW + 2 + fullW + 1 <= width);
+                const QString btnText = useFull ? fullBtn : shortBtn;
+                const int btnW = useFull ? fullW : shortW;
+                const int maxStats = qMax(0, width - btnW - 3);
+                QString leftPainted;
+                int leftUsed = 1;
+                if (statsW <= maxStats) {
+                    leftPainted = QStringLiteral(" ") + paint(ins, "32") + QLatin1Char(' ') + paint(del, "31");
+                    leftUsed = 1 + statsW;
+                } else {
+                    const QString clipped = fit(statsPlain, maxStats);
+                    leftPainted = QStringLiteral(" ") + paint(clipped, "32");
+                    leftUsed = 1 + widthOf(clipped);
+                }
+                const int gap = qMax(1, width - leftUsed - btnW - 1);
+                const int btnStart = leftUsed + gap;
+                rows[headY] = leftPainted + QString(gap, QLatin1Char(' ')) + paint(btnText, "1;36")
+                    + QString(qMax(0, width - btnStart - btnW), QLatin1Char(' '));
+                if (head.openChanges) m_paneHits << Frame::Hit{headY, 0, btnStart, head.openChanges};
+                if (head.openPluminate) m_paneHits << Frame::Hit{headY, btnStart, width, head.openPluminate};
+            } else {
+                const QString label = fit(QStringLiteral(" ✻ Pluminate"), width);
+                rows[headY] = paint(label + QString(width - widthOf(label), QLatin1Char(' ')), "36");
+                if (head.openPluminate) m_paneHits << Frame::Hit{headY, 0, width, head.openPluminate};
             }
         }
         return rows;
@@ -710,8 +955,7 @@ private:
             const QString shown = fit(sanitized(text).replace(QLatin1Char('\t'), QLatin1Char(' ')).replace(QLatin1Char('\n'), QLatin1Char(' ')), width, true);
             add(shown, widthOf(shown));
         }
-        static const char *frames[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
-        const QString spinner = QString::fromUtf8(frames[m_frame % 10]);
+        const QString spinner = this->spinner();
         if (const QList<Step> plan = steps && m_choices.isEmpty() ? steps() : QList<Step>(); !plan.isEmpty()) {
             // On a short terminal, those around the first that is not over.
             const int room = qBound(1, size().ws_row - 14, int(plan.size()));
@@ -938,8 +1182,26 @@ private:
         if (fields.size() != 3) return;
         const int button = fields[0].toInt() & ~28; // whichever of Shift, Alt and Ctrl is held
         const QPoint at(fields[1].toInt() - 1, fields[2].toInt() - 1);
-        if (button == 64 || button == 65) { // the wheel
-            if (!m_choices.isEmpty()) move(button == 64 ? -1 : 1);
+        if (m_glide.on) {
+            if (button == 32 + 3 || button == 32 + 1) { // moved, with no button or the middle one held
+                m_glide.pointer = at;
+                return;
+            }
+            if (button >= 0 && button <= 2 && code.endsWith('M')) { // a click only ends it
+                endGlide();
+                paintAll();
+                return;
+            }
+            if (button == 64 || button == 65) endGlide(); // and the wheel takes over
+        }
+        if (button == 1 && code.endsWith('M') && inSide(at) && !m_mouse.down) {
+            startGlide(at);
+            paintAll();
+        } else if (button == 64 || button == 65) { // the wheel
+            if (inSide(at)) {
+                m_sideTop[m_tab] = qMax(0, m_sideTop[m_tab] + (button == 64 ? -3 : 3));
+                paintAll();
+            } else if (!m_choices.isEmpty()) move(button == 64 ? -1 : 1);
             else if (!m_mouse.down) scroll(button == 64 ? -2 : 2);
         } else if (button == 0 && code.endsWith('M')) {
             const bool again = m_lastClickAge.isValid() && m_lastClickAge.elapsed() < 500 && at.y() == m_lastClick.y()
@@ -954,7 +1216,7 @@ private:
             m_mouse.held.start();
             m_mouse.moved.start();
             m_mouse.run = under(at);
-            m_mouse.inPane = at.x() < paneWidth();
+            m_mouse.inPane = at.x() < paneWidth() || inSide(at); // nothing there can be selected
             if (m_clicks > 1 && !m_mouse.run && !m_mouse.inPane) m_clicks == 2 ? selectWord(at) : selectLine(at);
             paintAll();
         } else if (button == 32 && m_mouse.down) {
@@ -983,10 +1245,18 @@ private:
 
     // What a click there does.
     std::function<void()> under(QPoint at) {
-        const int pane = paneWidth();
+        const int pane = paneWidth(), left = textLeft();
+        if (inSide(at)) {
+            const int x = at.x() - left - columns();
+            for (const Frame::Hit &hit : std::as_const(m_sideHits)) {
+                if (hit.row == at.y() && x >= hit.from && x < hit.to) return hit.run;
+            }
+            return {};
+        }
         if (at.x() >= pane && at.y() < m_above) {
             const int convRow = top() + at.y();
-            const int x = at.x() - pane;
+            const int x = at.x() - left;
+            if (x < 0) return {};
             if (convRow >= 0 && convRow < m_rows.size() && x < paintedWidth(m_rows[convRow].painted)) {
                 int start = 0;
                 for (const Entry &entry : std::as_const(m_log)) {
@@ -1001,7 +1271,7 @@ private:
             }
             return {};
         }
-        const int row = at.x() < pane ? at.y() : at.y() - m_above + m_skipped, x = at.x() < pane ? at.x() : at.x() - pane;
+        const int row = at.x() < pane ? at.y() : at.y() - m_above + m_skipped, x = at.x() < pane ? at.x() : at.x() - left;
         for (const Frame::Hit &hit : std::as_const(at.x() < pane ? m_paneHits : m_shown.hits)) {
             if (hit.row != row || x < hit.from || x >= hit.to) continue;
             if (at.x() >= pane) return hit.run;
@@ -1020,7 +1290,7 @@ private:
 
     // A place on screen as one in the conversation, or in what is below it, and never outside of that part.
     QPoint within(QPoint at, bool below) const {
-        const int x = qBound(0, at.x() - paneWidth(), columns() - 1);
+        const int x = qBound(0, at.x() - textLeft(), columns() - 1);
         if (below) {
             if (at.y() < m_above) return {0, m_skipped};
             return {x, qMin(at.y() - m_above + m_skipped, int(m_shown.rows.size()) - 1)};
@@ -1154,6 +1424,7 @@ private:
                 continue;
             }
             const uchar c = m_bytes[0];
+            if (c != 0x1b) endGlide();
             if (c != 0x1b && c != 0x03) m_kept = {};
             if (c == 0x1b) {
                 if (!escapeSequence()) {
@@ -1189,12 +1460,18 @@ private:
                 mouse(code);
                 return true;
             }
+            endGlide();
             if (code == "99;5u" || code == "27;5;99~") {
                 if (!copySelected()) ::raise(SIGINT);
                 return true;
             }
             if (code == "99;9u") {
                 copySelected();
+                return true;
+            }
+            if (code == "114;5u" || code == "27;5;114~") {
+                m_kept = {};
+                if (m_question.isEmpty() && m_choices.isEmpty() && onVoice) onVoice();
                 return true;
             }
             if (code == "118;9u" || code == "27;9;118~" || code == "118;9~") {
@@ -1216,6 +1493,7 @@ private:
             return true;
         }
         m_bytes.remove(0, 2);
+        endGlide();
         if (!m_question.isEmpty() || !m_choices.isEmpty()) return true;
         if (second == '\r' || second == '\n') insert(U'\n');
         else if (second == 'b') wordLeft();
@@ -1256,13 +1534,18 @@ private:
         } else if (code == "13;2u" || code == "27;2;13~" || code == "13;2~") {
             insert(U'\n');
         } else if (code == "3~" && m_cursor < m_text.size()) {
-            m_text.removeAt(m_cursor);
+            deleteAt();
+            edited();
         }
     }
 
     void loneEscape() {
         if (m_bytes != "\x1b") return;
         m_bytes.clear();
+        if (m_glide.on) { // that and no more: a run must not be stopped by it
+            endGlide();
+            return refresh();
+        }
         const bool marked = std::exchange(m_kept, {}).some, working = busy && busy();
         if (!m_choices.isEmpty()) m_choices.clear();
         else if (!m_question.isEmpty()) answer(false);
@@ -1323,7 +1606,7 @@ private:
         case '\t': complete(); break;
         case 0x7f:
         case 0x08:
-            if (m_cursor > 0) m_text.removeAt(--m_cursor);
+            backspace();
             edited();
             break;
         case 0x01: lineStart(); break;
@@ -1346,6 +1629,9 @@ private:
             m_lastPasteAge.start();
             if (onPasteImage) onPasteImage();
             break;
+        case 0x12:
+            if (onVoice) onVoice(); // a question or a list has returned above
+            break;
         case 0x0f:
             if (onOptions) onOptions();
             break;
@@ -1353,7 +1639,7 @@ private:
             if (m_text.isEmpty()) {
                 if (!(busy && busy()) && onEof) onEof();
             } else if (m_cursor < m_text.size()) {
-                m_text.removeAt(m_cursor);
+                deleteAt();
                 edited();
             }
             break;
@@ -1471,13 +1757,58 @@ private:
     void deleteWord() {
         const qsizetype end = m_cursor;
         wordLeft();
+        const auto [start, stop] = imageTag(m_cursor);
+        if (start >= 0) m_cursor = start; // the space inside a tag does not end a word
         m_text.remove(m_cursor, end - m_cursor);
         edited();
+    }
+
+    // Where the "[Image #1]" holding the character at this position starts and ends, or {-1, -1}.
+    std::pair<qsizetype, qsizetype> imageTag(qsizetype at) const {
+        static constexpr char32_t head[] = U"[Image #";
+        constexpr qsizetype length = std::size(head) - 1;
+        if (at < 0 || at >= m_text.size()) return {-1, -1};
+        qsizetype start = at;
+        while (start >= 0 && m_text[start] != U'[') --start;
+        if (start < 0 || start + length > m_text.size() || !std::equal(head, head + length, m_text.begin() + start))
+            return {-1, -1};
+        qsizetype end = start + length;
+        while (end < m_text.size() && m_text[end] >= U'0' && m_text[end] <= U'9') ++end;
+        if (end == start + length || end >= m_text.size() || m_text[end] != U']' || at > end) return {-1, -1};
+        return {start, end + 1};
+    }
+
+    // A tag goes as one, and so does the space that came with it.
+    void backspace() {
+        if (m_cursor == 0) return;
+        auto [start, end] = imageTag(m_cursor - 1);
+        if (start < 0 && m_text[m_cursor - 1] == U' ') {
+            std::tie(start, end) = imageTag(m_cursor - 2);
+            if (end != m_cursor - 1) start = -1;
+            end = m_cursor;
+        }
+        if (start < 0) {
+            m_text.removeAt(--m_cursor);
+            return;
+        }
+        m_text.remove(start, end - start);
+        m_cursor = start;
+    }
+
+    void deleteAt() {
+        const auto [start, end] = imageTag(m_cursor);
+        if (start < 0) {
+            m_text.removeAt(m_cursor);
+            return;
+        }
+        m_text.remove(start, end - start);
+        m_cursor = start;
     }
 
     static inline termios s_saved{};
     static inline bool s_raw = false;
     static inline bool s_alone = false; // the terminal is showing this and nothing else
+    static inline bool s_side = false;  // there is something for the right pane, and it was not closed
 
     bool m_active = false;
     bool m_pasting = false;
@@ -1503,6 +1834,12 @@ private:
         Selection selected;
         QElapsedTimer moved, held;
     } m_mouse;
+    struct Glide {
+        bool on = false, natural = false;
+        QPoint anchor, pointer;
+        double owed = 0; // the part of a row not yet scrolled
+        QTimer timer;
+    } m_glide;
     Selection m_kept; // what was selected, until the next click or key
     QString m_keptText;
     QPoint m_lastClick{-1, -1};
@@ -1518,6 +1855,21 @@ private:
     winsize m_size{};
     QStringList m_content, m_left; // what is on each row of the screen, right and left of the edge
     QList<Frame::Hit> m_paneHits;
+    int m_wide = 0, m_rightWide = 0; // the widths the screen was last laid out for
+    struct SideRow {
+        QString painted;
+        std::function<void()> run;
+    };
+    Side m_sideData;
+    Tab m_tab = Changes;
+    bool m_sideClosed = false;
+    QSet<QString> m_sideOpen;
+    QString m_sideSeek, m_sideKey;
+    int m_sideFolds = 0;
+    int m_sideTop[2] = {0, 0};
+    QList<SideRow> m_sideRows;
+    QList<Frame::Hit> m_sideHits;
+    QStringList m_right;
     bool m_historyOpen = false;
     QPoint m_cursorAt;
     QElapsedTimer m_quiet;
