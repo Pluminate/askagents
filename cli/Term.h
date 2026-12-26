@@ -132,7 +132,7 @@ private:
         if (m_inCode) return color(QStringLiteral("│ "), "2") + color(text, "36");
 
         static const QRegularExpression heading(QStringLiteral("^#{1,6}\\s+(.*)$"));
-        if (const auto m = heading.match(text); m.hasMatch()) return color(m.captured(1), "1;35");
+        if (const auto m = heading.match(text); m.hasMatch()) return color(m.captured(1), "1;36");
         static const QRegularExpression bullet(QStringLiteral("^(\\s*)[-*+]\\s+(.*)$"));
         if (const auto m = bullet.match(text); m.hasMatch()) {
             return m.captured(1) + color(QStringLiteral("• "), "36") + inlined(m.captured(2));

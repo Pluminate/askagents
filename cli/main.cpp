@@ -1,12 +1,16 @@
 // pluminate-ai: Pluminate AI from a terminal. It drives the same engine as the IDE and
 // shares its settings and sessions, which is why it takes the IDE's application names.
 
+#include "harness/AiDataPaths.h"
 #include "harness/HarnessOrchestrator.h"
 #include "harness/HarnessSessionStore.h"
+#include "harness/Images.h"
 #include "harness/InstructionComposer.h"
 #include "AiModelRouter.h"
+#include "Clipboard.h"
 #include "Composer.h"
 #include "Term.h"
+#include "ToolLine.h"
 
 #include <QCommandLineParser>
 #include <QCoreApplication>
@@ -14,19 +18,23 @@
 #include <QElapsedTimer>
 #include <QDir>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QSet>
 #include <QSettings>
 #include <QSocketNotifier>
 #include <QTimer>
+#include <QUrl>
 
 #include <cerrno>
 #include <algorithm>
 #include <csignal>
 #include <memory>
+#include <optional>
 #include <poll.h>
 #include <cstdio>
 #include <iostream>
@@ -62,9 +70,16 @@ const QList<Term::Command> chatCommands = {
     {"cli", "[name|auto]", "claude, codex, agy or opencode"},
     {"model", "[id|auto]", "show or choose the model"},
     {"effort", "[level|auto]", "low, medium, high, xhigh or max"},
+    {"image", "[file]", "attach an image, or the one on the clipboard (Ctrl-V)"},
+    {"diff", "[file|all]", "show what the agents changed in this session"},
+    {"thinking", "[on|off]", "show the agents' thinking as they work"},
+    {"steps", "[on|off]", "split larger requests into steps, side by side where they can be"},
+    {"usage", "", "runs and tokens per agent and model, for this session and today"},
     {"status", "", "what this session is using"},
     {"agents", "[name on|off]", "switch agents on or off"},
-    {"options", "[id on|off]", "turn review, verify and more on or off"},
+    {"budget", "[level]", "saver, balanced, quality or off: which agents and models are used first"},
+    {"close", "", "close this session's tab (/resume reopens it)"},
+    {"options", "[id on|off]", "turn review, verify and more on or off; add your own"},
     {"help", "", "commands and keys"},
     {"exit", "", "leave (also Ctrl-D)"},
 };
@@ -116,6 +131,7 @@ struct Request {
     QString dir;
     QString sessionId; // empty = new
     QString prompt;    // chat: the first prompt, if any
+    QStringList images; // to go with it
     std::optional<CliAgent> cli;
     QString model;
     std::optional<ReasoningEffort> effort;
@@ -289,6 +305,12 @@ public:
         QTimer::singleShot(0, this, [this, boxed] {
             if (boxed) startBox();
             if (m_req.chat && m_interactive && !m_req.json) header();
+            if (composer && !m_sid.isEmpty()) showHistory(m_sid);
+            if (composer && m_req.prompt.isEmpty()) {
+                if (!m_req.images.isEmpty()) m_box.type(placeholders(m_req.images));
+            } else {
+                m_attached = m_req.images;
+            }
             if (!m_req.chat || !m_req.prompt.isEmpty()) submit(m_req.prompt);
             else askForPrompt();
         });
@@ -303,27 +325,95 @@ public:
 private:
     enum class State { Idle, Running, Asking };
 
+    // What was printed last. A blank line goes between one kind and another.
+    enum class Block { None, Prompt, Tools, Text, Thinking, Event };
+
+    // What a turn has come to so far.
+    struct Tally {
+        QSet<QString> files;
+        bool replied = false;
+        QString held; // the step of a plan that was not done
+        qint64 in = 0, out = 0; // the session's totals when it began
+        Block block = Block::None;
+    };
+
+    // A tab that is not on screen while its agent works, or since it did.
+    struct Parked {
+        State state = State::Idle;
+        int findings = 0;
+        bool unverified = false;
+        bool declined = false;
+        QStringList queue;
+        RouteProposal proposal;
+        QElapsedTimer turn;
+        Term::Markdown markdown; // with the line still being written
+        std::optional<QString> thinking;
+        Tally tally;
+        QList<std::function<void()>> missed; // what to print on the way back
+    };
+
+    struct Chosen {
+        std::optional<CliAgent> cli;
+        QString model;
+        std::optional<ReasoningEffort> effort;
+    };
+
+    // Changed while the session was at work. The engine reads its settings as it goes, so they are
+    // kept from it until the run is over.
+    struct Later {
+        std::optional<Chosen> chosen;
+        QMap<QString, bool> options;
+    };
+
     void startBox() {
+        m_scroll.start();
         m_box.commands = chatCommands;
         m_box.onSubmit = [this](const QString &text) { received(text); };
         m_box.onAnswer = [this](bool yes) { answer(yes ? QStringLiteral("y") : QStringLiteral("n")); };
         m_box.onEscape = [this] {
             if (m_state != State::Idle) interrupted(SIGINT);
-            else m_showAgents = false; // hands the mouse back to the terminal
         };
-        m_box.buttons = [this] { return agentsShown() ? agentButtons() : QList<Term::Button>(); };
-        m_box.onEof = [this] { quit(m_lastCode); };
+        m_box.buttons = [this] { return strip(); };
+        m_box.onEof = [this] { leave(m_lastCode); };
         m_box.onOptions = [this] {
-            if (m_state == State::Idle) pickOptions();
+            if (m_state != State::Asking) pickOptions();
         };
         m_box.busy = [this] { return m_state != State::Idle; };
-        m_box.partial = [this] { return m_markdown.pending(); };
+        m_box.partial = [this] { return m_thinking ? QStringLiteral("  ") + *m_thinking : m_markdown.pending(); };
+        m_box.onPaste = [this](const QString &text) {
+            const QStringList files = pastedImages(text);
+            return files.isEmpty() ? text : placeholders(files);
+        };
+        m_box.onPasteImage = [this] { attachClipboard(); };
+        m_box.status = [this] { return facts(); };
+        m_box.steps = [this] { return planRows(); };
+        m_box.onCopy = [this](const QString &text) {
+            const qsizetype n = text.toUcs4().size();
+            m_copied = copyText(text) ? QStringLiteral("  Copied %1 character%2").arg(n).arg(n == 1 ? QString() : QStringLiteral("s"))
+                                      : QStringLiteral("  Could not reach the clipboard");
+            m_copiedAge.start();
+        };
+        m_box.items = [this](int width, int most) { return paneItems(width, most); };
+        m_box.history = [this](int width, int most) { return paneHistory(width, most); };
+        m_box.onNew = [this] { newTab(); };
+        m_box.onMore = [this] { pickSession(); };
         m_box.queued = [this] { return m_queue; };
         m_box.activity = [this] {
             const QString what = working();
             return what.isEmpty() ? what : what + QStringLiteral("  %1s · Esc to stop").arg(m_turn.elapsed() / 1000);
         };
-        m_box.footer = [this] { return setup() + QStringLiteral("  ·  / commands · Ctrl-O options"); };
+        m_box.notice = [this] {
+            if (m_exitConfirmAge.isValid() && m_exitConfirmAge.elapsed() < 3000)
+                return QStringLiteral("  Press Ctrl-C again to exit");
+            return m_copiedAge.isValid() && m_copiedAge.elapsed() < 2500 ? m_copied : QString();
+        };
+        m_box.footer = [this] {
+            const int room = Term::Composer::columns() - 3;
+            for (const QString &keys : {QStringLiteral("  ·  / commands · Ctrl-O options"), QStringLiteral(" · / commands")}) {
+                if (Term::widthOf(setup() + keys) <= room) return setup() + keys;
+            }
+            return setup();
+        };
         m_box.start();
         if (!m_box.active()) return m_input.start();
         composer = &m_box;
@@ -343,6 +433,7 @@ private:
     void open() {
         m_orch = std::make_unique<HarnessOrchestrator>();
         connectOrchestrator();
+        m_orch->setPlanningSupported(true);
         m_orch->setProjectPath(m_req.dir);
     }
 
@@ -383,12 +474,18 @@ private:
         m_cli = s->manualProvider;
         m_model = s->manualModel;
         m_effort = s->manualEffort;
+        if (const auto chosen = m_later.value(id).chosen) {
+            m_cli = chosen->cli;
+            m_model = chosen->model;
+            m_effort = chosen->effort;
+        }
         m_overridden = false;
         m_options.clear();
     }
 
     void use(const QString &id) {
         m_sid = id;
+        m_tabsAge.invalidate();
         if (m_cli || !m_model.isEmpty() || m_effort || m_overridden) {
             m_orch->setSessionManualOverride(id, m_cli, m_model, m_effort);
         }
@@ -423,26 +520,34 @@ private:
     }
 
     void received(const QString &text) {
-        if (m_state == State::Asking) answer(text);
+        // Commands do not wait for the run: what they change holds from the next message (see Later).
+        if (m_state != State::Idle && composer && command().match(text.trimmed()).hasMatch()) handle(text);
+        else if (m_state == State::Asking) answer(text);
         else if (m_state == State::Running) m_queue << text;
         else handle(text);
+    }
+
+    // Only a bare word after the slash is a command, so a path can start a prompt.
+    static const QRegularExpression &command() {
+        static const QRegularExpression pattern(QStringLiteral("^/([a-z]+)(?:\\s+(.*))?$"));
+        return pattern;
     }
 
     void handle(const QString &text) {
         const QString line = text.trimmed();
         if (composer && !line.isEmpty()) echo(line); // the box was cleared, so keep it in view
-        // Only a bare word after the slash is a command, so a path can start a prompt.
-        static const QRegularExpression command(QStringLiteral("^/([a-z]+)(?:\\s+(.*))?$"));
         if (line.isEmpty()) {
             next();
-        } else if (const auto m = command.match(line); m.hasMatch()) {
+        } else if (const auto m = command().match(line); m.hasMatch()) {
             runCommand(m.captured(1), m.captured(2).trimmed());
         } else {
             submit(line);
         }
     }
 
-    static void echo(const QString &message) {
+    void echo(const QString &message) {
+        // A command given during a run leaves the reply being written in one piece.
+        if (m_state != State::Running) m_tally.block = Block::Prompt;
         const QStringList lines = Term::sanitized(message).split(QLatin1Char('\n'));
         QString shown = QStringLiteral("\n");
         for (int i = 0; i < lines.size(); ++i) {
@@ -453,27 +558,40 @@ private:
 
     void runCommand(const QString &name, const QString &arg) {
         if (name == QLatin1String("exit") || name == QLatin1String("quit")) {
-            quit(m_lastCode);
+            leave(m_lastCode);
             return;
         }
         if (name == QLatin1String("help")) {
             help();
         } else if (name == QLatin1String("new")) {
-            m_sid.clear();
-            m_showAgents.reset();
-            err(QStringLiteral("The next prompt starts a new session."));
+            newTab();
+        } else if (name == QLatin1String("close")) {
+            if (m_sid.isEmpty()) err(QStringLiteral("There is no session to close yet."));
+            else closeTab(m_sid);
         } else if (name == QLatin1String("clear")) {
-            m_sid.clear();
-            m_showAgents.reset();
-            if (composer) m_box.clearScreen();
+            park();
+            turnTo(QString());
+            if (composer) m_box.refresh();
             else if (m_interactive) std::fputs("\x1b[2J\x1b[H", stderr);
             header();
+        } else if (name == QLatin1String("budget")) {
+            budgetCommand(arg);
         } else if (name == QLatin1String("agents")) {
             agentsCommand(arg);
         } else if (name == QLatin1String("options")) {
             optionsCommand(arg);
         } else if (name == QLatin1String("status")) {
             status();
+        } else if (name == QLatin1String("usage")) {
+            usageCommand();
+        } else if (name == QLatin1String("image")) {
+            imageCommand(arg);
+        } else if (name == QLatin1String("diff")) {
+            diffCommand(arg);
+        } else if (name == QLatin1String("thinking")) {
+            thinkingCommand(arg);
+        } else if (name == QLatin1String("steps")) {
+            stepsCommand(arg);
         } else if (name == QLatin1String("resume") || name == QLatin1String("sessions")) {
             resumeCommand(arg);
         } else if (name == QLatin1String("cli")) {
@@ -494,14 +612,18 @@ private:
             err(QStringLiteral("  ") + Term::paint(usage.leftJustified(22), "36") + QLatin1String(command.help));
         }
         if (composer) {
-            err(Term::paint(QStringLiteral("  Enter sends · Ctrl-J or Alt-Enter new line · ↑↓ history · Tab completes\n"
+            err(Term::paint(QStringLiteral("  Enter sends · Shift-Enter, Alt-Enter or Ctrl-J new line · Cmd-←/→ line start/end · ↑↓ history · Tab completes\n"
+                                           "  Ctrl-V attaches the image on the clipboard; pasting or dropping image files attaches them\n"
                                            "  Ctrl-O options, which you can click\n"
-                                           "  Esc or Ctrl-C stops a run · Ctrl-C clears the box · Ctrl-D leaves"), "2"));
+                                           "  The wheel or Shift-PgUp and Shift-PgDn scroll · dragging, a double or a triple click selects, and %1 copies that\n"
+                                           "  Esc or Ctrl-C stops a run · Ctrl-C clears the box · Ctrl-D leaves").arg(Term::Composer::copyKey()), "2"));
         }
     }
 
     QString setup() const {
-        return QStringLiteral("agent %1 · model %2 · effort %3")
+        const QString budget = this->budget();
+        return (budget.isEmpty() ? QString() : QStringLiteral("budget %1 · ").arg(budget))
+            + QStringLiteral("agent %1 · model %2 · effort %3")
             .arg(!m_cli ? QStringLiteral("auto")
                         : cliLabel(*m_cli) + (m_orch->config().isProviderEnabled(*m_cli) ? QString() : QStringLiteral(" (off)")),
                  m_model.isEmpty() ? QStringLiteral("auto") : m_model,
@@ -583,26 +705,170 @@ private:
         const auto stored = HarnessSessionStore().loadSession(id);
         if (!stored || canonical(stored->projectPath) != m_req.dir) {
             err(QStringLiteral("No such session here. /resume lists them."));
-        } else if (id != m_sid && HarnessSessionStore().isSessionLocked(id)) {
+        } else if (id != m_sid && !m_parked.contains(id) && HarnessSessionStore().isSessionLocked(id)) {
             err(QStringLiteral("That session is running in another process."));
+        } else if (id == m_sid && (composer || m_state != State::Idle)) {
+            return; // already on screen
         } else {
+            park();
             m_orch->openSession(id);
             load(id);
-            use(id);
-            err(Term::paint(QStringLiteral("Resumed: ") + Term::sanitized(stored->title), "1"));
-            err(Term::paint(QStringLiteral("  ") + setup(), "2"));
-            // The last exchange, as a reminder of where things stand.
-            for (const SessionTurn &turn : stored->turns.mid(qMax(0, stored->turns.size() - 2))) {
-                const QString first = Term::sanitized(turn.text.trimmed()).section(QLatin1Char('\n'), 0, 0).left(100);
-                err(Term::paint((turn.role == QLatin1String("user") ? QStringLiteral("  > ") : QStringLiteral("  ⏺ ")) + first, "2"));
+            const bool seen = m_pages.contains(id);
+            turnTo(id);
+            // A running session is only looked at: nothing about it is written over.
+            if (m_orch->isSessionRunning(id) || m_parked.value(id).state != State::Idle) {
+                m_sid = id;
+                m_tabsAge.invalidate();
+            } else {
+                use(id);
+            }
+            if (!composer) recap(*stored);
+            else if (!seen) showHistory(id);
+            unpark(id);
+        }
+    }
+
+    // The last exchange, as a reminder of where things stand, where there is no page to show it on.
+    void recap(const HarnessSession &stored) {
+        err(Term::paint(QStringLiteral("Resumed: ") + Term::sanitized(stored.title), "1"));
+        err(Term::paint(QStringLiteral("  ") + setup(), "2"));
+        // Attachments come first in a turn's text, as blocks written for the agent.
+        static const QRegularExpression blocks(QStringLiteral(R"(^\s*(?:<(\w+)>.*?</\1>\s*)+)"),
+                                               QRegularExpression::DotMatchesEverythingOption);
+        for (const SessionTurn &turn : stored.turns.mid(qMax(0, stored.turns.size() - 2))) {
+            const bool user = turn.role == QLatin1String("user");
+            QString text = turn.text;
+            if (user) text.remove(blocks);
+            const QString first = Term::sanitized(text.trimmed()).section(QLatin1Char('\n'), 0, 0).left(100);
+            err(Term::paint((user ? QStringLiteral("  > ") : QStringLiteral("  ⏺ ")) + first, "2"));
+        }
+    }
+
+    // Each tab has the screen to itself. What was printed in the one being left is kept for coming back.
+    void turnTo(const QString &id) {
+        if (composer) {
+            const Term::Composer::Page left = m_box.turnPage(m_pages.take(id));
+            if (!m_sid.isEmpty()) m_pages.insert(m_sid, left);
+            m_scroll.start();
+        }
+        m_sid = id;
+        m_tabsAge.invalidate();
+    }
+
+    // The latest exchanges of a session that has not been on screen yet, without the agents' tool calls.
+    void showHistory(const QString &id) {
+        const HarnessSession *s = m_orch->session(id);
+        if (!s) return;
+        static constexpr int shown = 5;
+        const QList<TimelineEvent> events = s->timeline; // printing must not depend on it staying put
+        int from = events.size(), prompts = 0;
+        while (from > 0 && prompts < shown) {
+            if (events[--from].kind == TimelineEventKind::UserMessage) ++prompts;
+        }
+        if (prompts == shown && from > 0) err(Term::paint(QStringLiteral("  … earlier messages are not shown"), "2"));
+        for (const TimelineEvent &ev : events.mid(from)) {
+            if (ev.kind == TimelineEventKind::UserMessage) {
+                echo(ev.body);
+            } else if (ev.kind == TimelineEventKind::AssistantText) {
+                showDelta(ev.body);
+                endLine();
+                m_markdown.reset();
+            } else if (ev.kind != TimelineEventKind::ToolCall) {
+                showEvent(ev);
             }
         }
     }
 
     void overridesChanged() {
         m_overridden = true; // "auto" has to be written over an earlier choice
-        if (!m_sid.isEmpty()) m_orch->setSessionManualOverride(m_sid, m_cli, m_model, m_effort);
-        err(Term::paint(QStringLiteral("  ") + setup(), "2"));
+        if (m_state != State::Idle) m_later[m_sid].chosen = Chosen{m_cli, m_model, m_effort};
+        else if (!m_sid.isEmpty()) m_orch->setSessionManualOverride(m_sid, m_cli, m_model, m_effort);
+        err(Term::paint(QStringLiteral("  ") + setup() + later(), "2"));
+    }
+
+    // Said after a change made during a run.
+    QString later() const {
+        return m_state == State::Idle ? QString() : QStringLiteral(" · from the next message");
+    }
+
+    // The run is over, so what was changed meanwhile can hold.
+    void applyLater(const QString &id) {
+        const Later changes = m_later.take(id);
+        if (changes.chosen) m_orch->setSessionManualOverride(id, changes.chosen->cli, changes.chosen->model, changes.chosen->effort);
+        for (auto it = changes.options.cbegin(); it != changes.options.cend(); ++it) applyOption(id, it.key(), it.value());
+    }
+
+    // "opencode → agy → codex → claude"
+    static QString orderText(const BudgetProfile &profile) {
+        QStringList ids;
+        for (const CliAgent cli : profile.order) ids << cliId(cli);
+        return ids.join(QStringLiteral(" → "));
+    }
+
+    // As last chosen, which a run under way may not know of yet.
+    QString budget() const { return m_budget.value_or(m_orch->config().budget); }
+
+    // Every prompt reads the settings again, so with an agent at work that is soon enough.
+    void budgetSaved() {
+        if (m_state == State::Idle && !othersRunning()) m_orch->reloadConfig();
+    }
+
+    void useBudget(const QString &level) {
+        HarnessConfig::saveBudget(level);
+        budgetSaved();
+        m_budget = level;
+        err(Term::paint(QStringLiteral("  ") + setup() + later(), "2"));
+    }
+
+    void showBudget(const QString &level) {
+        const BudgetProfile profile = HarnessConfig::loadBudget(level);
+        err(QStringLiteral("  %1%2: %3").arg(level, budget() == level ? QStringLiteral(" (in use)") : QString(),
+                orderText(profile)));
+        for (const CliAgent cli : profile.order) {
+            const QString model = profile.models.value(cli);
+            err(Term::paint(QStringLiteral("    %1 %2").arg(cliId(cli).leftJustified(9),
+                    model.isEmpty() ? QStringLiteral("default") : Term::sanitized(model)), "2"));
+        }
+    }
+
+    // /budget, /budget <level>, /budget <level> order a,b,c, /budget <level> model <agent> <id|default>
+    void budgetCommand(const QString &arg) {
+        const QStringList words = arg.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        const QStringList levels = HarnessConfig::budgetLevels();
+        if (words.isEmpty() && composer) {
+            const QString current = budget();
+            QList<Term::Choice> choices{{QStringLiteral("off"), QStringLiteral("by task difficulty"),
+                                         [this] { useBudget(QString()); }}};
+            for (const QString &level : levels) {
+                choices << Term::Choice{level, orderText(HarnessConfig::loadBudget(level)), [this, level] { useBudget(level); }};
+            }
+            m_box.pick(QStringLiteral("Budget"), choices, int(levels.indexOf(current)) + 1);
+        } else if (words.isEmpty()) {
+            for (const QString &level : levels) showBudget(level);
+        } else if (words.size() == 1 && words[0] == QLatin1String("off")) {
+            useBudget(QString());
+        } else if (words.size() == 1 && levels.contains(words[0])) {
+            useBudget(words[0]);
+            showBudget(words[0]);
+        } else if (words.size() >= 3 && levels.contains(words[0]) && words[1] == QLatin1String("order")) {
+            QList<CliAgent> order;
+            for (const QString &id : words.mid(2).join(QLatin1Char(',')).split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+                if (cliId(cliFromId(id)) != id) return err(QStringLiteral("Unknown agent '%1'.").arg(id));
+                if (!order.contains(cliFromId(id))) order << cliFromId(id);
+            }
+            HarnessConfig::saveBudgetOrder(words[0], order);
+            budgetSaved();
+            showBudget(words[0]);
+        } else if (words.size() == 4 && levels.contains(words[0]) && words[1] == QLatin1String("model")
+                   && cliId(cliFromId(words[2])) == words[2]) {
+            HarnessConfig::saveBudgetModel(words[0], cliFromId(words[2]),
+                                           words[3] == QLatin1String("default") ? QString() : words[3]);
+            budgetSaved();
+            showBudget(words[0]);
+        } else {
+            err(QStringLiteral("Use /budget saver|balanced|quality|off, /budget <level> order opencode,agy,codex,claude, "
+                               "or /budget <level> model <agent> <id|default>."));
+        }
     }
 
     void pickAgent() {
@@ -627,12 +893,12 @@ private:
         const QList<CliAgent> agents = m_cli ? QList<CliAgent>{*m_cli} : enabledClis();
         auto found = std::make_shared<QMap<int, QStringList>>();
         err(Term::paint(QStringLiteral("  Listing models…"), "2"));
+        const QString asked = m_sid;
         for (int i = 0; i < agents.size(); ++i) {
-            AiRunner::listModelsForCli(agents[i], this, [this, agents, found, i](const QStringList &models) {
+            AiRunner::listModelsForCli(agents[i], this, [this, agents, found, i, asked](const QStringList &models) {
                 found->insert(i, models);
                 if (found->size() < agents.size()) return;
-                // Too late to interrupt: a prompt has started a run meanwhile.
-                if (m_state != State::Idle || !composer) return;
+                if (!composer || m_sid != asked) return; // another session is on screen by now
                 QList<Term::Choice> choices{{QStringLiteral("auto"), QStringLiteral("let Pluminate AI choose the model"),
                                              [this] { useModel(m_cli, QString()); }}};
                 int current = 0;
@@ -748,6 +1014,7 @@ private:
     }
 
     bool optionOn(const QString &id) const {
+        if (const QMap<QString, bool> changed = m_later.value(m_sid).options; changed.contains(id)) return changed.value(id);
         if (const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid)) {
             if (id == QLatin1String("autocompact")) return s->autoCompactEnabled;
             if (id == QLatin1String("review")) return s->reviewEnabled;
@@ -775,6 +1042,7 @@ private:
     // Before the first prompt the choice is only remembered, so leaving still leaves no session.
     void setOption(const QString &id, bool on) {
         if (m_sid.isEmpty()) m_options.insert(id, on);
+        else if (m_state != State::Idle) m_later[m_sid].options.insert(id, on);
         else applyOption(m_sid, id, on);
     }
 
@@ -784,11 +1052,14 @@ private:
         for (const Option &option : options()) {
             const QString id = option.id;
             QString hint = id;
+            const QList<InstructionPreset> own = m_orch->config().customPresets;
+            if (std::any_of(own.begin(), own.end(), [&id](const InstructionPreset &p) { return p.id == id; }))
+                hint = QStringLiteral("yours · /options remove %1").arg(id);
             if (id == QLatin1String("worktree") && s && !s->worktreePath.isEmpty()) hint += QStringLiteral(" · already made, stays in use");
             choices << Term::Choice{option.label, hint, [this, id] { setOption(id, !optionOn(id)); },
                                     [this, id] { return optionOn(id); }};
         }
-        m_box.pick(QStringLiteral("Options for this session"), choices);
+        m_box.pick(QStringLiteral("Options for this session") + later(), choices);
     }
 
     void optionsCommand(const QString &arg) {
@@ -800,8 +1071,24 @@ private:
             }
             return;
         }
+        static const QRegularExpression addition(QStringLiteral(R"(^add\s+(\S+)\s+(.+)$)"),
+                                                 QRegularExpression::DotMatchesEverythingOption);
+        static const QRegularExpression name(QStringLiteral("^[A-Za-z0-9_-]+$"));
+        if (const auto match = addition.match(arg); match.hasMatch()) return addOption(match.captured(1), match.captured(2).trimmed(), name);
         const QString id = arg.section(QLatin1Char(' '), 0, 0);
         const QString state = arg.section(QLatin1Char(' '), 1).trimmed();
+        if (id == QLatin1String("add") || id == QLatin1String("remove")) {
+            if (id == QLatin1String("remove") && m_orch->removeCustomPreset(state)) {
+                m_options.remove(state);
+                if (!m_sid.isEmpty()) setOption(state, false);
+                err(QStringLiteral("  %1 removed").arg(state));
+            } else if (id == QLatin1String("remove")) {
+                err(QStringLiteral("You have no option '%1'.").arg(state));
+            } else {
+                err(QStringLiteral("Use /options add <name> <instructions>."));
+            }
+            return;
+        }
         const QList<Option> all = options();
         const bool known = std::any_of(all.begin(), all.end(), [&id](const Option &o) { return o.id == id; });
         if (!known || (state != QLatin1String("on") && state != QLatin1String("off"))) {
@@ -809,31 +1096,204 @@ private:
             return;
         }
         setOption(id, state == QLatin1String("on"));
-        err(QStringLiteral("  %1 %2").arg(id, state));
+        err(QStringLiteral("  %1 %2").arg(id, state) + later());
     }
 
-    // As in the IDE, the agents are on show until a session starts; /agents brings them back.
-    bool agentsShown() const { return m_state == State::Idle && m_showAgents.value_or(m_sid.isEmpty()); }
+    // One of the user's own instructions, sent with each prompt while it is on.
+    void addOption(const QString &id, const QString &text, const QRegularExpression &name) {
+        bool builtIn = id == QLatin1String("autocompact");
+        for (const InstructionPreset &p : HarnessConfig::builtInPresets()) builtIn |= p.id == id;
+        if (!name.match(id).hasMatch() || builtIn) {
+            err(QStringLiteral("'%1' cannot be used: pick a new name of letters, digits, - and _.").arg(id));
+            return;
+        }
+        m_orch->addCustomPreset(id, text);
+        setOption(id, true);
+        err(QStringLiteral("  %1 saved and on").arg(id) + later());
+    }
 
     // ● on (green), ○ off, ✗ not installed, red while a quota or sign-in limit has it skipped.
     QList<Term::Button> agentButtons() {
         const QList<CliAgent> installed = AiRunner::detectInstalledClis();
         const HarnessConfig cfg = m_orch->config();
         QList<Term::Button> buttons;
+        QMap<QString, Used> used; // in this session, by agent
+        if (!m_sid.isEmpty()) {
+            for (const Run &run : runs()) {
+                if (run.session == m_sid) used[run.used.agent].add(run.used);
+            }
+        }
         for (const CliAgent cli : allClis()) {
             const bool enabled = cfg.isProviderEnabled(cli);
             const QString name = cliLabel(cli);
             if (!installed.contains(cli)) {
                 if (enabled) buttons << Term::Button{QStringLiteral("✗ ") + name, "2", {}};
             } else if (const qint64 ms = enabled ? AiModelRouter::rateLimitRemainingMs(cli) : 0; ms > 0) {
-                buttons << Term::Button{QStringLiteral("● %1 (cooldown %2m, click to retry)").arg(name).arg((ms + 59999) / 60000),
+                buttons << Term::Button{QStringLiteral("● %1 (cooldown %2m)").arg(name).arg((ms + 59999) / 60000),
                                         "31", [this, cli] { m_orch->reenableProvider(cli); }};
             } else {
                 buttons << Term::Button{(enabled ? QStringLiteral("● ") : QStringLiteral("○ ")) + name, enabled ? "32" : "2",
                                         [this, cli, enabled] { setAgent(cli, !enabled); }};
             }
+            if (const Used u = used.value(name); u.runs > 0) {
+                buttons << Term::Button{QStringLiteral("×%1 %2%3").arg(u.runs).arg(u.estimated ? QStringLiteral("~") : QString(),
+                                                                                  compact(u.in + u.out)), "2", {}, true};
+            }
         }
         return buttons;
+    }
+
+    // The agents, under the session tabs where there is no pane for those.
+    QList<Term::Button> strip() {
+        QList<Term::Button> buttons = Term::Composer::paneWidth() > 0 ? QList<Term::Button>() : sessionTabs();
+        QList<Term::Button> agents = agentButtons();
+        if (!buttons.isEmpty() && !agents.isEmpty()) agents.first().newRow = true;
+        if (m_state != State::Idle) { // tabs can be changed during a run, agents cannot
+            for (Term::Button &button : agents) button.run = {};
+        }
+        return buttons << agents;
+    }
+
+    // This project's sessions that are open as tabs, here or in the IDE, oldest first.
+    QList<SessionSummary> openTabs() const {
+        QList<SessionSummary> tabs;
+        for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) {
+            if (canonical(s.projectPath) != m_req.dir) continue;
+            if (s.id == m_sid || (s.isOpenTab && !s.archived && s.turnCount > 0)) tabs << s;
+        }
+        // The current one, then the latest.
+        std::sort(tabs.begin(), tabs.end(), [this](const SessionSummary &a, const SessionSummary &b) {
+            if ((a.id == m_sid) != (b.id == m_sid)) return a.id == m_sid;
+            return a.updatedMs > b.updatedMs;
+        });
+        return tabs;
+    }
+
+    // A title too long for its tab slides through it, resting at both ends. The width never changes,
+    // so nothing moves under the mouse.
+    QString tabTitle(const QString &full, int most = kSessionTitleMax) const {
+        const QString title = Term::sanitized(full).simplified();
+        const int wide = Term::widthOf(title), over = wide - most;
+        if (over <= 0) return title;
+        static constexpr int stepMs = 250, rest = 6;
+        const int step = int(m_scroll.elapsed() / stepMs % (over + 2 * rest));
+        const QString part = Term::fit(Term::fit(title, wide - qBound(0, step - rest, over), true), most);
+        return part + QString(most - Term::widthOf(part), QLatin1Char(' '));
+    }
+
+    void refreshPaneLists() {
+        if (m_tabsAge.isValid() && m_tabsAge.elapsed() <= 1000) return;
+        m_tabs.clear();
+        m_history.clear();
+        for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) {
+            if (canonical(s.projectPath) != m_req.dir) continue;
+            if (s.id == m_sid || (s.isOpenTab && !s.archived && s.turnCount > 0)) m_tabs << s;
+            else if (s.turnCount > 0) m_history << s;
+        }
+        std::sort(m_tabs.begin(), m_tabs.end(), [this](const SessionSummary &a, const SessionSummary &b) {
+            if ((a.id == m_sid) != (b.id == m_sid)) return a.id == m_sid;
+            return a.updatedMs > b.updatedMs;
+        });
+        std::sort(m_history.begin(), m_history.end(),
+                  [](const SessionSummary &a, const SessionSummary &b) { return a.updatedMs > b.updatedMs; });
+        m_tabsAge.start();
+    }
+
+    // The open sessions, oldest first. The ones past `most` are there to be counted.
+    QList<Term::Composer::Item> paneItems(int width, int most) {
+        // Asked for on every repaint, so the store is read at most once a second.
+        refreshPaneLists();
+        const int shown = m_tabs.size() > most ? most - 1 : m_tabs.size();
+        QList<SessionSummary> tabs = m_tabs.mid(0, shown);
+        std::sort(tabs.begin(), tabs.end(),
+                  [](const SessionSummary &a, const SessionSummary &b) { return a.createdMs < b.createdMs; });
+        tabs << m_tabs.mid(shown);
+        QList<Term::Composer::Item> items;
+        for (const SessionSummary &s : std::as_const(tabs)) {
+            const QString id = s.id;
+            const bool current = id == m_sid;
+            // ◐ working, ? waiting for an answer, ● finished while you were elsewhere (unread).
+            QString mark;
+            const char *code = current ? "1;30;46" : "0"; // the one on screen is filled in
+            const State state = current ? m_state : m_parked.value(id).state;
+            if (state != State::Idle) {
+                mark = state == State::Running ? QStringLiteral("◐") : QStringLiteral("?");
+                if (!current) code = "33";
+            } else if (m_parked.contains(id)) {
+                mark = QStringLiteral("●");
+                code = "32";
+            }
+            items << Term::Composer::Item{mark, code, tabTitle(s.title, width), current,
+                                          [this, id] { if (id != m_sid) resumeCommand(id); }, [this, id] { closeTab(id); }};
+        }
+        return items;
+    }
+
+    // Previous (closed) sessions in this folder, newest first.
+    QList<Term::Composer::Item> paneHistory(int width, int) {
+        refreshPaneLists();
+        QList<Term::Composer::Item> items;
+        for (const SessionSummary &s : std::as_const(m_history)) {
+            const QString id = s.id;
+            items << Term::Composer::Item{QString(), "2", Term::sanitized(s.title).simplified(), false,
+                                          [this, id] { resumeCommand(id); }, {}};
+        }
+        return items;
+    }
+
+    // The same as a row of tabs.
+    QList<Term::Button> sessionTabs() {
+        static constexpr int most = 6;
+        const QList<Term::Composer::Item> items = paneItems(kSessionTitleMax, most);
+        const int shown = items.size() > most ? most - 1 : items.size();
+        QList<Term::Button> buttons;
+        for (const Term::Composer::Item &item : items.mid(0, shown)) {
+            const QString text = (item.current ? QStringLiteral("▸ ") : QString()) + (item.mark.isEmpty() ? QString() : item.mark + QLatin1Char(' '))
+                + item.title;
+            buttons << Term::Button{item.current ? QLatin1Char(' ') + text + QLatin1Char(' ') : text, item.code, item.open};
+            buttons << Term::Button{QStringLiteral("×"), "2", item.close, true};
+        }
+        if (items.size() > shown) {
+            buttons << Term::Button{QStringLiteral("+%1 more").arg(items.size() - shown), "2", [this] { pickSession(); }};
+        }
+        if (!buttons.isEmpty()) buttons << Term::Button{QStringLiteral("+ new"), "2", [this] { newTab(); }};
+        return buttons;
+    }
+
+    void newTab() {
+        park();
+        turnTo(QString());
+        err(QStringLiteral("The next prompt starts a new session."));
+    }
+
+    // The session is kept: only its tab goes, in the IDE as well.
+    void closeTab(const QString &id) {
+        if ((id == m_sid && m_state != State::Idle) || m_parked.value(id).state != State::Idle) {
+            err(QStringLiteral("That tab is still working. Open it and press Esc to stop it first."));
+            return;
+        }
+        if (id != m_sid && !m_parked.contains(id) && HarnessSessionStore().isSessionLocked(id)) {
+            err(QStringLiteral("That session is running in another process."));
+            return;
+        }
+        m_parked.remove(id);
+        const auto stored = HarnessSessionStore().loadSession(id);
+        m_orch->closeSessionTab(id, false);
+        m_tabsAge.invalidate();
+        const QString closed = Term::paint(QStringLiteral("Closed: %1 · /resume reopens it")
+                                               .arg(stored ? Term::sanitized(stored->title) : id), "2");
+        m_pages.remove(id);
+        if (id != m_sid) return passing(closed);
+        turnTo(QString());
+        m_pages.remove(id);
+        const QList<SessionSummary> left = openTabs();
+        for (const SessionSummary &s : left) {
+            if (HarnessSessionStore().isSessionLocked(s.id)) continue;
+            resumeCommand(s.id);
+            return passing(closed);
+        }
+        passing(closed);
+        err(QStringLiteral("The next prompt starts a new session."));
     }
 
     // The same setting as the IDE's, so it holds for every session.
@@ -850,10 +1310,6 @@ private:
         const QString id = arg.section(QLatin1Char(' '), 0, 0);
         const QString state = arg.section(QLatin1Char(' '), 1).trimmed();
         if (arg.isEmpty()) {
-            if (composer) {
-                m_showAgents = true;
-                return;
-            }
             const QList<CliAgent> installed = AiRunner::detectInstalledClis();
             for (const CliAgent cli : allClis()) {
                 err(QStringLiteral("  [%1] %2%3").arg(m_orch->config().isProviderEnabled(cli) ? QStringLiteral("x") : QStringLiteral(" "),
@@ -898,16 +1354,413 @@ private:
             err(QStringLiteral("Every agent is off. Click one above the box, or use /agents <name> on."));
             return finishTurn(Failed);
         }
-        m_showAgents.reset();
         if (m_sid.isEmpty()) newSession();
+        m_leaveWarned = false;
+        m_exitConfirmAge.invalidate();
         m_state = State::Running;
         m_findings = 0;
         m_unverified = false;
         m_declined = false;
+        const Block last = m_tally.block;
+        m_tally = tallyFrom(m_orch->session(m_sid));
+        m_tally.block = last;
         const QString text = prompt.isEmpty() ? QStringLiteral("Continue from where you left off.") : prompt;
         m_turn.start();
         if (!m_req.json && !composer) m_spinner.start([this] { return working(); });
-        if (!m_orch->submitPrompt(m_sid, text)) finishTurn(Busy);
+        if (!send(m_sid, text)) finishTurn(Busy);
+    }
+
+    // An attached image stands in the box as "[Image #1]", so deleting that leaves it out.
+    QString placeholders(const QStringList &files) {
+        QString text;
+        for (const QString &file : files) {
+            m_images << file;
+            text += QStringLiteral("[Image #%1] ").arg(m_images.size());
+        }
+        return text;
+    }
+
+    bool send(const QString &id, const QString &prompt) {
+        static const QRegularExpression placeholder(QStringLiteral("\\[Image #(\\d+)\\]"));
+        QStringList files = std::exchange(m_attached, {});
+        QString text;
+        for (const QString &file : std::as_const(files)) text += QStringLiteral("[Image: %1] ").arg(QFileInfo(file).fileName());
+        qsizetype at = 0;
+        for (auto it = placeholder.globalMatch(prompt); it.hasNext();) {
+            const auto m = it.next();
+            const QString file = m_images.value(m.captured(1).toInt() - 1);
+            if (file.isEmpty()) continue; // typed by hand
+            text += prompt.mid(at, m.capturedStart() - at);
+            at = m.capturedEnd();
+            if (!QFileInfo::exists(file)) {
+                err(QStringLiteral("Left out, as it is no longer there: %1").arg(file));
+                continue;
+            }
+            text += QStringLiteral("[Image: %1]").arg(QFileInfo(file).fileName());
+            if (!files.contains(file)) files << file;
+        }
+        text += prompt.mid(at);
+        m_budget.reset(); // read again now
+        return m_orch->submitPrompt(id, text, 0, files);
+    }
+
+    // Where the IDE keeps its pasted images too.
+    static QString newAttachment(const QString &suffix) {
+        const QDir dir(QDir(AiDataPaths::rootDir()).filePath(QStringLiteral("attachments")));
+        if (!QDir().mkpath(dir.path())) return {};
+        const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss-zzz"));
+        QString path = dir.filePath(QStringLiteral("pasted-%1.%2").arg(stamp, suffix));
+        for (int n = 2; QFile::exists(path); ++n) path = dir.filePath(QStringLiteral("pasted-%1-%2.%3").arg(stamp).arg(n).arg(suffix));
+        return path;
+    }
+
+    // The image files a paste names, if it names nothing else. Dropping files on a terminal pastes
+    // their paths too, quoted or with backslashes.
+    static QStringList pastedImages(const QString &pasted) {
+        const QString text = pasted.trimmed();
+        const auto resolved = [](QString path) -> QString {
+            if (path.startsWith(QLatin1String("file://"))) path = QUrl(path).toLocalFile();
+            if (path.startsWith(QLatin1String("~/"))) path.replace(0, 1, QDir::homePath());
+            // Absolute only, so that a pasted word stays a word.
+            return path.startsWith(QLatin1Char('/')) && isImageFile(path) && QFileInfo(path).isFile() ? path : QString();
+        };
+        QStringList files;
+        if (const QString whole = resolved(text); !whole.isEmpty()) {
+            files << whole;
+        } else {
+            QString word;
+            QChar quote;
+            const auto end = [&] {
+                if (word.isEmpty()) return true;
+                files << resolved(std::exchange(word, {}));
+                return !files.last().isEmpty();
+            };
+            for (qsizetype i = 0; i < text.size(); ++i) {
+                const QChar c = text[i];
+                if (!quote.isNull()) {
+                    if (c == quote) quote = QChar();
+                    else word += c;
+                } else if (c == QLatin1Char('\'') || c == QLatin1Char('"')) {
+                    quote = c;
+                } else if (c == QLatin1Char('\\') && i + 1 < text.size()) {
+                    word += text[++i];
+                } else if (c == QLatin1Char(' ') || c == QLatin1Char('\n') || c == QLatin1Char('\r')) {
+                    if (!end()) return {};
+                } else {
+                    word += c;
+                }
+            }
+            if (!end()) return {};
+        }
+        for (QString &file : files) {
+            // A screenshot dragged from its thumbnail is gone a moment later.
+            if (!file.contains(QLatin1String("/TemporaryItems/"))) continue;
+            const QString kept = newAttachment(QFileInfo(file).suffix());
+            if (!kept.isEmpty() && QFile::copy(file, kept)) file = kept;
+        }
+        return files;
+    }
+
+    void attach(const QStringList &files) {
+        if (composer) return m_box.type(placeholders(files));
+        m_attached << files;
+        for (const QString &file : files) err(QStringLiteral("  %1 goes with the next prompt").arg(QFileInfo(file).fileName()));
+    }
+
+    void attachClipboard() {
+        const QStringList files = clipboardImages(newAttachment(QStringLiteral("png")));
+        if (files.isEmpty()) passing(Term::paint(QStringLiteral("  No image on the clipboard."), "2"));
+        else attach(files);
+    }
+
+    void imageCommand(const QString &arg) {
+        if (arg.isEmpty()) return attachClipboard();
+        QStringList files = pastedImages(arg);
+        if (files.isEmpty()) files = pastedImages(QDir(m_req.dir).absoluteFilePath(arg)); // named from the project
+        if (files.isEmpty()) err(QStringLiteral("Not an image file: %1").arg(arg));
+        else attach(files);
+    }
+
+    void thinkingCommand(const QString &arg) {
+        if (!arg.isEmpty() && arg != QLatin1String("on") && arg != QLatin1String("off")) {
+            return err(QStringLiteral("Use /thinking on or /thinking off."));
+        }
+        const bool show = arg.isEmpty() ? !m_orch->config().showReasoning : arg == QLatin1String("on");
+        m_orch->setShowReasoning(show);
+        err(QStringLiteral("  thinking %1").arg(show ? QStringLiteral("on") : QStringLiteral("off")));
+    }
+
+    static QString counts(const QJsonObject &file) {
+        return QStringLiteral("+%1 −%2").arg(file.value(QStringLiteral("ins")).toInt()).arg(file.value(QStringLiteral("del")).toInt());
+    }
+
+    // Every file changed in this session, as its latest change left it, that change first.
+    void diffCommand(const QString &arg) {
+        const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
+        QList<QJsonObject> files;
+        QSet<QString> seen;
+        for (qsizetype i = s ? s->timeline.size() : 0; i-- > 0;) {
+            if (s->timeline[i].kind != TimelineEventKind::ChangesDiff) continue;
+            for (const QJsonValue &v : s->timeline[i].meta.value(QStringLiteral("files")).toArray()) {
+                const QString path = v.toObject().value(QStringLiteral("path")).toString();
+                if (!seen.contains(path)) files << v.toObject();
+                seen.insert(path);
+            }
+        }
+        if (files.isEmpty()) return err(QStringLiteral("No changes recorded in this session yet."));
+        if (arg.isEmpty() && composer && files.size() > 1) {
+            QList<Term::Choice> choices{{QStringLiteral("all"), QStringLiteral("%1 files").arg(files.size()),
+                                         [this] { diffCommand(QStringLiteral("all")); }}};
+            for (const QJsonObject &file : files) {
+                choices << Term::Choice{file.value(QStringLiteral("path")).toString(), counts(file), [file] { showDiff(file); }};
+            }
+            return m_box.pick(QStringLiteral("Changes"), choices);
+        }
+        bool found = false;
+        for (const QJsonObject &file : files) {
+            if (!arg.isEmpty() && arg != QLatin1String("all")
+                && !file.value(QStringLiteral("path")).toString().contains(arg, Qt::CaseInsensitive)) continue;
+            showDiff(file);
+            found = true;
+        }
+        if (!found) err(QStringLiteral("No changed file matches '%1'.").arg(arg));
+    }
+
+    static QStringList diffLines(const QJsonObject &file, const QString &indent = {}) {
+        static constexpr int most = 500;
+        QStringList shown;
+        // From the first hunk on: what comes before only repeats the name.
+        QString rawDiff = file.value(QStringLiteral("diff")).toString();
+        while (rawDiff.endsWith(QLatin1Char('\n'))) rawDiff.chop(1);
+        const QStringList lines = rawDiff.split(QLatin1Char('\n'));
+        bool inside = false;
+        int n = 0;
+        for (const QString &raw : lines) {
+            inside = inside || raw.startsWith(QLatin1String("@@"));
+            if (!inside || ++n > most) continue;
+            const QString line = Term::sanitized(raw).replace(QLatin1Char('\t'), QLatin1String("    "));
+            const char *code = line.startsWith(QLatin1String("@@")) ? "36"
+                : line.startsWith(QLatin1Char('+'))                 ? "32"
+                : line.startsWith(QLatin1Char('-'))                 ? "31"
+                                                                    : "0";
+            shown << indent + Term::paint(line, code);
+        }
+        if (n == 0) shown << indent + Term::paint(QStringLiteral("  no text to compare"), "2");
+        if (n > most) shown << indent + Term::paint(QStringLiteral("  … %1 more lines").arg(n - most), "2");
+        return shown;
+    }
+
+    static void showDiff(const QJsonObject &file) {
+        QStringList shown{QString(), Term::paint(Term::sanitized(file.value(QStringLiteral("path")).toString()), "1")
+                                         + QStringLiteral("  ") + Term::paint(counts(file), "2")};
+        shown += diffLines(file);
+        err(shown.join(QLatin1Char('\n')));
+    }
+
+    // The branch checked out in the project, read from git's own file: this is asked for on every repaint.
+    QString branch() {
+        if (m_branchAge.isValid() && m_branchAge.elapsed() < 1000) return m_branch;
+        m_branchAge.start();
+        m_branch.clear();
+        const auto firstLine = [](const QString &path) {
+            QFile f(path);
+            return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readLine()).trimmed() : QString();
+        };
+        QDir dir(m_req.dir);
+        while (!QFileInfo::exists(dir.filePath(QStringLiteral(".git")))) {
+            if (!dir.cdUp()) return m_branch;
+        }
+        QString git = dir.filePath(QStringLiteral(".git"));
+        if (QFileInfo(git).isFile()) git = dir.absoluteFilePath(firstLine(git).section(QStringLiteral("gitdir: "), 1)); // a worktree
+        const QString head = firstLine(git + QStringLiteral("/HEAD"));
+        const QString ref = QStringLiteral("ref: refs/heads/");
+        m_branch = head.startsWith(ref) ? head.mid(ref.size()) : head.left(8);
+        return m_branch;
+    }
+
+    static std::pair<int, int> parseShortstat(const QString &text) {
+        static const QRegularExpression insRe(QStringLiteral("(\\d+)\\s+insertion"));
+        static const QRegularExpression delRe(QStringLiteral("(\\d+)\\s+deletion"));
+        const auto ins = insRe.match(text);
+        const auto del = delRe.match(text);
+        return {ins.hasMatch() ? ins.captured(1).toInt() : 0,
+                del.hasMatch() ? del.captured(1).toInt() : 0};
+    }
+
+    // Tracked insertions/deletions against HEAD, refreshed asynchronously so repaints stay instant.
+    void refreshDiff(const QString &dir) {
+        if (dir.isEmpty()) {
+            m_diffIns = m_diffDel = 0;
+            return;
+        }
+        if (m_diffProc) return;
+        if (m_diffDir == dir && m_diffAge.isValid() && m_diffAge.elapsed() < 2000) return;
+        m_diffDir = dir;
+        m_diffAge.start();
+        auto *proc = new QProcess(this);
+        m_diffProc = proc;
+        proc->setWorkingDirectory(dir);
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("GIT_TERMINAL_PROMPT"), QStringLiteral("0"));
+        proc->setProcessEnvironment(env);
+        connect(proc, &QProcess::finished, this, [this, proc](int exitCode, QProcess::ExitStatus status) {
+            if (m_diffProc == proc) m_diffProc = nullptr;
+            int ins = 0, del = 0;
+            if (status == QProcess::NormalExit && exitCode == 0) {
+                std::tie(ins, del) = parseShortstat(QString::fromUtf8(proc->readAllStandardOutput()));
+            }
+            proc->deleteLater();
+            if (ins != m_diffIns || del != m_diffDel) {
+                m_diffIns = ins;
+                m_diffDel = del;
+                if (m_box.active()) m_box.refresh();
+            }
+        });
+        connect(proc, &QProcess::errorOccurred, this, [this, proc] {
+            if (m_diffProc == proc) m_diffProc = nullptr;
+            proc->deleteLater();
+        });
+        proc->start(QStringLiteral("git"),
+                    {QStringLiteral("--no-optional-locks"), QStringLiteral("diff"), QStringLiteral("HEAD"),
+                     QStringLiteral("--shortstat")});
+    }
+
+    static QString compact(qint64 n) {
+        if (n < 1000) return QString::number(n);
+        if (n < 1000000) return QString::number(n / 1000.0, 'f', 1) + QLatin1Char('k');
+        return QString::number(n / 1000000.0, 'f', 1) + QLatin1Char('M');
+    }
+
+    struct Used {
+        QString agent, model;
+        int runs = 0;
+        qint64 in = 0, out = 0;
+        double cost = 0;
+        bool estimated = false; // the agent did not say, so the prompt's length stands in
+
+        void add(const Used &other) {
+            runs += other.runs;
+            in += other.in;
+            out += other.out;
+            cost += other.cost;
+            estimated |= other.estimated;
+        }
+        QString tokens() const {
+            return (estimated ? QStringLiteral("~") : QString()) + QStringLiteral("↑%1 ↓%2").arg(compact(in), compact(out));
+        }
+    };
+
+    struct Run {
+        QString session;
+        QDate day;
+        Used used;
+    };
+
+    // Every run logged so far, by this program or the IDE. Lines are only ever added, so just the new ones are read.
+    const QList<Run> &runs() {
+        if (m_runsAge.isValid() && m_runsAge.elapsed() < 1000) return m_runs;
+        m_runsAge.start();
+        QFile f(AiDataPaths::runMetricsFile());
+        if (f.size() < m_runsRead) {
+            m_runs.clear();
+            m_runsRead = 0;
+        }
+        if (f.size() == m_runsRead || !f.open(QIODevice::ReadOnly) || !f.seek(m_runsRead)) return m_runs;
+        while (!f.atEnd()) {
+            const QByteArray line = f.readLine();
+            if (!line.endsWith('\n')) break; // still being written
+            m_runsRead += line.size();
+            const QJsonObject o = QJsonDocument::fromJson(line).object();
+            if (o.isEmpty()) continue;
+            Used used{o.value(QStringLiteral("provider")).toString(), o.value(QStringLiteral("model")).toString(), 1};
+            const qint64 in = o.value(QStringLiteral("inputTokens")).toInteger(-1);
+            used.estimated = in < 0;
+            used.in = in < 0 ? o.value(QStringLiteral("estPromptTokens")).toInteger() : in;
+            used.out = qMax<qint64>(0, o.value(QStringLiteral("outputTokens")).toInteger());
+            used.cost = qMax(0.0, o.value(QStringLiteral("costUsd")).toDouble());
+            m_runs << Run{o.value(QStringLiteral("sessionId")).toString(),
+                          QDateTime::fromString(o.value(QStringLiteral("ts")).toString(), Qt::ISODate).date(), used};
+        }
+        return m_runs;
+    }
+
+    // Runs per agent and model, the busiest first.
+    static QList<Used> perModel(const QList<Run> &runs) {
+        QList<Used> rows;
+        for (const Run &run : runs) {
+            const auto row = std::find_if(rows.begin(), rows.end(), [&run](const Used &u) {
+                return u.agent == run.used.agent && u.model == run.used.model;
+            });
+            if (row == rows.end()) rows << run.used;
+            else row->add(run.used);
+        }
+        std::stable_sort(rows.begin(), rows.end(), [](const Used &a, const Used &b) { return a.in + a.out > b.in + b.out; });
+        return rows;
+    }
+
+    void usageCommand() {
+        m_runsAge.invalidate();
+        QList<Run> session, today;
+        for (const Run &run : runs()) {
+            if (!m_sid.isEmpty() && run.session == m_sid) session << run;
+            if (run.day == QDate::currentDate()) today << run;
+        }
+        const auto table = [](const QString &title, const QList<Run> &runs) {
+            err(Term::paint(title, "1;36"));
+            const QList<Used> rows = perModel(runs);
+            if (rows.isEmpty()) err(Term::paint(QStringLiteral("  nothing yet"), "2"));
+            for (const Used &u : rows) {
+                err(QStringLiteral("  %1 %2 %3 %4%5")
+                        .arg(Term::paint(u.agent.leftJustified(12), "36"),
+                             (u.model.isEmpty() ? QStringLiteral("default model") : Term::sanitized(u.model)).leftJustified(28),
+                             QStringLiteral("%1 run%2").arg(u.runs).arg(u.runs == 1 ? QString() : QStringLiteral("s")).leftJustified(9),
+                             Term::paint(u.tokens(), "32"),
+                             u.cost > 0 ? Term::paint(QStringLiteral("  $%1").arg(u.cost, 0, 'f', 2), "31") : QString()));
+            }
+        };
+        table(QStringLiteral("This session"), session);
+        table(QStringLiteral("Today, every project"), today);
+        err(Term::paint(QStringLiteral("  ↑ tokens read, ↓ written, ~ estimated. Titles and file scouting are not counted."), "2"));
+    }
+
+    // The line under the box: only what is known.
+    QList<Term::Button> facts() {
+        const HarnessSession *s = m_orch && !m_sid.isEmpty() ? m_orch->session(m_sid) : nullptr;
+        QList<Term::Button> facts{{QFileInfo(m_req.dir).fileName(), "1", {}}};
+        const QString on = s && !s->worktreeBranch.isEmpty() ? s->worktreeBranch : branch();
+        if (!on.isEmpty()) facts << Term::Button{on, "36", {}};
+        // Who is working or worked last; before that, who was chosen.
+        QString agent = m_cli ? cliLabel(*m_cli) : QStringLiteral("auto"), model = m_model;
+        if (s && s->pendingProposal && (m_state != State::Idle || !m_cli)) {
+            agent = cliLabel(s->pendingProposal->provider);
+            model = s->pendingProposal->model;
+        } else if (const auto &all = runs(); s) {
+            const auto last = std::find_if(all.crbegin(), all.crend(), [this](const Run &run) { return run.session == m_sid; });
+            if (last != all.crend() && (!m_cli || last->used.agent == agent)) {
+                agent = last->used.agent;
+                if (model.isEmpty()) model = last->used.model;
+            }
+        }
+        facts << Term::Button{model.isEmpty() ? agent : agent + QLatin1Char(' ') + model, "33", {}};
+        switch (permissionModeFromString(QSettings().value(QStringLiteral("ai/permissionMode"), QStringLiteral("autoEdit")).toString())) {
+        case PermissionMode::FullAuto: facts << Term::Button{QStringLiteral("full auto"), "31", {}}; break;
+        case PermissionMode::AutoEdit: facts << Term::Button{QStringLiteral("auto-edit"), "35", {}}; break;
+        default: facts << Term::Button{QStringLiteral("read-only"), "35", {}};
+        }
+        if (!on.isEmpty()) {
+            refreshDiff(m_req.dir);
+            if (m_diffIns > 0 || m_diffDel > 0) {
+                facts << Term::Button{QStringLiteral("+%1").arg(m_diffIns), "32", {}};
+                facts << Term::Button{QStringLiteral("-%1").arg(m_diffDel), "31", {}, true};
+            }
+        }
+        if (s && s->totalInputTokens + s->totalOutputTokens > 0) {
+            facts << Term::Button{QStringLiteral("↑%1 ↓%2").arg(compact(s->totalInputTokens), compact(s->totalOutputTokens)), "32", {}};
+        }
+        if (s && s->totalCostUsd > 0) facts << Term::Button{QStringLiteral("$%1").arg(s->totalCostUsd, 0, 'f', 2), "31", {}};
+        const auto working = std::count_if(m_parked.cbegin(), m_parked.cend(), [](const Parked &p) { return p.state != State::Idle; });
+        if (working > 0) facts << Term::Button{QStringLiteral("%1 working in other tabs").arg(working), "36", {}};
+        return facts;
     }
 
     QString working() const {
@@ -915,22 +1768,84 @@ private:
         const HarnessSession *s = m_orch ? m_orch->session(m_sid) : nullptr;
         if (m_state != State::Running || m_midLine || !s) return {};
         QString what;
+        if (m_orch->isThinkingUpPlan(m_sid)) {
+            what = QStringLiteral("Thinking through the steps");
+            if (s->pendingProposal) what += QStringLiteral(" with ") + cliLabel(s->pendingProposal->provider);
+            return what + QStringLiteral("…");
+        }
+        const TaskPlan *plan = m_orch->plan(m_sid);
+        if (plan && plan->steps.size() > 1 && s->state == SessionRunState::Running) {
+            const int running = plan->count(PlanStep::State::Running), over = int(plan->steps.size()) - running - plan->count(PlanStep::State::Waiting);
+            return QStringLiteral("%1 of %2 steps done%3…").arg(over).arg(plan->steps.size())
+                .arg(running > 1 ? QStringLiteral(", %1 running side by side").arg(running) : QString());
+        }
         switch (s->state) {
         case SessionRunState::Running: what = QStringLiteral("Working"); break;
         case SessionRunState::Reviewing: what = QStringLiteral("Reviewing"); break;
         case SessionRunState::Fixing: what = QStringLiteral("Fixing"); break;
         case SessionRunState::Verifying: what = QStringLiteral("Verifying"); break;
         case SessionRunState::Compacting: what = QStringLiteral("Compacting the context"); break;
+        case SessionRunState::Completed:
+        case SessionRunState::Error: return {}; // its closing line is being printed
         default: return QStringLiteral("Preparing…");
         }
         if (s->pendingProposal) what += QStringLiteral(" with ") + cliLabel(s->pendingProposal->provider);
         return what + QStringLiteral("…");
     }
 
+    void stepsCommand(const QString &arg) {
+        if (arg == QLatin1String("on") || arg == QLatin1String("off")) {
+            m_orch->setPlanSteps(arg == QLatin1String("on"));
+        } else if (!arg.isEmpty()) {
+            return err(QStringLiteral("Usage: /steps [on|off]"));
+        }
+        err(Term::paint(m_orch->config().planSteps ? QStringLiteral("  larger requests are split into steps, side by side where they can be")
+                                                   : QStringLiteral("  every request runs in one piece"), "2"));
+    }
+
+    // The plan at work, as it stands.
+    QList<Term::Composer::Step> planRows() const {
+        const TaskPlan *plan = m_orch && m_state == State::Running ? m_orch->plan(m_sid) : nullptr;
+        QList<Term::Composer::Step> rows;
+        if (!plan || plan->steps.size() < 2) return rows;
+        for (const PlanStep &step : plan->steps) rows << stepRow(step, plan->sequential());
+        return rows;
+    }
+
+    Term::Composer::Step stepRow(const PlanStep &step, bool sequential) const {
+        const qint64 end = step.endedMs ? step.endedMs : QDateTime::currentMSecsSinceEpoch();
+        QStringList note;
+        if (step.provider) note << cliLabel(*step.provider) + (step.simple && !step.model.isEmpty() ? QLatin1Char(' ') + step.model.section(QLatin1Char('/'), -1) : QString());
+        if (step.startedMs) note << duration(end - step.startedMs);
+        switch (step.state) {
+        case PlanStep::State::Running:
+            if (!step.activity.isEmpty()) {
+                TimelineEvent ev;
+                ev.title = step.activity.section(QLatin1Char('\n'), 0, 0);
+                ev.detail = step.activity.section(QLatin1Char('\n'), 1);
+                note << Term::toolLine(ev, m_req.dir, 60, false);
+            }
+            return {QString(), "36", step.title, note.join(QStringLiteral(" · "))};
+        case PlanStep::State::Done:
+            if (!step.note.isEmpty()) note << step.note;
+            return {QStringLiteral("✓"), "32", step.title, note.join(QStringLiteral(" · "))};
+        case PlanStep::State::Failed: return {QStringLiteral("✗"), "31", step.title, step.note};
+        case PlanStep::State::Held: return {QStringLiteral("–"), "33", step.title, step.note};
+        case PlanStep::State::Waiting: break;
+        }
+        if (!sequential && !step.after.isEmpty()) {
+            QStringList after;
+            for (int n : step.after) after << QString::number(n + 1);
+            note << QStringLiteral("after ") + after.join(QStringLiteral(", "));
+        }
+        return {QStringLiteral("○"), "2", step.title, note.join(QStringLiteral(" · "))};
+    }
+
     void finishTurn(int code) {
         m_spinner.stop();
         endLine();
         m_markdown.reset();
+        applyLater(m_sid);
         m_state = State::Idle;
         m_lastCode = code;
         if (m_req.chat) next();
@@ -940,6 +1855,124 @@ private:
     void quit(int code) {
         m_code = code;
         m_app.quit();
+    }
+
+    bool othersRunning() const {
+        return std::any_of(m_parked.cbegin(), m_parked.cend(), [](const Parked &p) { return p.state != State::Idle; });
+    }
+
+    // Leaving stops every agent, so with some in other tabs it has to be asked for twice.
+    void leave(int code) {
+        const bool working = composer && m_state != State::Idle;
+        if (composer && (working || othersRunning()) && !m_leaveWarned) {
+            m_leaveWarned = true;
+            err(working ? QStringLiteral("An agent is still working. /exit again stops it and leaves.")
+                        : QStringLiteral("Agents are still working in other tabs. Leave again to stop them."));
+            return;
+        }
+        if (working) return interrupted(SIGTERM);
+        m_input.cancel();
+        endLine();
+        quit(code);
+    }
+
+    // Sets the current tab aside, its run carrying on.
+    void park() {
+        if (m_sid.isEmpty() || m_state == State::Idle) return;
+        if (m_state == State::Asking) m_box.dismiss();
+        Parked parked;
+        parked.markdown = std::exchange(m_markdown, {});
+        parked.thinking = std::exchange(m_thinking, std::nullopt);
+        parked.tally = std::exchange(m_tally, {});
+        parked.state = m_state;
+        parked.findings = m_findings;
+        parked.unverified = m_unverified;
+        parked.declined = m_declined;
+        parked.queue = m_queue;
+        parked.proposal = m_proposal;
+        parked.turn = m_turn;
+        m_parked.insert(m_sid, parked);
+        m_queue.clear();
+        m_state = State::Idle;
+    }
+
+    void unpark(const QString &id) {
+        if (!m_parked.contains(id)) return;
+        const Parked parked = m_parked.take(id);
+        m_markdown = parked.markdown;
+        m_thinking = parked.thinking;
+        // Printed from where this tab was left, but counted up to now.
+        m_tally = parked.tally;
+        for (const auto &print : parked.missed) print();
+        m_state = parked.state;
+        m_findings = parked.findings;
+        m_unverified = parked.unverified;
+        m_declined = parked.declined;
+        m_queue = parked.queue;
+        m_proposal = parked.proposal;
+        m_turn = parked.turn;
+        if (m_state == State::Asking) ask(m_proposal);
+    }
+
+    void ask(const RouteProposal &proposal) {
+        m_state = State::Asking;
+        Term::Spinner::clear();
+        const QString model = proposal.model.isEmpty() ? QString() : QStringLiteral(" · ") + proposal.model;
+        const TaskPlan *plan = m_orch->plan(m_sid);
+        const QString question = plan && plan->steps.size() > 1 ? QStringLiteral("Run these %1 steps?").arg(plan->steps.size())
+                                                                : QStringLiteral("Run with %1%2?").arg(cliLabel(proposal.provider), model);
+        if (composer) m_box.ask(question);
+        else m_input.ask((question + QStringLiteral(" [Y/n] ")).toUtf8(), false);
+    }
+
+    // Rings the terminal's bell, and asks for a desktop notification where the terminal has them (OSC 9).
+    void alert(const QString &id, const QString &what) {
+        if (!composer) return;
+        const HarnessSession *s = m_orch->session(id);
+        const QString title = Term::sanitized(s ? s->title : id).simplified();
+        std::fputs(QStringLiteral("\x1b]9;pluminate-ai: “%1” %2\x07\x07").arg(title, what).toUtf8().constData(), stderr);
+        std::fflush(stderr);
+    }
+
+    // News from another tab, gone once this one has been left.
+    static void passing(const QString &text) {
+        if (composer) composer->print(text, false);
+        else err(text);
+    }
+
+    void notice(const QString &id, const QString &what) {
+        alert(id, what);
+        const HarnessSession *s = m_orch->session(id);
+        if (!composer) endLine(); // the box prints above the line being written
+        passing(Term::paint(QStringLiteral("  “%1” %2 · click it to look, or /resume").arg(Term::sanitized(s ? s->title : id), what), "33"));
+    }
+
+    // A parked tab's run is over: start what was queued behind it, or say it is done.
+    void settledElsewhere(const QString &id) {
+        Parked &parked = m_parked[id];
+        parked.state = State::Idle;
+        applyLater(id);
+        const HarnessSession *s = m_orch->session(id);
+        const SessionRunState state = s ? s->state : SessionRunState::Error;
+        // The reply's last line often has no newline, and must not be carried into another tab.
+        parked.missed << [this, line = parked.declined ? QString() : outcome(state, parked.findings, parked.unverified, parked.turn.elapsed(),
+                                                                             parked.tally, s)] {
+            endLine();
+            m_markdown.reset();
+            conclude(line);
+        };
+        if (parked.queue.isEmpty()) return notice(id, QStringLiteral("has finished"));
+        const QString text = parked.queue.takeFirst();
+        parked.state = State::Running;
+        parked.findings = 0;
+        parked.unverified = parked.declined = false;
+        parked.turn.start();
+        parked.tally = tallyFrom(s);
+        parked.missed << [this, text] { echo(text); };
+        QTimer::singleShot(0, this, [this, id, text] {
+            if (m_parked.contains(id) && !send(id, text)) m_parked[id].state = State::Idle;
+            else if (!m_parked.contains(id) && id == m_sid) send(id, text);
+        });
     }
 
     void answer(const QString &text) {
@@ -957,12 +1990,29 @@ private:
     }
 
     void interrupted(int sig) {
+        if (composer && sig == SIGINT && m_box.copySelected()) return; // once: the next one stops or leaves
+        if (composer && sig == SIGINT && m_box.closeList()) return;
         if (m_state == State::Idle) {
-            if (composer && sig == SIGINT && m_box.closeList()) return;
             if (composer && sig == SIGINT && !m_box.empty()) return m_box.setDraft(QString());
+            if (sig == SIGINT && m_req.chat) {
+                if (m_exitConfirmAge.isValid() && m_exitConfirmAge.elapsed() < 3000) {
+                    m_exitConfirmAge.invalidate();
+                    return leave(m_lastCode);
+                }
+                m_exitConfirmAge.start();
+                if (composer) {
+                    m_box.refresh();
+                    QTimer::singleShot(3050, this, [this] {
+                        if (composer) m_box.refresh();
+                    });
+                } else {
+                    err(QStringLiteral("Press Ctrl-C again to exit"));
+                }
+                return;
+            }
             m_input.cancel();
             endLine();
-            quit(sig == SIGINT && m_req.chat ? m_lastCode : Interrupted);
+            quit(Interrupted);
             return;
         }
         m_stopping = true;
@@ -980,10 +2030,13 @@ private:
             quit(Interrupted);
             return;
         }
-        // Scouting and summaries have no run to stop: replacing the engine ends them too.
-        m_orch.reset();
-        open();
-        m_orch->openSession(m_sid);
+        // Scouting and summaries have no run to stop: replacing the engine ends them too,
+        // unless other tabs need it.
+        if (!othersRunning()) {
+            m_orch.reset();
+            open();
+            m_orch->openSession(m_sid);
+        }
         if (composer) {
             // What was waiting goes back into the box rather than being lost.
             m_box.dismiss();
@@ -994,6 +2047,7 @@ private:
         }
         m_queue.clear();
         m_stopping = false;
+        if (!m_declined) conclude(outcome(SessionRunState::Interrupted, 0, false, m_turn.elapsed(), m_tally, m_orch->session(m_sid)));
         finishTurn(Interrupted);
     }
 
@@ -1001,7 +2055,7 @@ private:
         const HarnessSession *s = m_orch->session(m_sid);
         const SessionRunState state = s ? s->state : SessionRunState::Error;
         int code = state != SessionRunState::Completed ? Failed
-            : (m_findings > 0 || m_unverified)         ? Unresolved
+            : (m_findings > 0 || m_unverified || !m_tally.held.isEmpty()) ? Unresolved
                                                        : Ok;
         if (m_declined || state == SessionRunState::Interrupted) code = Interrupted;
         endLine();
@@ -1009,8 +2063,69 @@ private:
             done(state);
         } else if (!m_req.chat) {
             err(QStringLiteral("Session %1: %2").arg(m_sid, sessionRunStateLabel(state)));
+        } else if (!m_declined) {
+            conclude(outcome(state, m_findings, m_unverified, m_turn.elapsed(), m_tally, s));
         }
         finishTurn(code);
+    }
+
+    static Tally tallyFrom(const HarnessSession *s) {
+        Tally tally;
+        if (s) {
+            tally.in = s->totalInputTokens;
+            tally.out = s->totalOutputTokens;
+        }
+        return tally;
+    }
+
+    static QString duration(qint64 ms) {
+        const qint64 s = qMax<qint64>(1, (ms + 500) / 1000);
+        if (s < 60) return QStringLiteral("%1s").arg(s);
+        if (s < 3600) return QStringLiteral("%1m %2s").arg(s / 60).arg(s % 60);
+        return QStringLiteral("%1h %2m").arg(s / 3600).arg(s / 60 % 60);
+    }
+
+    // The line that ends a turn, saying plainly how it went.
+    static QString outcome(SessionRunState state, int findings, bool unverified, qint64 ms, const Tally &tally, const HarnessSession *s) {
+        const QString time = duration(ms);
+        QString line;
+        if (state == SessionRunState::Interrupted) {
+            line = Term::paint(QStringLiteral("■ Stopped after %1").arg(time), "1;33");
+        } else if (state != SessionRunState::Completed) {
+            line = Term::paint(QStringLiteral("✗ Failed after %1").arg(time), "1;31");
+        } else if (findings > 0) {
+            line = Term::paint(QStringLiteral("▲ Finished in %1 with %2 open review finding%3").arg(time).arg(findings)
+                                   .arg(findings == 1 ? QString() : QStringLiteral("s")), "1;33");
+        } else if (!tally.held.isEmpty()) {
+            line = Term::paint(QStringLiteral("▲ Finished in %1, but “%2” was held back").arg(time, Term::sanitized(tally.held)), "1;33");
+        } else if (unverified) {
+            line = Term::paint(QStringLiteral("▲ Finished in %1, but not everything is verified").arg(time), "1;33");
+        } else if (!tally.replied && tally.files.isEmpty()) {
+            line = Term::paint(QStringLiteral("▲ Ended after %1 without an answer").arg(time), "1;33");
+        } else {
+            line = Term::paint(QStringLiteral("✓ Done in %1").arg(time), "1;32");
+        }
+        QString more;
+        if (!tally.files.isEmpty()) {
+            more += tally.files.size() == 1 ? QStringLiteral(" · 1 file changed") : QStringLiteral(" · %1 files changed").arg(tally.files.size());
+        }
+        if (s && s->totalInputTokens + s->totalOutputTokens > tally.in + tally.out) {
+            more += QStringLiteral(" · ↑%1 ↓%2").arg(compact(s->totalInputTokens - tally.in), compact(s->totalOutputTokens - tally.out));
+        }
+        return line + Term::paint(more, "2");
+    }
+
+    void conclude(const QString &line) {
+        if (line.isEmpty() || !m_req.chat || m_req.json) return;
+        begin(Block::Event);
+        err(line);
+    }
+
+    // Ends what was being printed, with a blank line if something else follows.
+    void begin(Block block) {
+        endLine();
+        if (m_req.chat && !m_req.json && m_tally.block != Block::None && (m_tally.block != block || block == Block::Event)) err(QString());
+        m_tally.block = block;
     }
 
     void done(SessionRunState state) {
@@ -1019,12 +2134,40 @@ private:
                                       {QStringLiteral("state"), sessionRunStateId(state)},
                                       {QStringLiteral("reviewFindings"), m_findings},
                                       {QStringLiteral("verified"), !m_unverified},
+                                      {QStringLiteral("held"), m_tally.held},
                                       {QStringLiteral("inputTokens"), s ? s->totalInputTokens : 0},
                                       {QStringLiteral("outputTokens"), s ? s->totalOutputTokens : 0},
                                       {QStringLiteral("costUsd"), s ? s->totalCostUsd : 0.0}});
     }
 
+    void endThinking() {
+        if (!m_thinking) return;
+        const QString rest = std::exchange(m_thinking, std::nullopt)->trimmed();
+        if (!rest.isEmpty()) thought(rest);
+    }
+
+    static void thought(const QString &line) {
+        const QString text = Term::sanitized(line).remove(QLatin1String("**")).trimmed();
+        if (!text.isEmpty()) err(Term::paint(QStringLiteral("  ") + text, "2;3"));
+    }
+
+    void showThinking(const QString &delta) {
+        if (!m_req.chat || !m_orch->config().showReasoning) return;
+        if (!m_thinking) {
+            begin(Block::Thinking);
+            err(Term::paint(QStringLiteral("✻ Thinking"), "2;35"));
+            m_thinking = QString();
+        }
+        *m_thinking += delta;
+        for (qsizetype i; (i = m_thinking->indexOf(QLatin1Char('\n'))) >= 0;) {
+            const QString line = m_thinking->left(i);
+            m_thinking->remove(0, i + 1); // first: printing draws what is left of it
+            thought(line);
+        }
+    }
+
     void endLine() {
+        endThinking();
         const QString rest = m_markdown.flush();
         if (!rest.isEmpty()) out(rest);
         if (m_midLine) out(QStringLiteral("\n"));
@@ -1034,82 +2177,214 @@ private:
     void connectOrchestrator() {
         HarnessOrchestrator *orch = m_orch.get();
         connect(orch, &HarnessOrchestrator::liveTextDelta, this, [this](const QString &id, const QString &delta) {
-            if (id != m_sid) return;
+            if (id != m_sid && !m_parked.contains(id)) return;
             if (m_req.json) {
-                json(QStringLiteral("delta"), {{QStringLiteral("text"), delta}});
+                if (id == m_sid) json(QStringLiteral("delta"), {{QStringLiteral("text"), delta}});
                 return;
             }
             // Reviewers and verifiers answer with a report; its card is printed instead.
-            const HarnessSession *s = m_orch->session(m_sid);
+            const HarnessSession *s = m_orch->session(id);
             if (!s || (s->state != SessionRunState::Running && s->state != SessionRunState::Fixing)) return;
-            if (composer || Term::styled(STDOUT_FILENO)) { // the box needs whole lines
-                const QString ready = m_markdown.feed(delta);
-                if (!ready.isEmpty()) out(ready);
-            } else {
-                out(delta);
-                m_midLine = !delta.endsWith(QLatin1Char('\n'));
-            }
+            if (id != m_sid) m_parked[id].missed << [this, delta] { showDelta(delta); };
+            else showDelta(delta);
+        });
+        connect(orch, &HarnessOrchestrator::liveReasoningDelta, this, [this](const QString &id, const QString &delta) {
+            if (m_req.json || (id != m_sid && !m_parked.contains(id))) return; // JSON has it as an event
+            const HarnessSession *s = m_orch->session(id);
+            if (!s || (s->state != SessionRunState::Running && s->state != SessionRunState::Fixing)) return;
+            if (id != m_sid) m_parked[id].missed << [this, delta] { showThinking(delta); };
+            else showThinking(delta);
         });
         connect(orch, &HarnessOrchestrator::timelineEventAdded, this, [this](const QString &id, const TimelineEvent &ev) {
-            if (id != m_sid) return;
-            if (ev.kind == TimelineEventKind::ReviewFindings) m_findings = ev.meta.value(QStringLiteral("findingsCount")).toInt();
-            if (ev.kind == TimelineEventKind::VerifyReport) m_unverified = !ev.meta.value(QStringLiteral("complete")).toBool();
-            if (m_req.json) {
-                json(QStringLiteral("event"), {{QStringLiteral("event"), ev.toJson()}});
-                return;
+            if (id != m_sid && !m_parked.contains(id)) return;
+            int &findings = id == m_sid ? m_findings : m_parked[id].findings;
+            bool &unverified = id == m_sid ? m_unverified : m_parked[id].unverified;
+            if (ev.kind == TimelineEventKind::ReviewFindings) findings = ev.meta.value(QStringLiteral("findingsCount")).toInt();
+            if (ev.kind == TimelineEventKind::VerifyReport) unverified = !ev.meta.value(QStringLiteral("complete")).toBool();
+            Tally &tally = id == m_sid ? m_tally : m_parked[id].tally;
+            if (ev.kind == TimelineEventKind::AssistantText) tally.replied = true;
+            if (ev.meta.value(QStringLiteral("over")).toBool()) {
+                for (const QJsonValue &step : ev.meta.value(QStringLiteral("plan")).toArray()) {
+                    if (step[QStringLiteral("state")].toString() == QLatin1String("held")) tally.held = step[QStringLiteral("title")].toString();
+                }
             }
-            switch (ev.kind) {
-            case TimelineEventKind::UserMessage:
-            case TimelineEventKind::AssistantText: // already streamed
-            case TimelineEventKind::Reasoning:
-                break;
-            case TimelineEventKind::ToolCall:
-                endLine();
-                err(Term::paint(QStringLiteral("⏺ "), "32")
-                    + Term::sanitized(ev.body.section(QLatin1Char('\n'), 0, 0)).left(200));
-                break;
-            case TimelineEventKind::RouteProposed:
-                endLine();
-                err(Term::paint(QStringLiteral("◆ %1%2 · %3 task")
-                                    .arg(ev.provider ? cliLabel(*ev.provider) : QStringLiteral("auto"),
-                                         ev.model.isEmpty() ? QString() : QStringLiteral(" · ") + ev.model,
-                                         ev.meta.value(QStringLiteral("complexity")).toString()), "2"));
-                break;
-            default: {
-                endLine();
-                const bool bad = ev.kind == TimelineEventKind::Error;
-                err(Term::paint((bad ? QStringLiteral("✗ ") : QStringLiteral("◆ ")) + Term::sanitized(ev.title), bad ? "31" : "1"));
-                if (!ev.body.isEmpty()) err(Term::sanitized(ev.body));
+            for (const QJsonValue &file : ev.meta.value(QStringLiteral("files")).toArray()) {
+                tally.files << file.toObject().value(QStringLiteral("path")).toString();
             }
-            }
+            if (id != m_sid) m_parked[id].missed << [this, ev] { showEvent(ev); };
+            else showEvent(ev);
         });
         connect(orch, &HarnessOrchestrator::routeProposed, this, [this](const QString &id, const RouteProposal &proposal) {
-            if (id != m_sid) return;
+            if (id != m_sid && !m_parked.contains(id)) return;
             // Answered from the event loop, after the orchestrator has finished proposing.
-            QTimer::singleShot(0, this, [this, proposal] {
-                m_proposal = proposal;
+            QTimer::singleShot(0, this, [this, id, proposal] {
                 if (m_req.yes) {
-                    m_orch->confirmRoute(m_sid, proposal);
-                } else if (m_closed) {
-                    answer(QStringLiteral("n"));
+                    m_orch->confirmRoute(id, proposal);
+                } else if (id != m_sid) {
+                    if (!m_parked.contains(id)) return;
+                    m_parked[id].proposal = proposal;
+                    m_parked[id].state = State::Asking;
+                    notice(id, QStringLiteral("needs an answer"));
                 } else {
-                    m_state = State::Asking;
-                    Term::Spinner::clear();
-                    const QString model = proposal.model.isEmpty() ? QString() : QStringLiteral(" · ") + proposal.model;
-                    const QString question = QStringLiteral("Run with %1%2?").arg(cliLabel(proposal.provider), model);
-                    if (composer) m_box.ask(question);
-                    else m_input.ask((question + QStringLiteral(" [Y/n] ")).toUtf8(), false);
+                    m_proposal = proposal;
+                    if (m_closed) answer(QStringLiteral("n"));
+                    else ask(proposal);
                 }
             });
         });
         connect(orch, &HarnessOrchestrator::sessionSettled, this, [this](const QString &id) {
-            if (id == m_sid && m_state != State::Idle && !m_stopping) settled();
+            if (m_stopping) return;
+            if (id == m_sid && m_state != State::Idle) {
+                if (m_turn.elapsed() > 10000) alert(id, QStringLiteral("has finished")); // a quick reply is seen anyway
+                settled();
+            }
+            else if (m_parked.value(id).state != State::Idle) settledElsewhere(id);
         });
+    }
+
+    void showDelta(QString delta) {
+        if (m_req.chat && m_tally.block != Block::Text) {
+            while (delta.startsWith(QLatin1Char('\n'))) delta.remove(0, 1); // the blank line is already there
+            if (delta.isEmpty()) return;
+            begin(Block::Text);
+        }
+        if (composer || Term::styled(STDOUT_FILENO)) { // the box needs whole lines
+            const QString ready = m_markdown.feed(delta);
+            if (!ready.isEmpty()) out(ready);
+        } else {
+            out(delta);
+            m_midLine = !delta.endsWith(QLatin1Char('\n'));
+        }
+    }
+
+    void showEvent(const TimelineEvent &ev) {
+        if (m_req.json) {
+            json(QStringLiteral("event"), {{QStringLiteral("event"), ev.toJson()}});
+            return;
+        }
+        switch (ev.kind) {
+        case TimelineEventKind::UserMessage:
+        case TimelineEventKind::Reasoning:
+            break;
+        case TimelineEventKind::AssistantText: // already streamed, unless other steps were at work too
+            if (!ev.meta.value(QStringLiteral("whole")).toBool()) break;
+            stepTitle(ev);
+            m_tally.block = Block::None; // the answer belongs to its title
+            showDelta(ev.body);
+            endLine();
+            m_markdown.reset();
+            m_tally.block = Block::Event;
+            break;
+        case TimelineEventKind::ToolCall:
+            if (ev.meta.value(QStringLiteral("quiet")).toBool()) break;
+            begin(Block::Tools);
+            err(Term::toolLine(ev, m_req.dir, composer ? Term::Composer::columns() - 1 : 200));
+            break;
+        case TimelineEventKind::ChangesDiff: {
+            begin(Block::Event);
+            err(Term::paint(QStringLiteral("◆ ") + Term::sanitized(ev.title), "1;36"));
+            for (const QJsonValue &v : ev.meta.value(QStringLiteral("files")).toArray()) {
+                const QJsonObject file = v.toObject();
+                const QString path = Term::sanitized(file.value(QStringLiteral("path")).toString());
+                const QString stats = QStringLiteral("  %1 %2").arg(
+                    Term::paint(QStringLiteral("+%1").arg(file.value(QStringLiteral("ins")).toInt()), "32"),
+                    Term::paint(QStringLiteral("−%1").arg(file.value(QStringLiteral("del")).toInt()), "31"));
+                if (composer) {
+                    const QString closed = QStringLiteral("  ") + Term::paint(QStringLiteral("▸ "), "2") + path + stats;
+                    const QString open = QStringLiteral("  ") + Term::paint(QStringLiteral("▾ "), "36") + Term::paint(path, "1") + stats;
+                    composer->printCollapsible(closed, open, diffLines(file, QStringLiteral("    ")).join(QLatin1Char('\n')));
+                } else {
+                    err(QStringLiteral("  ") + path + stats);
+                }
+            }
+            if (m_req.chat) {
+                err(Term::paint(composer ? QStringLiteral("  click a file to expand, or /diff")
+                                         : QStringLiteral("  /diff shows the changes"), "2"));
+            }
+            break;
+        }
+        case TimelineEventKind::SystemNotice:
+        case TimelineEventKind::CompactionMarker:
+            if (ev.meta.value(QStringLiteral("starts")).toBool()) {
+                stepTitle(ev);
+                m_tally.block = Block::None;
+                break;
+            }
+            if (ev.meta.contains(QStringLiteral("plan"))) return showPlan(ev);
+            // Housekeeping: said quietly, and right under the prompt when it comes first.
+            if (!m_req.chat) return showCard(ev);
+            if (m_tally.block == Block::Prompt) endLine();
+            else begin(Block::Event);
+            err(Term::paint(QStringLiteral("◆ ") + Term::sanitized(ev.title), "2"));
+            if (!ev.collapsed && !ev.body.isEmpty()) {
+                for (const QString &line : Term::sanitized(ev.body).split(QLatin1Char('\n'))) err(Term::paint(QStringLiteral("  ") + line, "2"));
+            }
+            break;
+        case TimelineEventKind::RouteProposed:
+            endLine();
+            m_tally.block = Block::Prompt;
+            err(Term::paint(QStringLiteral("◆ %1%2 · %3 task")
+                                .arg(ev.provider ? cliLabel(*ev.provider) : QStringLiteral("auto"),
+                                     ev.model.isEmpty() ? QString() : QStringLiteral(" · ") + ev.model,
+                                     ev.meta.value(QStringLiteral("complexity")).toString()), "2"));
+            break;
+        default: showCard(ev);
+        }
+    }
+
+    void stepTitle(const TimelineEvent &ev) {
+        begin(Block::Event);
+        QString who = ev.provider ? cliLabel(*ev.provider) : QString();
+        if (!ev.model.isEmpty()) who += QLatin1Char(' ') + ev.model;
+        else if (!ev.body.isEmpty() && ev.kind == TimelineEventKind::SystemNotice) who = ev.body;
+        err(Term::paint(QStringLiteral("▸ ") + Term::sanitized(ev.title), "1;36")
+            + (who.isEmpty() ? QString() : Term::paint(QStringLiteral(" · ") + Term::sanitized(who), "2")));
+    }
+
+    void showPlan(const TimelineEvent &ev) {
+        const bool over = ev.meta.value(QStringLiteral("over")).toBool();
+        if (m_tally.block == Block::Prompt && !over) endLine();
+        else begin(Block::Event);
+        if (!over) m_tally.block = Block::Event;
+        err(Term::paint(QStringLiteral("◆ ") + Term::sanitized(ev.title), over ? "1;36" : "2"));
+        // While it runs, the list stays above the box.
+        if (!over && composer && m_orch->config().orchestratorMode != OrchestratorMode::Suggest) return;
+        for (const QString &line : Term::sanitized(ev.body).split(QLatin1Char('\n'))) {
+            const QString mark = line.left(1), rest = line.mid(1);
+            const char *code = mark == QStringLiteral("✓") ? "32" : mark == QStringLiteral("✗") ? "31" : mark == QStringLiteral("–") ? "33" : "2";
+            const qsizetype note = rest.indexOf(QStringLiteral(" — "));
+            err(QStringLiteral("  ") + Term::paint(mark, code) + (note < 0 ? rest : rest.left(note) + Term::paint(rest.mid(note), "2")));
+        }
+    }
+
+    void showCard(const TimelineEvent &ev) {
+        begin(Block::Event);
+        const bool bad = ev.kind == TimelineEventKind::Error;
+        const bool open = (ev.kind == TimelineEventKind::VerifyReport && !ev.meta.value(QStringLiteral("complete")).toBool())
+            || (ev.kind == TimelineEventKind::ReviewFindings && ev.meta.value(QStringLiteral("findingsCount")).toInt() > 0);
+        // Titles are cyan; only the mark says that something is left open.
+        err(Term::paint(bad ? QStringLiteral("✗ ") : QStringLiteral("◆ "), bad ? "1;31" : open ? "1;33" : "1;36")
+            + Term::paint(Term::sanitized(ev.title), bad ? "1;31" : "1;36"));
+        if (ev.body.isEmpty()) return;
+        if (!composer) return err(Term::sanitized(ev.body));
+        Term::Markdown markdown; // the reports quote code
+        QString body = markdown.feed(ev.body + QLatin1Char('\n'));
+        body.chop(1);
+        static const QRegularExpression mark(QStringLiteral("^([✓✗]) "), QRegularExpression::MultilineOption);
+        for (qsizetype at = 0;;) {
+            const auto m = mark.match(body, at);
+            if (!m.hasMatch()) break;
+            const QString painted = Term::paint(m.captured(1), m.captured(1) == QStringLiteral("✓") ? "32" : "31");
+            body.replace(m.capturedStart(1), 1, painted);
+            at = m.capturedStart(1) + painted.size();
+        }
+        err(body);
     }
 
     // Finished sessions should not pile up as tabs in the IDE, nor blank ones at all.
     void cleanUp() {
         if (!m_orch) return;
+        for (const QString &id : m_later.keys()) applyLater(id);
         QStringList blank;
         for (const QString &id : std::as_const(m_mine)) {
             const HarnessSession *s = m_orch->session(id);
@@ -1136,11 +2411,36 @@ private:
     bool m_overridden = false; // a command changed the three above
     QStringList m_listed;      // what /resume last showed, by number
     QMap<QString, bool> m_options; // chosen before the session exists
-    std::optional<bool> m_showAgents; // unset: while there is no session
+    QMap<QString, Parked> m_parked; // by session id
+    QMap<QString, Later> m_later;   // by session id
+    std::optional<QString> m_budget; // chosen since the settings were last read
+    QMap<QString, Term::Composer::Page> m_pages; // what other tabs had on screen, by session id
+    QElapsedTimer m_scroll;             // moves the long tab titles
+    bool m_leaveWarned = false;
+    QList<SessionSummary> m_tabs; // as of m_tabsAge
+    QList<SessionSummary> m_history; // previous sessions in this folder, as of m_tabsAge
+    QElapsedTimer m_tabsAge;
     QSet<QString> m_existing;
     QSet<QString> m_mine; // sessions this process created
     QString m_sid;
     QStringList m_queue;  // typed while a prompt was running
+    Tally m_tally;
+    QString m_copied;       // said under the box for a moment
+    QElapsedTimer m_copiedAge;
+    QElapsedTimer m_exitConfirmAge; // first Ctrl-C arms exit confirmation
+    QStringList m_images;   // by the number of their placeholder, from 1
+    QStringList m_attached; // go with the next prompt, having no placeholder
+    std::optional<QString> m_thinking; // the thought still being written; none while there is no thinking
+    QString m_branch;       // as of m_branchAge
+    QElapsedTimer m_branchAge;
+    int m_diffIns = 0;      // as of m_diffAge
+    int m_diffDel = 0;
+    QString m_diffDir;
+    QElapsedTimer m_diffAge;
+    QProcess *m_diffProc = nullptr;
+    QList<Run> m_runs;      // as of m_runsAge
+    qint64 m_runsRead = 0;  // bytes of the log
+    QElapsedTimer m_runsAge;
     RouteProposal m_proposal;
     State m_state = State::Idle;
     bool m_closed = false;
@@ -1180,6 +2480,7 @@ int main(int argc, char **argv) {
     const QCommandLineOption cliOpt(QStringLiteral("cli"), QStringLiteral("claude, codex, agy or opencode."), QStringLiteral("name"));
     const QCommandLineOption modelOpt(QStringLiteral("model"), QStringLiteral("Model id for that CLI."), QStringLiteral("id"));
     const QCommandLineOption effortOpt(QStringLiteral("effort"), QStringLiteral("low, medium, high, xhigh or max."), QStringLiteral("level"));
+    const QCommandLineOption imageOpt(QStringLiteral("image"), QStringLiteral("Attach an image to the prompt; can be repeated."), QStringLiteral("file"));
     const QCommandLineOption reviewOpt(QStringLiteral("review"), QStringLiteral("Review the changes afterwards."));
     const QCommandLineOption verifyOpt(QStringLiteral("verify"), QStringLiteral("Verify the result afterwards."));
     const QCommandLineOption yesOpt({QStringLiteral("y"), QStringLiteral("yes")}, QStringLiteral("Accept the proposed route."));
@@ -1187,7 +2488,7 @@ int main(int argc, char **argv) {
     const QCommandLineOption printOpt({QStringLiteral("p"), QStringLiteral("print")}, QStringLiteral("Run one prompt and exit."));
     const QCommandLineOption continueOpt({QStringLiteral("c"), QStringLiteral("continue")}, QStringLiteral("Use this project's latest session."));
     const QCommandLineOption allOpt(QStringLiteral("all"), QStringLiteral("sessions: every project."));
-    parser.addOptions({dirOpt, sessionOpt, cliOpt, modelOpt, effortOpt, reviewOpt, verifyOpt, yesOpt, jsonOpt, printOpt, continueOpt, allOpt});
+    parser.addOptions({dirOpt, sessionOpt, cliOpt, modelOpt, effortOpt, imageOpt, reviewOpt, verifyOpt, yesOpt, jsonOpt, printOpt, continueOpt, allOpt});
     parser.process(app);
 
     QStringList args = parser.positionalArguments();
@@ -1250,6 +2551,15 @@ int main(int argc, char **argv) {
     if (!req.chat && req.prompt.trimmed().isEmpty() && command != QLatin1String("resume")) {
         err(QStringLiteral("The prompt is empty."));
         return Usage;
+    }
+
+    for (const QString &file : parser.values(imageOpt)) {
+        const QFileInfo image(file);
+        if (!image.isFile() || !isImageFile(file)) {
+            err(QStringLiteral("Not an image file: ") + file);
+            return Usage;
+        }
+        req.images << image.absoluteFilePath();
     }
 
     if (parser.isSet(cliOpt)) {

@@ -14,6 +14,7 @@ say() {
     text=$(printf '%s' "$1" | sed 's/"/\\"/g')
     printf '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"%s"}}\n' "$text"
 }
+printf '%s\n' "$*" >> "$work/prompts"
 echo '{"event":"init","conversation_id":"fake"}'
 case "$*" in
 *'output ONLY the title'*) say "Fake Title" ;;
@@ -21,7 +22,10 @@ case "$*" in
 *'"findings"'*) echo review >> "$work/calls"; say "$(cat "$work/review.json")" ;;
 *'"remaining"'*) echo verify >> "$work/calls"; say '{"complete":true,"requirements":[],"remaining":[]}' ;;
 *SLOW*) sleep 60 & echo $! > "$work/agent.pid"; wait ;;
-*EDIT*) echo run >> "$work/calls"; echo change >> file.txt; say "fake reply" ;;
+*EDIT*) echo run >> "$work/calls"; echo change >> file.txt
+    echo '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"run_command","tool_info":{}}}'
+    say "fake reply" ;;
+*ELSEWHERE*) echo run >> "$work/calls"; echo other >> file.txt; say "fake reply" ;; # someone else edits during a plain reply
 *) say "fake reply" ;;
 esac
 echo '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":10,"output_tokens":2}}}'
@@ -80,6 +84,12 @@ assert any(l.get("event",{}).get("title","").startswith("Verified") for l in lin
 echo '{"findings":["file.txt: wrong"],"evidence":"no"}' > "$work/review.json"
 "$coder" run "EDIT" -C "$work/repo" --cli agy --yes --review < /dev/null > "$work/out" 2>&1
 [ $? = 4 ] || fail "open findings should exit 4: $(cat "$work/out")"
+
+# A plain reply is not blamed for what somebody else changes in the meantime.
+: > "$work/calls"
+"$coder" run "ELSEWHERE" -C "$work/repo" --cli agy --yes --review --verify < /dev/null > "$work/out" 2>&1 \
+    || fail "a plain reply exited $?: $(cat "$work/out")"
+[ "$(tr '\n' ' ' < "$work/calls")" = "run " ] || fail "a plain reply was reviewed: $(cat "$work/calls")"
 
 # A blank tab somebody else opened is not taken over.
 cat > "$work/sessions/s-blank.json" <<EOF
@@ -191,5 +201,29 @@ printf '/agents agy off\n/agents\n/agents agy on\n/agents\n/agents nope on\n' \
 grep -q "\[ \] agy" "$work/err" || fail "agy was not switched off: $(cat "$work/err")"
 grep -q "\[x\] agy" "$work/err" || fail "agy was not switched back on: $(cat "$work/err")"
 grep -q "Use /agents <" "$work/err" || fail "a wrong agent was accepted"
+
+printf '/options add changelog Note every fix in CHANGELOG.md.\n/options add review x\n/options\nhello\n' \
+    | "$coder" -C "$work/proj" --cli agy --yes > /dev/null 2>"$work/err" || fail "/options add: $(cat "$work/err")"
+grep -q "\[x\] changelog" "$work/err" || fail "the added option is not on: $(cat "$work/err")"
+grep -q "'review' cannot be used" "$work/err" || fail "a built-in name was taken: $(cat "$work/err")"
+grep -q "Note every fix in CHANGELOG" "$work/prompts" || fail "the instructions were not sent"
+printf '/options remove changelog\n/options\n/options remove changelog\n' \
+    | "$coder" -C "$work/proj" --yes > /dev/null 2>"$work/err" || fail "/options remove: $(cat "$work/err")"
+grep -q "\] changelog" "$work/err" && fail "the option was not removed: $(cat "$work/err")"
+grep -q "You have no option 'changelog'" "$work/err" || fail "a missing option was removed"
+
+printf '/resume\n/resume 1\n/close\n' \
+    | "$coder" -C "$work/proj" --yes > /dev/null 2>"$work/err" || fail "/close: $(cat "$work/err")"
+grep -q "Closed: " "$work/err" || fail "the session was not closed: $(cat "$work/err")"
+printf '/close\n' | "$coder" -C "$work/proj" --yes > /dev/null 2>"$work/err" || fail "/close with no session: $(cat "$work/err")"
+grep -q "no session to close" "$work/err" || fail "closed nothing: $(cat "$work/err")"
+
+# A budget picks the model, and can be changed.
+: > "$work/prompts"
+printf '/budget saver\nhello\n/budget saver model agy alpha-1\nhello again\n/budget saver order agy,claude\n/budget off\n' \
+    | "$coder" -C "$work/proj" --cli agy --yes > /dev/null 2>"$work/err" || fail "/budget: $(cat "$work/err")"
+grep -q "model gemini-4-neon-low" "$work/prompts" || fail "the budget's model was not used: $(cat "$work/prompts")"
+grep -q "model alpha-1" "$work/prompts" || fail "the changed model was not used"
+grep -q "saver (in use): agy → claude" "$work/err" || fail "the order was not changed: $(cat "$work/err")"
 
 echo "PASS"

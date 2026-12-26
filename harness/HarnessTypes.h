@@ -12,6 +12,9 @@
 
 namespace AiAgent {
 
+// The longest title given to a session automatically; tabs are made to fit it.
+inline constexpr int kSessionTitleMax = 20;
+
 enum class OrchestratorMode {
     Manual,
     Suggest,
@@ -50,6 +53,13 @@ struct InstructionPreset {
     bool isWorkflowFlag() const { return isReviewFlag || isVerifyFlag || isVerifyUiFlag; }
 };
 
+// How one budget level spends: which agent is tried first, and the model each one runs.
+struct BudgetProfile {
+    QList<CliAgent> order;
+    QMap<CliAgent, QString> models; // empty: the CLI's own default
+    ReasoningEffort effort = ReasoningEffort::Default; // only for Codex; Agy's model names carry it
+};
+
 struct HarnessConfig {
     OrchestratorMode orchestratorMode = OrchestratorMode::Suggest;
     int autoRunDelaySec = 3;
@@ -82,6 +92,10 @@ struct HarnessConfig {
     // Providers enabled/disabled
     QMap<CliAgent, bool> enabledProviders;
 
+    // Budget: empty leaves routing by task difficulty, else saver, balanced or quality.
+    QString budget;
+    BudgetProfile budgetProfile; // of the level above
+
     // Common instructions
     QStringList enabledPresetIds;
     QList<InstructionPreset> customPresets;
@@ -102,6 +116,7 @@ struct HarnessConfig {
 
     // UI behaviour
     bool showReasoning = true;
+    bool planSteps = true; // split larger requests into steps
     bool compactCards = false;
 
     bool isProviderEnabled(CliAgent cli) const {
@@ -109,6 +124,12 @@ struct HarnessConfig {
     }
 
     static QList<InstructionPreset> builtInPresets();
+    static QStringList budgetLevels();
+    // The defaults of a level, with what the user changed. These are saved on their own, not by saveGlobal.
+    static BudgetProfile loadBudget(const QString &level);
+    static void saveBudget(const QString &level); // empty switches budgets off
+    static void saveBudgetOrder(const QString &level, const QList<CliAgent> &order);
+    static void saveBudgetModel(const QString &level, CliAgent cli, const QString &model);
     static HarnessConfig load(const QString &projectPath = QString());
     static void saveGlobal(const HarnessConfig &cfg);
     // System-wide JSON overrides (AppData/ai.json); projectPath is only used by

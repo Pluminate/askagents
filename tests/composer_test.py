@@ -3,7 +3,8 @@
 
 Usage: composer_test.py <pluminate-ai> [--show]. Everything lives in a temporary folder, with a fake agy.
 """
-import fcntl, os, pty, re, select, shutil, signal, struct, sys, tempfile, termios, time, unicodedata
+import codecs
+import fcntl, json, os, pty, re, select, shutil, signal, struct, sys, tempfile, termios, time, unicodedata
 
 BINARY = os.path.abspath(sys.argv[1])
 SHOW = "--show" in sys.argv
@@ -13,7 +14,7 @@ say() { printf '{"event":"step_update","step_update":{"step_type":"agent_respons
 echo '{"event":"init","conversation_id":"fake"}'
 case "$*" in
 models*) printf 'alpha-1\nbeta-2\n'; exit 0 ;;
-*'output ONLY the title'*) say "Fake Title" ;;
+*'output ONLY the title'*) say "Explain The Whole Of The Project Structure" ;;
 *'codebase scout'*) sleep 1; say "file.txt" ;;
 *SLOW*) say 'still thinking'; sleep 60 ;;
 *) sleep 1; say 'The answer has **two** par'; sleep 2; say 'ts.\n\nAll done.' ;;
@@ -22,65 +23,100 @@ echo '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":10,
 '''
 
 
-class Screen:
-    """Just enough of a terminal for what the box writes."""
+class Marked(str):
+    """A character shown in reverse, as what is selected is."""
 
-    def __init__(self, cols):
-        self.cols, self.rows, self.r, self.c = cols, [[]], 0, 0
+
+class Screen:
+    """Just enough of a terminal for what the chat writes: a screen of its own, and the one it came from."""
+
+    def __init__(self, cols, high):
+        self.cols, self.high, self.r, self.c, self.reverse = cols, high, 0, 0, False
+        self.rows, self.normal, self.rest = [[] for _ in range(high)], None, ""
+
+    def resize(self, cols, high):
+        self.cols, self.high = cols, high
+        self.rows = (self.rows + [[] for _ in range(high)])[:high]
 
     def feed(self, text):
-        for token in re.findall(r"\x1b\[[0-9;?]*[A-Za-z]|\r|\n|[^\x1b\r\n]", text):
+        text = self.rest + text
+        cut = re.search(r"\x1b(\[[0-9;?>]*|\][^\x07]*)?$", text)  # the rest is still on its way
+        self.rest, text = (cut.group(), text[:cut.start()]) if cut else ("", text)
+        text = re.sub(r"\x1b\][^\x07]*\x07", "", text)
+        for token in re.findall(r"\x1b\[[0-9;?>]*[A-Za-z]|\r|\n|[^\x1b\r\n\x07]", text):
             if token == "\r":
                 self.c = 0
             elif token == "\n":
-                self.r += 1
+                self.r, self.c = self.r + 1, 0
                 while len(self.rows) <= self.r:
                     self.rows.append([])
             elif token.startswith("\x1b"):
                 n, op = token[2:-1], token[-1]
-                if op == "A":
-                    self.r = max(0, self.r - int(n or 1))
-                elif op == "C":
-                    self.c += int(n or 1)
-                elif op == "J" and n == "2":
-                    self.rows, self.r, self.c = [[]], 0, 0
+                if op == "m":
+                    self.reverse = n == "7"
+                elif op == "H":
+                    self.r, self.c = [int(x) - 1 for x in n.split(";")] if n else (0, 0)
+                    if self.r >= self.high or self.c >= self.cols:
+                        fail(f"wrote at {n}, outside of {self.high};{self.cols}")
                 elif op == "J":
-                    del self.rows[self.r][self.c:]
-                    del self.rows[self.r + 1:]
+                    self.rows = [[] for _ in range(self.high)]
                 elif op == "K":
-                    self.rows[self.r] = []
+                    del self.rows[self.r][self.c:]
+                elif n == "?1049" and op == "h":
+                    self.normal, self.rows = self.rows, [[] for _ in range(self.high)]
+                elif n == "?1049" and self.normal is not None:
+                    self.rows, self.normal, self.r, self.c = self.normal, None, 0, 0
             else:
                 width = 2 if unicodedata.east_asian_width(token) in "WF" else 1
                 if self.c + width > self.cols:
-                    self.c = 0
+                    if self.normal is not None:
+                        fail(f"row {self.r + 1} is too wide:\n{''.join(self.rows[self.r])}{token}")
                     self.feed("\n")
                 row = self.rows[self.r]
                 row.extend(" " * (self.c - len(row)))
-                row[self.c:self.c + width] = [token] + [""] * (width - 1)
+                row[self.c:self.c + width] = [Marked(token) if self.reverse else token] + [""] * (width - 1)
                 self.c += width
 
+    def left(self):
+        """How wide the pane is: up to the edge that runs all the way down."""
+        if self.normal is not None:
+            for at in (23, 26):
+                if all(len(row) > at and row[at] == "│" for row in self.rows):
+                    return at + 1
+        return 0
+
+    def marked(self):
+        return "".join(cell for row in self.rows for cell in row if isinstance(cell, Marked))
+
     def text(self):
-        return "\n".join("".join(row).rstrip() for row in self.rows)
+        """The conversation and the box."""
+        left = self.left()
+        return "\n".join("".join(row[left:]).rstrip() for row in self.rows).rstrip()
+
+    def pane(self):
+        return "\n".join("".join(row[:max(0, self.left() - 1)]).rstrip() for row in self.rows).rstrip()
 
 
 class Chat:
-    def __init__(self, work, cols=80):
+    def __init__(self, work, cols=80, extra="", high=150, pane=True):
         env = {"HOME": work + "/home", "CFFIXED_USER_HOME": work + "/home", "SHELL": "/bin/sh",
                "PATH": work + "/bin:/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "en_US.UTF-8",
                "PL_AI_SESSION_DIR": work + "/sessions", "PL_SETTINGS_DIR": work + "/settings"}
-        self.screen, self.raw, self.stty = Screen(cols), b"", work + "/stty"
+        cols += 0 if not pane else 27 if cols >= 63 else 24  # cols are the conversation's
+        self.screen, self.raw, self.stty = Screen(cols, high), b"", work + "/stty"
+        self.decoder = codecs.getincrementaldecoder("utf-8")("ignore")
         if os.path.exists(self.stty):
             os.unlink(self.stty)
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             # The shell outlives the chat to report how it left the terminal.
-            script = 'trap "" INT TERM; "$0" -C "$1" --cli agy; stty -a > "$2"'
+            script = 'trap "" INT TERM; "$0" -C "$1" --cli agy ' + extra + '; stty -a > "$2"'
             os.execve("/bin/sh", ["sh", "-c", script, BINARY, work + "/proj", self.stty], env)
-        self.resize(cols)
+        self.resize(cols, high)
 
-    def resize(self, cols, rows=40):
-        self.screen.cols = cols
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    def resize(self, cols, high):
+        self.screen.resize(cols, high)
+        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", high, cols, 0, 0))
 
     def pump(self, seconds):
         end = time.time() + seconds
@@ -93,24 +129,26 @@ class Chat:
                 if not chunk:
                     return False
                 self.raw += chunk
-                done = self.raw.decode("utf-8", "ignore")
-                self.screen = Screen(self.screen.cols)
-                self.screen.feed(done)
+                self.screen.feed(self.decoder.decode(chunk))
         return True
 
     def send(self, data, wait=0.4):
         os.write(self.fd, data.encode() if isinstance(data, str) else data)
         self.pump(wait)
 
-    def expect(self, pattern, seconds=30):
+    def expect(self, pattern, seconds=30, where="text"):
         end = time.time() + seconds
         while time.time() < end:
-            if re.search(pattern, self.screen.text()):
+            shown = getattr(self.screen, where)()
+            if re.search(pattern, shown):
                 if SHOW:
-                    print(f"----- {pattern}\n{self.screen.text()}")
-                return self.screen.text()
+                    print(f"----- {pattern}\n{shown}")
+                return shown
             self.pump(0.1)
-        fail(f"never saw {pattern!r}:\n{self.screen.text()}")
+        fail(f"never saw {pattern!r} in the {where}:\n{self.screen.pane()}\n-----\n{self.screen.text()}")
+
+    def expect_pane(self, pattern, seconds=30):
+        return self.expect(pattern, seconds, "pane")
 
     def leave(self, data="\x04"):
         if data:
@@ -138,34 +176,78 @@ def child_of_chat(chat):
     fail("the chat process was not found")
 
 
+def copied_text(chat, work):
+    """Ctrl-C copies what is selected; selecting alone must not."""
+    chat.expect(r"characters? selected · (?:Cmd|Ctrl)-C copies")
+    if os.path.exists(work + "/copied"):
+        fail("selecting copied by itself")
+    chat.send("\x03", 0.1)
+    chat.expect(r"  Copied \d+ character")
+    if chat.screen.marked():
+        fail("it stayed marked after copying")
+    for _ in range(50):  # until the tool has written it
+        if os.path.exists(work + "/copied") and os.path.getsize(work + "/copied"):
+            chat.pump(0.2)
+            text = open(work + "/copied").read()
+            os.unlink(work + "/copied")
+            return text
+        chat.pump(0.1)
+    fail(f"nothing was copied:\n{chat.screen.text()}")
+
+
+def press(chat, column, row, slip=0, wait=0.4):
+    """A click at a cell counted from 1, by a hand that may move while it does."""
+    chat.send(f"\x1b[<0;{column};{row}M", 0.05)
+    if slip:
+        chat.send(f"\x1b[<32;{column + slip};{row}M", 0.02)
+    chat.send(f"\x1b[<0;{column + slip};{row}m", wait)
+
+
 def click(chat, label, row=None):
-    """Left-clicks the row showing label, answering the cursor question as a terminal would."""
-    rows = chat.screen.text().split("\n")
+    """Left-clicks the start of the row showing label."""
     if row is None:
-        row = next((i for i, line in enumerate(rows) if label in line), None)
+        row = next((i for i, line in enumerate(chat.screen.text().split("\n")) if label in line), None)
     if row is None:
         fail(f"no row to click for {label!r}:\n{chat.screen.text()}")
-    chat.raw_before = len(chat.raw)
-    chat.send(f"\x1b[<0;5;{row + 1}M\x1b[<0;5;{row + 1}m", 0.3)
-    if b"\x1b[6n" not in chat.raw[chat.raw_before:]:
-        fail("the click did not ask where the cursor is")
-    chat.send(f"\x1b[{chat.screen.r + 1};{chat.screen.c + 1}R")
+    press(chat, chat.screen.left() + 5, row + 1)
     return row
 
 
 def mouse_on(chat):
-    return chat.raw.rfind(b"\x1b[?1000h") > chat.raw.rfind(b"\x1b[?1000l")
+    return chat.raw.rfind(b"\x1b[?1002h") > chat.raw.rfind(b"\x1b[?1002l")
 
 
-def click_word(chat, word):
-    """Left-clicks word where it is on screen."""
-    rows = chat.screen.text().split("\n")
+def find(chat, word):
+    """The cell and row, from 1, of a word on screen; the lowest."""
+    left, rows = chat.screen.left(), chat.screen.text().split("\n")
+    row = max((i for i, line in enumerate(rows) if word in line), default=None)
+    if row is None:
+        fail(f"{word!r} is not on screen:\n{chat.screen.text()}")
+    return left + rows[row].index(word) + 1, row + 1
+
+
+def click_word(chat, word, slip=0):
+    press(chat, *find(chat, word), slip)
+
+
+def click_pane(chat, word, slip=0, on=None):
+    """Clicks a word in the pane, or `on` in its row."""
+    rows = chat.screen.pane().split("\n")
     row = next((i for i, line in enumerate(rows) if word in line), None)
     if row is None:
-        fail(f"nothing to click for {word!r}:\n{chat.screen.text()}")
-    column = rows[row].index(word) + 1
-    chat.send(f"\x1b[<0;{column};{row + 1}M", 0.3)
-    chat.send(f"\x1b[{chat.screen.r + 1};{chat.screen.c + 1}R")
+        fail(f"nothing to click for {word!r}:\n{chat.screen.pane()}")
+    press(chat, rows[row].index(on or word) + 1, row + 1, slip)
+
+
+def drag(chat, start, end):
+    """Selects from the start of one text to the end of another, both on screen."""
+    (column, row), (to, last) = find(chat, start), find(chat, end)
+    to += len(end) - 1
+    chat.send(f"\x1b[<0;{column};{row}M", 0.1)
+    chat.send(f"\x1b[<32;{column + 1};{row}M\x1b[<32;{to};{last}M")
+    marked = chat.screen.marked()
+    chat.send(f"\x1b[<0;{to};{last}m")
+    return marked
 
 
 def agents(work):
@@ -183,13 +265,313 @@ def agents(work):
     click_word(chat, "○ AGY")
     chat.expect(r"● AGY")
     chat.send("\x1b")
-    if mouse_on(chat) or "● AGY" in chat.screen.text():
-        fail("Esc left the agents and the mouse")
+    if not mouse_on(chat):
+        fail("Esc switched clicking off")
     chat.send("/agents\r")
+    chat.expect(r"\[x\] agy\n")
+    chat.send("hi\r")
+    chat.expect(r"Run with AGY\?")
+    chat.pump(0.8)  # an answer typed straight away does not count
+    chat.send("y")
+    chat.expect(r"All done\.")
     chat.expect(r"● AGY[^\n]*\n╭")
+    chat.pump(2)  # agents cannot be clicked until the run has settled
+    if not mouse_on(chat):
+        fail("the agents cannot be clicked after the first message")
+    click_word(chat, "● AGY")
+    chat.expect(r"○ AGY")
+    click_word(chat, "○ AGY")
+    chat.expect(r"● AGY")
     chat.leave()
     if mouse_on(chat):
         fail("the mouse stayed taken after leaving")
+
+
+def tabs(work):
+    shutil.rmtree(work + "/sessions")
+    os.makedirs(work + "/sessions")
+    chat = Chat(work)
+    chat.expect(r"● AGY")
+    chat.expect_pane(r"^ Sessions\n \+ new$")
+    chat.send("hi\r")
+    chat.expect(r"Run with AGY\?")
+    chat.pump(0.8)
+    chat.send("y")
+    chat.expect(r"All done\.")
+    chat.expect_pane(r"▸  \S[^\n]* ×$")
+    click_pane(chat, "+ new")
+    chat.expect(r"next prompt starts a new session")
+    if "▸" in chat.screen.pane():
+        fail("a session is current after + new")
+    click_pane(chat, "×")
+    chat.expect(r"Closed: ")
+    if "×" in chat.screen.pane():
+        fail("the closed session stayed")
+    chat.leave()
+
+    # A narrow terminal has no room for a pane, and gets a row of tabs.
+    chat = Chat(work, cols=70, pane=False)
+    chat.expect(r"● AGY")
+    if chat.screen.left() or "+ new" in chat.screen.text():
+        fail("a pane, or tabs without a session, in a narrow terminal")
+    chat.send("hi\r")
+    chat.expect(r"Run with AGY\?")
+    chat.pump(0.8)
+    chat.send("y")
+    chat.expect(r"All done\.")
+    chat.expect(r"✓ Done in")
+    chat.expect(r"▸ [^\n]*× +\+ new[^\n]*\n[^\n]*● AGY[^\n]*\n╭")
+    click_word(chat, "+ new")
+    chat.expect(r"next prompt starts a new session")
+    chat.resize(100, 40)  # and it gets the pane when there is room
+    chat.expect_pane(r"^ Sessions\n \+ new\n\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
+    click_pane(chat, "History")
+    chat.expect_pane(r"^ Sessions\n \+ new\n\n   \S[^\n]* ×\n\n ▾ History \(1\)\n   \S")
+    click_pane(chat, "History")
+    chat.expect_pane(r"^ Sessions\n \+ new\n\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
+    if "+ new" in chat.screen.text():
+        fail("tabs next to the pane")
+    chat.resize(70, 40)
+    chat.expect(r"× +\+ new")
+    click_word(chat, "×")
+    chat.expect(r"Closed: ")
+    chat.leave()
+
+
+def parallel(work):
+    """A run carries on behind another tab, which can run its own."""
+    shutil.rmtree(work + "/sessions")
+    os.makedirs(work + "/sessions")
+    chat = Chat(work)
+    chat.expect(r"● AGY")
+
+    def run(prompt):
+        chat.send(prompt + "\r")
+        chat.expect(r"│ Run with AGY\?")
+        chat.pump(0.8)
+        chat.send("y")
+
+    run("explain this")
+    chat.expect_pane(r"▸◐ ")
+    click_pane(chat, "+ new")
+    chat.expect(r"next prompt starts a new session")
+    chat.expect_pane(r"◐ [^\n]*×")
+    chat.expect(r"has finished", 30)
+    if b"\x1b]9;pluminate-ai: " not in chat.raw:
+        fail("no alert when the other tab finished")
+    chat.expect_pane(r" ● ")
+    run("SLOW one")
+    chat.expect(r"still thinking")
+    click_pane(chat, "●")
+    chat.expect(r"All done\.")  # what was missed
+    chat.expect_pane(r"◐ [^\n]*×")
+    chat.send("\x04")
+    chat.expect(r"still working in other tabs")
+    click_pane(chat, "◐")
+    chat.expect(r"Esc to stop")
+    chat.send("\x1b", 1)
+    chat.expect(r"Stopping…")
+    chat.leave()
+
+
+def pages(work):
+    """Each tab has the screen to itself, and only this folder's sessions have one."""
+    shutil.rmtree(work + "/sessions")
+    os.makedirs(work + "/sessions")
+    os.makedirs(work + "/other", exist_ok=True)
+    index = []
+    for sid, title, folder in (("s-long", "A Title Much Too Long For Any Tab", "proj"), ("s-other", "Elsewhere", "other")):
+        summary = {"id": sid, "title": title, "projectPath": f"{work}/{folder}", "createdMs": 1000, "updatedMs": 1000,
+                   "isOpenTab": True, "turnCount": 2}
+        index.append(summary)
+        turns = [{"id": "t1", "role": "user", "text": "<scoped_images>\nx\n</scoped_images>\n\nold question"},
+                 {"id": "t2", "role": "assistant", "text": "old **answer**"}]
+        timeline = [{"id": "u1", "kind": "user", "title": "You", "body": "old question"},
+                    {"id": "a1", "kind": "assistant", "title": "AGY", "body": "old **answer**"}]
+        with open(f"{work}/sessions/{sid}.json", "w") as f:
+            json.dump({**summary, "turns": turns, "timeline": timeline}, f)
+    with open(work + "/sessions/index.json", "w") as f:
+        json.dump(index, f)
+
+    chat = Chat(work, extra="-c")
+    chat.expect(r"> old question\n(?:[^\n]*\n)*old answer")
+    chat.leave()
+
+    def other_session():  # by its row, as its title is sliding
+        row = next(i for i, line in enumerate(chat.screen.pane().split("\n")) if "×" in line and "Explain" not in line)
+        press(chat, 6, row + 1)
+
+    chat = Chat(work)
+    chat.expect(r"● AGY")
+    chat.expect_pane(r"   A Title Much Too Lon ×")  # 20 characters
+    chat.expect_pane(r"Long For Any Tab ×")  # it slid to its end
+    if "Elsewhere" in chat.screen.pane():
+        fail("another folder's session has a tab")
+    chat.send("explain this whole project to me\r")
+    chat.expect(r"│ Run with AGY\?")
+    chat.pump(0.8)
+    chat.send("y")
+    chat.expect_pane(r"▸◐ Explain The Whole +×")  # cut to whole words, with no "Of The"
+    chat.expect(r"The answer has")
+    chat.send("/thinking on\r", 0.2)  # a command does not cut the reply in two
+    other_session()
+    chat.expect(r"> old question\n(?:[^\n]*\n)*old answer")
+    shown = chat.screen.text()
+    for word in ("Resumed", "scoped_images", "explain this whole", "The answer has"):
+        if word in shown:
+            fail(f"{word!r} is on another tab's page:\n{shown}")
+    chat.expect_pane(r"● Explain")
+    click_pane(chat, "● Explain")
+    chat.expect(r"All done\.")
+    chat.pump(0.5)
+    for _ in range(2):  # and the same again after another round
+        shown = chat.screen.text()
+        if "old question" in shown or "Resumed" in shown:
+            fail(f"the tabs are mixed up:\n{shown}")
+        for word in ("> explain this whole project to me", "The answer has two parts.", "All done."):
+            if shown.count(word) != 1:
+                fail(f"{word!r} is there {shown.count(word)} times:\n{shown}")
+        other_session()
+        chat.expect(r"> old question")
+        chat.pump(0.3)
+        if "All done." in chat.screen.text():
+            fail(f"a reply followed into another tab:\n{chat.screen.text()}")
+        click_pane(chat, "Explain The Whole")
+        chat.expect(r"All done\.")
+        chat.pump(0.5)
+    chat.send("/resume\r")
+    chat.expect(r"1 of 2 ")
+    chat.send("\x1b")
+    chat.leave()
+
+
+FAKE_OPENCODE = r'''#!/bin/sh
+work=$(dirname "$0")/..
+case "$*" in
+models*) echo opencode/blind; exit 0 ;;
+api*) echo '{"data":[{"id":"big-pickle","providerID":"opencode","capabilities":{"input":["text"]},"variants":[]},
+    {"id":"live","providerID":"opencode","capabilities":{"input":["text","image"]},"variants":[{"id":"low"}]}]}'; exit 0 ;;
+esac
+say() { printf '{"type":"%s","part":{"text":"%s"}}\n' "$1" "$2"; }
+case "$*" in *'output ONLY the title'*) say text "Fake Title"; exit 0 ;; *'codebase scout'*) say text file.txt; exit 0 ;; esac
+printf '%s\n' "$*" > "$work/prompt.opencode"
+case "$*" in *"plain words"*) ;; *MUTE*) exit 0 ;; esac # the context holds earlier prompts
+say reasoning '**Weighing** the options\nPicking one\nGoing ahead'
+sleep 1
+case "$*" in *EDIT*) printf 'two\n' >> file.txt; printf 'new\n' > other.txt; git add -N other.txt
+    echo '{"type":"tool_use","part":{"tool":"edit","state":{"status":"completed","input":{"filePath":"file.txt"}}}}' ;; esac
+say text 'Blind reply.'
+echo '{"type":"step_finish","part":{"reason":"stop","cost":0.25,"tokens":{"input":1200,"output":34,"reasoning":0,"cache":{"read":0,"write":0}}}}'
+'''
+
+
+def extras(work):
+    """Images, for agents that see and those that do not; thinking, changes and usage."""
+    with open(work + "/bin/opencode", "w") as f:
+        f.write(FAKE_OPENCODE)
+    os.chmod(work + "/bin/opencode", 0o755)
+    with open(work + "/bin/agy", "w") as f:
+        f.write(FAKE_AGY.replace("*) sleep 1; say 'The", """*) printf '%s\\n' "$*" > "$(dirname "$0")/../prompt.agy"; sleep 1; say 'The"""))
+    os.system(f"cd '{work}/proj' && git init -q -b trunk && git add . && git -c user.name=T -c user.email=t@example.com commit -qm one")
+    shot = work + "/my shot.png"
+    shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)), "shot.png"), shot)
+
+    def go(chat, answer):
+        chat.send("\r")
+        chat.expect(r"│ Run with " + answer)
+        chat.pump(0.8)
+        chat.send("y")
+
+    chat = Chat(work, cols=110)
+    chat.expect(r"╰─+╯\n  proj │ trunk │ AGY │ auto-edit\n")
+    chat.send("/cli auto\r")
+    chat.send("/budget saver\r")  # OpenCode first, with a model that is not listed as seeing
+    chat.expect(r"saver \(in use\)")
+    chat.send(f"\x1b[200~{shot.replace(' ', chr(92) + ' ')}\x1b[201~")  # as a terminal pastes a dropped file
+    chat.expect(r"│ > \[Image #1\] +│")
+    chat.send("what is this")
+    go(chat, "AGY")
+    chat.expect(r"All done\.")
+    prompt = open(work + "/prompt.agy").read()
+    if "<scoped_images>" not in prompt or shot not in prompt or "[Image: my shot.png] what is this" not in prompt:
+        fail("the image did not reach the agent that sees:\n" + prompt)
+    chat.expect(r"● AGY ×1 12 ")
+
+    # The only one chosen cannot see.
+    chat.send("/new\r")
+    chat.send("/cli opencode\r")
+    chat.expect(r"agent OpenCode")
+    chat.send(f"/image {shot}\r")
+    chat.expect(r"│ > \[Image #2\] +│")
+    chat.send("and EDIT this")
+    go(chat, "OpenCode")
+    chat.expect(r"OpenCode cannot see images with opencode/big-pickle · read them with local OCR\n  my shot\.png: ")
+    chat.expect(r"✻ Thinking\n  Weighing the options\n  Picking one\n  Going ahead\n\n")
+    chat.expect(r"Blind reply\.")
+    prompt = open(work + "/prompt.opencode").read()
+    if "<scoped_images>" in prompt or "<screenshot_ocr_text>" not in prompt:
+        fail("the blind agent was sent the image:\n" + prompt)
+    if sys.platform == "darwin" and "PLUM 4827" not in prompt:
+        fail("the text in the image was not read:\n" + prompt)
+    chat.expect(r"\n\n⏺ Edit file\.txt\n\nBlind reply\.\n\n◆ Changes")
+    chat.expect(r"\n\n✓ Done in \d+s · 2 files changed · ↑1\.2k ↓34\n")
+    chat.expect(r"Changes · 2 files [^\n]*\n(?:  [^\n]*\n)*  ▸ file\.txt  \+1 −0")
+    chat.expect(r"● OpenCode ×1 1\.2k")
+    chat.expect(r"╯\n  proj │ trunk │ OpenCode opencode/big-pickle │ auto-edit │ \+2 -0 │ ↑1\.2k ↓34 │ \$0\.25\n")
+    chat.pump(1)
+    # Clicking a changed file expands its diff in place; clicking it again collapses it.
+    click_word(chat, "file.txt")
+    chat.expect(r"  ▾ file\.txt  \+1 −0\n    @@ [^\n]*\n     one\n    \+two\n")
+    click_word(chat, "file.txt")
+    chat.expect(r"  ▸ file\.txt  \+1 −0\n")
+    if "    +two" in chat.screen.text():
+        fail("the diff did not collapse:\n" + chat.screen.text())
+    chat.send("/diff\r")
+    chat.expect(r"│ Changes: [^\n]*\n[^\n]*\n❯ all  2 files")
+    chat.send("file.txt")
+    chat.expect(r"1 of 1")
+    chat.send("\r")
+    chat.expect(r"\nfile\.txt  \+1 −0\n@@ [^\n]*\n one\n\+two\n")
+    chat.send("/diff nothing\r")
+    chat.expect(r"No changed file matches 'nothing'")
+    chat.send("/usage\r")
+    chat.expect(r"This session\n  OpenCode +opencode/big-pickle +1 run +↑1\.2k ↓34  \$0\.25\nToday[^\n]*\n  OpenCode[^\n]*\n  AGY +\S+ +1 run ")
+
+    # OpenCode's own list says that this one sees.
+    chat.send("/model opencode/live\r")
+    chat.expect(r"model opencode/live")
+    chat.send(f"/image {shot}\r")
+    chat.send("look")
+    go(chat, "OpenCode")
+    chat.expect(r"look\n(?:[^\n]*\n)*✓ Done")
+    if "<scoped_images>" not in open(work + "/prompt.opencode").read():
+        fail("a model that sees was not sent the image")
+    chat.send("/model auto\r")
+    chat.expect(r"model auto · effort auto\n\n")
+
+    # An agent that says and does nothing has not done anything.
+    chat.send("MUTE")
+    go(chat, "OpenCode")
+    chat.expect(r"▲ Ended after \d+s without an answer")
+
+    # Deleting the placeholder leaves the image out, and thinking can be hidden.
+    thoughts = chat.screen.text().count("✻ Thinking")
+    chat.send("/thinking off\r")
+    chat.expect(r"thinking off")
+    chat.send(f"\x1b[200~'{shot}'\x1b[201~")
+    chat.expect(r"│ > \[Image #4\] +│")
+    chat.send("\x15plain words")
+    go(chat, "OpenCode")
+    chat.expect(r"plain words\n(?:[^\n]*\n)*Blind reply\.")
+    if "ocr_text" in open(work + "/prompt.opencode").read().split("plain words")[-1]:
+        fail("a deleted image was sent")
+    if chat.screen.text().count("✻ Thinking") != thoughts:
+        fail("thinking was shown after it was switched off")
+    chat.send("\x1b[200~/no/such.png\x1b[201~")  # not a file: left as it is
+    chat.expect(r"│ > /no/such\.png +│")
+    chat.send("\x15")
+    chat.pump(1)
+    chat.leave()
 
 
 def options(work):
@@ -198,9 +580,6 @@ def options(work):
     chat = Chat(work)
     chat.expect(r"│ > Ask anything")
     chat.expect(r"● AGY")
-    chat.send("\x1b")  # hides the agents
-    if mouse_on(chat) or "● AGY" in chat.screen.text():
-        fail("Esc left the agents and the mouse")
     before = sorted(os.listdir(work + "/sessions"))
     chat.send("\x0f")  # Ctrl-O
     chat.expect(r"Options for this session")
@@ -231,8 +610,8 @@ def options(work):
     chat.expect(r"❯ \[x\] Verify Output")
     chat.send("\x1b")
     chat.expect(r"│ > Ask anything")
-    if mouse_on(chat):
-        fail("the mouse stayed taken after the list closed")
+    if not mouse_on(chat):
+        fail("the tabs cannot be clicked after the list closed")
     if sorted(os.listdir(work + "/sessions")) != before:
         fail("choosing options added a session")
 
@@ -257,7 +636,88 @@ def options(work):
         fail("the mouse stayed taken after leaving")
 
 
-def main():
+def during(work):
+    """Commands do not wait for a run, and what they change holds from the next message."""
+    def saved():
+        text = ""
+        for root, _, names in os.walk(work + "/sessions"):
+            text += "".join(open(os.path.join(root, n)).read() for n in names if n.endswith(".json") and n != "index.json")
+        return text
+
+    shutil.rmtree(work + "/sessions")
+    os.makedirs(work + "/sessions")
+    chat = Chat(work)
+    chat.expect(r"│ > Ask anything")
+    chat.send("SLOW please\r")
+    chat.expect(r"│ Run with AGY\?")
+    chat.pump(0.8)
+    chat.send("y")
+    chat.expect(r"Working with AGY")
+    chat.send("/options\r")
+    chat.expect(r"Options for this session · from the next message")
+    click(chat, "SOLID")
+    chat.expect(r"❯ \[x\] SOLID")
+    chat.send("\x03")  # closes the list, not the run
+    chat.expect(r"│ > Type to queue a message, or / for commands")
+    chat.send("/options review on\r")
+    chat.expect(r"review on · from the next message")
+    chat.send("/effort high\r")
+    chat.expect(r"effort high · from the next message")
+    chat.send("/budget saver\r")
+    chat.expect(r"budget saver · agent AGY · model auto · effort high · from the next message")
+    chat.send("/model\r")
+    chat.expect(r"❯ auto[^\n]*\n[^\n]*beta-2|beta-2")
+    chat.send("bet\r")
+    chat.expect(r"model beta-2 · effort high · from the next message")
+    chat.send("/status\r")
+    chat.expect(r"  session  \S")
+    chat.send("/nonsense\r")
+    chat.expect(r"Unknown command /nonsense")
+    if "queued:" in chat.screen.text():
+        fail("a command was queued")
+    if not re.search(r"Working with AGY", chat.screen.text()):
+        fail("a command ended the run")
+    now = saved()
+    if '"solid"' in now or re.search(r'"reviewEnabled": ?true', now) or "beta-2" in now:
+        fail("a change reached the run under way:\n" + now)
+
+    # It is still there after a look at another session.
+    chat.send("/clear\r")
+    chat.expect(r"/help for commands")
+    chat.expect(r"│ > Ask anything")
+    title = next(line for line in chat.screen.pane().split("\n") if "×" in line)
+    press(chat, 6, chat.screen.pane().split("\n").index(title) + 1)
+    chat.expect(r"Working with AGY")
+    chat.expect(r"model beta-2 · effort high")
+    chat.send("/options\r")
+    chat.expect(r"\[x\] SOLID")
+    chat.send("\x1b", 1)
+    chat.send("/exit\r")
+    chat.expect(r"An agent is still working")
+    chat.send("\x1b", 1)
+    chat.expect(r"■ Stopped")
+    chat.expect(r"│ > Ask anything")
+    now = saved()
+    for pattern in (r'"solid"', r'"reviewEnabled": ?true', r'beta-2'):
+        if not re.search(pattern, now):
+            fail(f"after the run the session did not get {pattern}:\n{now}")
+    chat.send("hi\r")
+    chat.expect(r"│ Run with AGY · beta-2\?")
+    chat.pump(0.8)
+    chat.send("n")
+    chat.expect(r"│ > Ask anything")
+
+    chat.send("SLOW again\r")
+    chat.expect(r"│ Run with AGY")
+    chat.pump(0.8)
+    chat.send("y")
+    chat.expect(r"Working with AGY")
+    chat.send("/exit\r")
+    chat.expect(r"An agent is still working[^\n]*\n(?:[^\n]*\n)*[^\n]*Type to queue")
+    chat.leave("/exit\r")
+
+
+def folder():
     work = tempfile.mkdtemp()
     for name in ("home", "bin", "proj", "sessions", "settings/Pluminate"):
         os.makedirs(f"{work}/{name}")
@@ -269,7 +729,10 @@ def main():
     with open(work + "/settings/Pluminate/Pluminate.ini", "w") as f:
         f.write("[ai]\nharness\\orchestratorMode=suggest\n")
     open(work + "/proj/file.txt", "w").write("one\n")
+    return work
 
+
+def basics(work):
     chat = Chat(work)
     chat.expect(r"╭─+╮\n│ > Ask anything")
     chat.send("/")
@@ -281,13 +744,13 @@ def main():
     chat.send("/effort\r")
     chat.expect(r"│ Effort: +│\n╰─+╯\n❯ auto")
     chat.send("\x1b[B\x1b[B\x1b[B\r")
-    chat.expect(r"effort high\n[^\n]*● AGY[^\n]*\n╭")
+    chat.expect(r"effort high\n\n[^\n]*● AGY[^\n]*\n╭")
     chat.send("/model\r", 1)  # --cli agy is already chosen
     chat.expect(r"│ Model: ")
     chat.send("bet")
     chat.expect(r"│ Model: bet +│\n╰─+╯\n❯ beta-2  agy\n +1 of 1")
     chat.send("\r")
-    chat.expect(r"model beta-2 · effort high\n[^\n]*● AGY[^\n]*\n╭")
+    chat.expect(r"model beta-2 · effort high\n\n[^\n]*● AGY[^\n]*\n╭")
     chat.send("/cli\r")
     chat.expect(r"❯ agy")
     chat.send("\x1b")
@@ -303,7 +766,7 @@ def main():
     chat.expect(r"│ Run with AGY\? \[Y/n\]")
     chat.pump(0.8)
     chat.send("y")
-    chat.expect(r"Working with AGY… +\d+s · Esc to stop\n╭")
+    chat.expect(r"Working with AGY… +\d+s · Esc to stop\n\n(?:[^\n]*\n)??[^\n]*● AGY[^\n]*\n╭")
     chat.expect(r"│ > half a thoughty")
     chat.expect(r"The answer has \*?\*?two")  # the unfinished line shows while it streams
 
@@ -321,6 +784,13 @@ def main():
     chat.expect(r"│ > first line +│\n│   second 🎉 line +│\n╰")
     chat.send("\x03")
     chat.expect(r"│ > Ask anything")
+    # Shift-Enter (CSI u and modifyOtherKeys) inserts a newline; Cmd-Left/Right jump to line start/end.
+    chat.send("one\x1b[13;2utwo\x1b[27;2;13~three")
+    chat.expect(r"│ > one +│\n│   two +│\n│   three +│\n╰")
+    chat.send("\x1b[1;9Dstart-\x1b[1;9C-end")
+    chat.expect(r"│   start-three-end +│\n╰")
+    chat.send("\x03")
+    chat.expect(r"│ > Ask anything")
     chat.send("x" * 300 + "END", 1)
     chat.expect(r"END +│\n╰")
     chat.send("\x15")
@@ -336,19 +806,509 @@ def main():
     chat.send("\x1b", 1)
     chat.expect(r"Stopping…")
     chat.expect(r"│ > Ask anything")
-    if re.search(r"Working with AGY…[^\n]*\n╭", chat.screen.text()):
+    if re.search(r"Working with AGY…[^\n]*\n\n(?:[^\n]*\n)??[^\n]*● AGY[^\n]*\n╭", chat.screen.text()):
         fail("the working line stayed after Esc")
     chat.leave()
-
-    agents(work)
-    options(work)
 
     chat = Chat(work, cols=100)
     chat.expect(r"│ > Ask anything")
     os.kill(child_of_chat(chat), signal.SIGTERM)
     chat.leave(data="")
 
-    shutil.rmtree(work, ignore_errors=True)
+
+def quietly(work, extra=""):
+    """No question before a run."""
+    os.makedirs(work + "/settings/Pluminate", exist_ok=True)
+    with open(work + "/settings/Pluminate/Pluminate.ini", "w") as f:
+        f.write("[ai]\nharness\\orchestratorMode=auto\n" + extra)
+
+
+def script(work, name, text):
+    with open(f"{work}/bin/{name}", "w") as f:
+        f.write(text)
+    os.chmod(f"{work}/bin/{name}", 0o755)
+    if name == "pbcopy":  # macOS looks a new program over the first time it runs, which can take seconds
+        os.system(f"'{work}/bin/pbcopy' < /dev/null; rm -f '{work}/copied'")
+
+
+def copying(work):
+    """Text is selected with the mouse although tabs and agents can be clicked."""
+    script(work, "pbcopy", '#!/bin/sh\ncat > "$(dirname "$0")/../copied"\n')
+    script(work, "xclip", '#!/bin/sh\ncat > "$(dirname "$0")/../copied"\n')
+    quietly(work)
+    script(work, "agy", FAKE_AGY.replace("All done.", "This line is long enough that it has to be wrapped onto the next row of the screen, twice in fact if not more.\\n\\nAll done."))
+    copied = lambda: copied_text(chat, work)
+    chat = Chat(work, cols=60)
+    chat.expect(r"● AGY")
+    chat.send("tell me\r")
+    chat.expect(r"✓ Done in")
+    chat.pump(1)
+    if not mouse_on(chat):
+        fail("nothing can be clicked")
+    chat.send("review current changes")
+    before = chat.screen.text()
+    raw = drag(chat, "current", "changes")
+    if raw != "current changes":
+        fail("the selection is not shown")
+    chat.expect(r"  15 characters selected · (?:Cmd|Ctrl)-C copies")
+    if chat.screen.marked() != "current changes":
+        fail(f"{chat.screen.marked()!r} is marked after the button is up")
+    text = copied()
+    if text != "current changes":
+        fail(f"copied {text!r}")
+    chat.expect(r"  Copied 15 characters\n?")
+    chat.expect(r"/ commands")  # and the footer is back
+    if chat.screen.text() != before:
+        fail(f"selecting left a mark:\n{before}\n-----\n{chat.screen.text()}")
+    drag(chat, "The answer", "All done.")
+    want = ("The answer has two parts.\nThis line is long enough that it has to be wrapped onto the next row of the screen, twice in fact "
+            "if not more.\n\nAll done.")
+    text = copied()
+    if text.replace("parts.\n\n", "parts.\n") != want:
+        fail(f"copied {text!r}")
+    drag(chat, "current", "auto-edit")  # out of the box: without its frame
+    text = copied()
+    if text != "current changes\n  proj │ AGY │ auto-edit":
+        fail(f"copied {text!r}")
+
+    def triple(word):
+        column, row = find(chat, word)
+        chat.send("".join(f"\x1b[<0;{x};{row}M\x1b[<0;{x};{row}m" for x in (column + 1, column + 1, column + 2)))
+
+    def double(word, slip=0):
+        """By a hand that moves a little."""
+        column, row = find(chat, word)
+        x = column + 2  # sent in one go, as on a busy machine they could come too far apart
+        chat.send("".join(f"\x1b[<0;{at};{row}M\x1b[<32;{at + slip};{row}M\x1b[<0;{at + slip};{row}m" for at in (x, x + slip)))
+        chat.pump(0.3)
+
+    for word, slip in (("wrapped", 0), ("wrapped", 1), ("screen", 0), ("changes", 1)):  # "screen," without its comma
+        double(word, slip)
+        marked, text = chat.screen.marked(), copied()
+        if text != word or marked != word:
+            fail(f"a double click on {word!r} copied {text!r} and marked {marked!r}")
+    long = "This line is long enough that it has to be wrapped onto the next row of the screen, twice in fact if not more."
+    for word, line in (("wrapped", long), ("twice in", long), ("Manages", "  Manages the AI CLIs installed on this computer, with your instructions"),
+                       ("changes", "review current changes")):  # all of its rows, and never the frame of the box
+        triple(word)
+        marked, text = chat.screen.marked(), copied()
+        if text != line or marked.replace(" ", "") != line.replace(" ", ""):
+            fail(f"a triple click on {word!r} copied {text!r} and marked {marked!r}")
+    double("changes")
+    chat.pump(3)  # the footer has changed back below it
+    if chat.screen.marked() != "changes":
+        fail(f"{chat.screen.marked()!r} is marked after a while")
+    chat.send("\x1b", 0.5)
+    if chat.screen.marked() or not mouse_on(chat):
+        fail("Esc did not take just the mark away")
+    double("wrapped")
+    chat.send("\x15")
+    if chat.screen.marked():
+        fail("it stayed marked after typing")
+    chat.send("again\r")
+    chat.expect(r"Working with")
+    double("wrapped")
+    chat.expect(r"> again\n(?:[^\n]*\n)*✓ Done in")  # and it moves up with the text
+    chat.pump(1)
+    if os.path.exists(work + "/copied"):
+        fail("something was copied that nobody asked for")
+    if chat.screen.marked() != "wrapped":
+        fail(f"{chat.screen.marked()!r} is marked after more output:\n{chat.screen.text()}")
+    click_word(chat, "All done.")
+    if chat.screen.marked():
+        fail(f"{chat.screen.marked()!r} is still marked after a click")
+
+    # During a run the first Ctrl-C copies and the next one stops it.
+    chat.send("again\r")
+    chat.expect(r"Working with")
+    double("wrapped")
+    if copied() != "wrapped" or "Stopping" in chat.screen.text():
+        fail("Ctrl-C with something selected did not just copy")
+    chat.send("\x03")
+    chat.expect(r"Stopping…")
+    chat.expect(r"│ > Ask anything")
+
+    # Ctrl-C sent as a CSI sequence (e.g. CSI u) also copies the selection.
+    double("wrapped")
+    chat.expect(r"characters? selected · (?:Cmd|Ctrl)-C copies")
+    chat.send("\x1b[99;5u", 0.1)
+    chat.expect(r"  Copied \d+ character")
+    for _ in range(50):
+        if os.path.exists(work + "/copied") and os.path.getsize(work + "/copied"):
+            chat.pump(0.2)
+            text = open(work + "/copied").read()
+            os.unlink(work + "/copied")
+            break
+        chat.pump(0.1)
+    else:
+        fail("CSI u Ctrl-C did not copy")
+    if text != "wrapped":
+        fail(f"CSI u Ctrl-C copied {text!r}")
+
+    # Back to a session, by a hand that is not still.
+    click_pane(chat, "+ new")
+    chat.expect(r"next prompt starts a new session")
+    click_pane(chat, "×", slip=1, on=chat.screen.pane().split("\n")[3][5:9])
+    chat.expect(r"> tell me\n")
+    chat.expect_pane(r"▸  ")
+    chat.leave()
+
+
+GIT_OPENCODE = r"""#!/bin/sh
+work=$(dirname "$0")/..
+case "$*" in models*|api*) exit 0 ;; *'output ONLY the title'*) echo '{"type":"text","part":{"text":"Fake Title"}}'; exit 0 ;; esac
+case "$*" in *'"findings"'*) # AGY is the usual agent, so this one reviews
+    echo review >> "$work/calls"; sleep 1; printf '{"type":"text","part":{"text":"%s"}}\n' "$(cat "$work/review")"; exit 0 ;; esac
+printf '%s\n' "$*" > "$work/prompt.opencode"
+echo opencode >> "$work/calls"
+sleep 1
+if [ ! -e "$work/lie" ]; then
+    git add -A && git commit -qm "Change the file" && case "$*" in *"Then push"*) git push -q origin HEAD ;; esac
+fi
+echo '{"type":"text","part":{"text":"Committed it."}}'
+echo '{"type":"step_finish","part":{"reason":"stop","cost":0,"tokens":{"input":10,"output":3,"reasoning":0,"cache":{"read":0,"write":0}}}}'
+"""
+
+GIT_AGY = r"""#!/bin/sh
+work=$(dirname "$0")/..
+say() { printf '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"%s"}}\n' "$1"; }
+echo '{"event":"init","conversation_id":"fake"}'
+case "$*" in
+models*) exit 0 ;;
+*'output ONLY the title'*) say "Fake Title" ;;
+*'"remaining"'*) echo verify >> "$work/calls"; say "$(cat "$work/verify")" ;;
+*'"findings"'*) echo review >> "$work/calls"; printf '%s' "$*" > "$work/prompt.review"; sleep 1; say "$(cat "$work/review")" ;;
+*'commit the uncommitted'*) echo agy-commit >> "$work/calls"; git add -A; git commit -qm "By the other" ; say "Committed." ;;
+*EDITS*) echo edit >> "$work/calls"; echo more >> file.txt
+    echo '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"file.txt"}}}}'
+    say "Edited." ;;
+*) echo plain >> "$work/calls"; say "Plain reply." ;;
+esac
+echo '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":10,"output_tokens":2}}}'
+"""
+
+
+def commits(work):
+    """A review, then a commit by a cheap agent, which git confirms; problems hold it back."""
+    quietly(work, "harness\\minReviewComplexity=trivial\n")
+    script(work, "opencode", GIT_OPENCODE)
+    script(work, "agy", GIT_AGY)
+    proj = work + "/proj"
+    git = lambda args, where=proj: os.popen(f"cd '{where}' && git {args} 2>&1").read().strip()
+    os.system(f"git init -q --bare '{work}/remote.git'; cd '{proj}' && git init -q -b trunk && git config user.name T && "
+              f"git config user.email t@example.com && git add . && git commit -qm one && git remote add origin '{work}/remote.git'")
+    calls = lambda: open(work + "/calls").read().split()
+    def review(findings):
+        with open(work + "/review", "w") as f:
+            f.write(json.dumps({"findings": findings, "evidence": "looked"}).replace('"', '\\"'))
+    def change():
+        open(work + "/calls", "w").close()
+        with open(proj + "/file.txt", "a") as f:
+            f.write("change\n")
+
+    chat = Chat(work, cols=110)
+    chat.expect(r"● OpenCode")
+    chat.send("/cli auto\r")
+    change()
+    review([])
+    chat.send("review current changes then commit and push them\r", 0.1)
+    chat.expect(r"\n  \S Review current changes[^\n]*\n  ○ Commit and push  OpenCode big-pickle\n")
+    chat.expect(r"\n  ✓ Review current changes[^\n]*no problems\n  \S Commit and push  OpenCode big-pickle · \d+s\n")
+    chat.expect(r"◆ 2 of 2 steps done\n  ✓ Review current changes — no problems\n  ✓ Commit and push — \w+ Change the file · pushed\n\n✓ Done in")
+    if git("log -1 --format=%s trunk", work + "/remote.git") != "Change the file" or calls() != ["review", "opencode"]:
+        fail(f"not pushed, or not in order: {calls()}\n{chat.screen.text()}")
+    chat.send("hello\r")  # goes back to the usual agent
+    chat.expect(r"Plain reply\.")
+
+    change()
+    review(["file.txt: wrong"])
+    head = git("rev-parse HEAD")
+    chat.send("review current changes then commit and push them\r")
+    chat.expect(r"Not done: Commit and push\n[^\n]*found 1 problem\. Say “fix them, then commit and push”, or “commit and push anyway”")
+    chat.expect(r"– Commit and push — held: the check found 1 problem\n\n▲ Finished in \S+ with 1 open review finding")
+    if git("rev-parse HEAD") != head or "opencode" in calls():
+        fail("it was committed although the review found a problem")
+    chat.send("commit anyway\r")
+    chat.expect(r"commit anyway\n◆ OpenCode · opencode/big-pickle · trivial task\n\nCommitted it\.\n\n✓ Done")
+    if git("rev-parse HEAD") == head or git("rev-parse trunk", work + "/remote.git") == git("rev-parse HEAD"):
+        fail("it was not committed, or pushed without being asked")
+
+    # Review switched on for the session: what a step changed is reviewed before it is committed.
+    open(work + "/calls", "w").close()
+    review([])
+    chat.send("/options review on\r")
+    chat.send("fix the EDITS bug and commit\r")
+    chat.expect(r"✓ Fix the EDITS bug\n  ✓ Commit — \w+ Change the file\n")
+    if calls() != ["edit", "review", "opencode"]:
+        fail(f"wrong order: {calls()}")
+
+    # So is verification, and whatever it does not confirm holds the commit and is not called done.
+    chat.send("/options review off\r")
+    chat.send("/options verify on\r")
+    for answer, note in (('{"complete":true,"requirements":[],"remaining":[]}', None),
+                         ('{"complete":false,"requirements":[],"remaining":["tests"]}', "found 1 problem"),
+                         ('{"complete":false,"requirements":[{"requirement":"r","satisfied":false,"evidence":"e"}],"remaining":[]}', "(?:found|could not)[^\\n]*"),
+                         ("not JSON", "could not be completed")):
+        open(work + "/calls", "w").close()
+        with open(work + "/verify", "w") as f:
+            f.write(answer.replace('"', '\\"'))
+        head = git("rev-parse HEAD")
+        chat.send("/clear\r")
+        chat.expect(r"\A\s*(?:[^\n]*\n){0,12}[^\n]*│ > Ask anything")
+        chat.send("/options verify on\r")
+        chat.send("fix the EDITS bug and commit\r")
+        if note:
+            chat.expect(rf"– Commit — held: the check {note}\n\n▲ Finished in \S+, but “Commit” was held back")
+        else:
+            chat.expect(r"✓ Commit — \w+ Change the file\n\n✓ Done")
+        if calls() != ["edit", "verify"] + ([] if note else ["opencode"]) or (git("rev-parse HEAD") == head) != bool(note):
+            fail(f"{answer}: {calls()}\n{chat.screen.text()}")
+        chat.pump(0.5)
+    chat.send("/options verify off\r")
+
+    # An agent that only says that it committed is not believed, and another one does it.
+    change()
+    open(work + "/lie", "w").close()
+    chat.send("commit\r")
+    chat.expect(r"OpenCode could not do step 1 · trying AGY\n[^\n]*still uncommitted")
+    chat.expect(r"still uncommitted[^\n]*\n(?:[^\n]*\n)*Committed\.\n\n✓ Done")
+    if calls() != ["opencode", "agy-commit"] or git("status --porcelain"):
+        fail(f"the commit was not taken over: {calls()}")
+
+    chat.send("/steps off\r")
+    chat.send("review it then commit EDITS\r")
+    chat.expect(r"review it then commit EDITS\n(?:[^\n]*\n)*Edited\.\n(?:[^\n]*\n)*✓ Done")
+    if "steps done" in chat.screen.text().split("review it then")[1]:
+        fail("it was split although that is off")
+    chat.leave()
+
+
+PLAN = {"steps": [
+    {"title": "Build the models", "detail": "ONE", "files": ["a.txt"], "kind": "edit"},
+    {"title": "Build the player", "detail": "TWO", "files": ["b.txt"], "kind": "edit"},
+    {"title": "Extend the models", "detail": "THREE", "files": ["a.txt"], "kind": "edit"},
+    {"title": "Wire it all up", "detail": "FOUR", "after": [1, 2, 3], "files": ["c.txt"], "kind": "edit"},
+    {"title": "Push it", "after": [4], "kind": "git"}]}
+
+PLAN_AGY = r"""#!/bin/sh
+work=$(cd "$(dirname "$0")/.." && pwd)
+line() { printf '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"%s"}}\n' "$1"; }
+echo '{"event":"init","conversation_id":"fake"}'
+case "$*" in
+models*) exit 0 ;;
+*'output ONLY the title'*) line "Fake Title" ;;
+*'Plan the work below'*) sleep 1; case "$*" in *GARBAGE*) line "I would rather not." ;; *) cat "$work/plan" ;; esac ;;
+*'Do only step'*)
+    n=$(printf '%s' "$*" | sed -n 's/.*Do only step \([0-9]\).*/\1/p')
+    if [ -e "$work/slow" ]; then sleep 61 & echo $! >> "$work/pids"; wait; fi
+    echo "start $n" >> "$work/log"
+    echo '{"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"x.txt"}}}}'
+    echo "$n" >> "out$n.txt"
+    line "Half of $n "; sleep 2; line "and the rest."
+    echo "end $n" >> "$work/log" ;;
+*) line "In one piece." ;;
+esac
+echo '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":10,"output_tokens":2}}}'
+"""
+
+
+def splits(work):
+    """An agent splits a large request; steps run side by side where they cannot get in each other's way."""
+    quietly(work)
+    script(work, "agy", PLAN_AGY)
+    os.system(f"cd '{work}/proj' && git init -q -b trunk && git add . && git -c user.name=T -c user.email=t@example.com commit -qm one")
+    with open(work + "/plan", "w") as f:
+        f.write(json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": json.dumps(PLAN)}}) + "\n")
+    chat = Chat(work, cols=100)
+    chat.expect(r"● AGY")
+    ask = "build an azan app with a chooser, a qibla, a calendar and alarms for every prayer"
+    chat.send(ask + "\r", 0.1)
+    chat.expect(r"Thinking through the steps with AGY…")
+    chat.expect(r"◆ Plan · 4 steps\n")  # nobody asked for a push
+    chat.expect(r"\n  \S Build the models  AGY · \d+s · Edit x\.txt\n  \S Build the player  AGY · \d+s · Edit x\.txt\n"
+                r"  ○ Extend the models  AGY\n  ○ Wire it all up  AGY · after 1, 2, 3\n[^\n]*0 of 4 steps done, 2 running side by side…")
+    chat.send("/new\r")  # and carries on in the background
+    chat.expect_pane(r"◐ Fake Title")
+    if "Build the" in chat.screen.text():
+        fail("the plan is shown in another tab")
+    chat.expect_pane(r"● Fake Title")
+    click_pane(chat, "● Fake Title")
+    chat.expect(r"◆ 4 of 4 steps done\n  ✓ Build the models\n(?:  ✓ [^\n]*\n){3}\n✓ Done in \S+ · 4 files changed")
+    shown = chat.screen.text()
+    for n, title in enumerate(("Build the models", "Build the player", "Extend the models", "Wire it all up"), 1):
+        if not re.search(rf"▸ Step {n} of 4 · {title} · AGY[^\n]*\nHalf of {n} and the rest\.\n", shown):
+            fail(f"step {n} is not shown whole under its title:\n{shown}")
+    log = open(work + "/log").read().splitlines()
+    at = log.index
+    if not (at("start 2") < at("end 1") < at("start 3") and at("start 1") < at("end 2") and at("start 4") > max(at("end 2"), at("end 3"))):
+        fail(f"wrong order: {log}")
+    if len(log) != 8:
+        fail(f"steps ran more than once: {log}")
+
+    open(work + "/slow", "w").close()
+    chat.send(ask + "\r")
+    chat.expect(r"2 running side by side")
+    for _ in range(100):
+        chat.pump(0.1)
+        if os.path.exists(work + "/pids") and len(open(work + "/pids").read().split()) == 2:
+            break
+    chat.send("\x1b", 1)
+    chat.expect(r"■ Stopped after")
+    alive = [p for p in open(work + "/pids").read().split() if os.system(f"kill -0 {p} 2>/dev/null") == 0]
+    if alive or len(open(work + "/log").read().splitlines()) != 8:
+        fail(f"steps went on after Esc: {alive}")
+    chat.expect(r"│ > Ask anything")
+
+    chat.send("GARBAGE: " + ask + "\r")
+    chat.expect(r"In one piece\.\n\n✓ Done")
+    chat.leave()
+
+    # Without a terminal it is all there as plain text, and as JSON.
+    os.unlink(work + "/slow")
+    env = (f"env -i HOME='{work}/home' CFFIXED_USER_HOME='{work}/home' SHELL=/bin/sh PATH='{work}/bin:/usr/bin:/bin' "
+           f"PL_AI_SESSION_DIR='{work}/sessions' PL_SETTINGS_DIR='{work}/settings' '{BINARY}' -C '{work}/proj' -p '{ask}' --cli agy")
+    plain, lines = os.popen(env + " 2>&1 < /dev/null"), os.popen(env + " --json 2>/dev/null < /dev/null")
+    shown = plain.read()
+    if plain.close() or "◆ Plan · 4 steps" not in shown or shown.count("and the rest.") != 4 or "4 of 4 steps done" not in shown or "\x1b" in shown:
+        fail(f"a plan without a terminal:\n{shown}")
+    events = [json.loads(line) for line in lines]
+    plans = [e["event"]["meta"]["plan"] for e in events if "plan" in e.get("event", {}).get("meta", {})]
+    if len(plans) != 2 or [s["state"] for s in plans[-1]] != ["done"] * 4 or events[-1]["state"] != "completed":
+        fail(f"a plan as JSON: {plans} {events[-1]}")
+
+
+LONG_AGY = FAKE_AGY.replace("say 'The answer", "for i in $(seq 1 60); do say \"line $i of the long answer\\\\n\"; done; say 'The answer")
+
+
+def scrolling(work):
+    """The conversation scrolls beside the pane; the box and the pane stay where they are."""
+    quietly(work)
+    script(work, "pbcopy", '#!/bin/sh\ncat > "$(dirname "$0")/../copied"\n')
+    script(work, "agy", LONG_AGY)
+    chat = Chat(work, cols=56, high=24)
+    chat.expect(r"● AGY")
+    chat.send("tell me\r")
+    chat.expect(r"✓ Done in")
+    pane = chat.screen.pane()
+    if "▸" not in pane or len(chat.screen.rows) != 24:
+        fail(f"no pane at 80 by 24:\n{pane}")
+    bottom = chat.screen.text().split("\n")
+    if not bottom[-1].startswith("  agent AGY") or len(bottom) != 24:
+        fail("the box is not at the bottom")
+    chat.send("\x1b[<64;40;5M" * 5)
+    chat.expect(r"\n  ↓ 10 more rows")
+    held = chat.screen.text().split("\n")
+    if held[10:12] != bottom[0:2] or chat.screen.pane() != pane:
+        fail("the wheel did not move the conversation by itself")
+    chat.send("\x1b[5;2~" * 9)
+    chat.expect(r"^✻ pluminate-ai")
+    drag(chat, "Manages", "computer")
+    text = copied_text(chat, work)
+    if text != "Manages the AI CLIs installed on this computer":
+        fail(f"scrolled up, {text!r} was copied")
+    chat.send("\x1b[6~" * 2)
+    drag(chat, "line 21 of", "line 23 of")
+    text = copied_text(chat, work)
+    if text != "line 21 of the long answer\nline 22 of the long answer\nline 23 of":
+        fail(f"copied {text!r}")
+    drag(chat, "line 21 of", "line 23 of")
+    chat.send("\x1b", 0.3)  # the mark goes, then to the end
+    if chat.screen.marked():
+        fail("Esc left the mark")
+    chat.send("\x1b", 0.3)
+    chat.expect(re.escape(bottom[0]) + r"\n(?:[^\n]*\n)*  agent AGY")
+
+    # What comes in does not move what is being read, nor does another width.
+    chat.send("again\r")
+    chat.expect(r"Working with")
+    chat.send("\x1b[<64;40;5M" * 14)
+    first = chat.screen.text().split("\n")[0]
+    chat.expect(r"more rows")
+    chat.pump(3)
+    if chat.screen.text().split("\n")[0] != first or first == "":
+        fail(f"it moved from {first!r}:\n{chat.screen.text()}")
+    chat.resize(120, 30)
+    chat.expect(r"╭─{90}╮")
+    if chat.screen.text().split("\n")[0] != first:
+        fail(f"another width moved it from {first!r}:\n{chat.screen.text()}")
+    chat.send("/usage\r")
+    chat.expect(r"This session\n(?:[^\n]*\n)*  agent AGY")
+    chat.resize(80, 12)
+    chat.expect(r"│ > Ask")
+    chat.resize(80, 5)
+    chat.pump(0.5)
+    chat.resize(80, 24)
+    chat.expect(r"│ > Ask")
+    chat.leave()
+    shown = chat.screen.text()  # the way out leaves the conversation behind, and nothing else
+    if chat.screen.normal is not None or "> tell me" not in shown or shown.count("line 60 of the long answer") != 2 or "╭" in shown or "Sessions" in shown:
+        fail(f"left behind:\n{shown}")
+    if mouse_on(chat):
+        fail("the mouse stayed taken")
+
+
+def switching(work):
+    """Sessions can be changed at any moment, and there can be more than fit."""
+    shutil.rmtree(work + "/sessions")
+    os.makedirs(work + "/sessions")
+    index = []
+    for n in range(30):
+        summary = {"id": f"s-{n}", "title": f"Number {n:02}", "projectPath": work + "/proj", "createdMs": 1000 + n, "updatedMs": 1000 + n,
+                   "isOpenTab": True, "turnCount": 2}
+        index.append(summary)
+        with open(f"{work}/sessions/s-{n}.json", "w") as f:
+            json.dump({**summary, "turns": [{"id": "t1", "role": "user", "text": f"question {n}"}],
+                       "timeline": [{"id": "u1", "kind": "user", "title": "You", "body": f"question {n}"}]}, f)
+    with open(work + "/sessions/index.json", "w") as f:
+        json.dump(index, f)
+    chat = Chat(work, cols=60, high=24)
+    chat.expect_pane(r"^ Sessions\n \+ new\n\n   Number 10 +×\n(?:   Number \d+ +×\n){19}   \+10 more$")
+    click_pane(chat, "+10 more")
+    chat.expect(r"Resume a session")
+    click_pane(chat, "Number 12")  # closes the list
+    chat.expect(r"> question 12\n")
+    chat.expect(r"│ > Ask anything")
+    chat.expect_pane(r"▸  Number 12")
+
+    chat.send("explain this\r")
+    chat.expect(r"│ Run with AGY\?")
+    click_pane(chat, "Number 15")
+    chat.expect(r"> question 15\n")
+    chat.expect(r"│ > Ask anything")
+    chat.expect_pane(r" \? Number 12")
+    click_pane(chat, "Number 12")
+    chat.expect(r"> explain this\n(?:[^\n]*\n)*│ Run with AGY\?")
+    chat.pump(0.8)
+    chat.send("n")
+    chat.expect(r"Not run")
+    click_pane(chat, "Number 15", on="×")
+    chat.expect(r"Closed: Number 15")
+    os.kill(child_of_chat(chat), signal.SIGTERM)
+    chat.leave(data="")
+    if chat.screen.normal is not None or "> explain this" not in chat.screen.text():
+        fail("SIGTERM did not give the terminal back")
+
+
+def main():
+    # Side by side, each with its own folder, as they mostly wait.
+    sections = {}
+    for section in (basics, agents, tabs, parallel, pages, extras, options, during, copying, commits, splits, scrolling, switching):
+        pid = os.fork()
+        if pid == 0:
+            work = folder()
+            section(work)
+            shutil.rmtree(work, ignore_errors=True)
+            sys.stdout.flush()
+            os._exit(0)
+        sections[pid] = section.__name__
+    failed = []
+    while sections:
+        pid, status = os.wait()
+        name = sections.pop(pid)
+        if status:
+            failed.append(name)
+    if failed:
+        fail("in " + ", ".join(sorted(failed)))
     print("PASS")
 
 

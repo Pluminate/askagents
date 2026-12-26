@@ -5,6 +5,7 @@
 #include "HarnessSessionStore.h"
 #include "HarnessTypes.h"
 #include "InstructionComposer.h"
+#include "TaskPlan.h"
 #include "WorktreeManager.h"
 #include "../AiRunner.h"
 #include "../FastHttpClient.h"
@@ -12,6 +13,7 @@
 
 #include <QMap>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <functional>
@@ -50,11 +52,17 @@ public:
     void reloadConfig();
     void reenableProvider(CliAgent cli);
     void setProviderEnabled(CliAgent cli, bool enabled);
+    // The user's own instruction presets, shared with the IDE. Adding one that exists replaces its text;
+    // a new one is on in new sessions. Removing returns false if there is no such preset.
+    void setShowReasoning(bool show);
+    void addCustomPreset(const QString &id, const QString &text);
+    bool removeCustomPreset(const QString &id);
 
     // Session lifecycle (multi-session, parallel capable)
     QString createSession(const QString &title = QString());
     bool openSession(const QString &sessionId);
-    void closeSessionTab(const QString &sessionId);
+    // With replaceLast, closing the only tab opens a blank session in its place.
+    void closeSessionTab(const QString &sessionId, bool replaceLast = true);
     void deleteSession(const QString &sessionId);
     void renameSession(const QString &sessionId, const QString &newTitle);
     void setSessionPinned(const QString &sessionId, bool pinned);
@@ -90,6 +98,13 @@ public:
     // Sessions with an agent or a build working; one that only awaits a route does not count.
     int busySessionCount() const;
     void stopAllSessions();
+
+    // Splits larger requests into steps, for a front end that shows them (see TaskPlan).
+    void setPlanningSupported(bool on) { m_planning = on; }
+    void setPlanSteps(bool on); // the user's own switch
+    // The steps of the request at work, or awaiting an answer; none while they are being thought up.
+    const TaskPlan *plan(const QString &sessionId) const;
+    bool isThinkingUpPlan(const QString &sessionId) const;
 
     // Task execution & orchestration. False when nothing was started.
     bool submitPrompt(const QString &sessionId, const QString &prompt, int contextChars = 0,
@@ -135,7 +150,8 @@ private:
         Fix,
         Verify,
         VerifyUi,
-        Compact
+        Compact,
+        Plan
     };
 
     struct ActiveRun {
@@ -160,6 +176,65 @@ private:
         bool freshCliSession = true;
         std::shared_ptr<void> hold;
     };
+
+    // One step's agent at work.
+    struct StepRun {
+        ActiveRun run;
+        bool cheap = false;
+        bool live = false;       // its words are shown as they come
+        bool native = false;     // carries on the session's own conversation with that agent
+        QString headBefore;      // Git: what was checked out when the step first began
+        QList<CliAgent> failed;  // agents that tried it already
+        QString trouble;         // what went wrong for the last one
+    };
+
+    struct PlanRun {
+        enum class Check { None, Step, BeforeCommit }; // what has to settle before the next step
+        TaskPlan plan;
+        QString prompt;  // with the context found for it
+        QString request; // as typed
+        QMap<int, StepRun> runs;
+        std::shared_ptr<void> hold;
+        QMap<QString, QString> dirty; // as of the last changes shown
+        QStringList changed;
+        QStringList tools;
+        QStringList files;
+        QSet<QString> conversations; // native sessions this plan has used
+        std::optional<CliAgent> main;
+        bool started = false;
+        bool unchecked = false; // changes that no review or verification has seen
+        Check check = Check::None;
+        int checkStep = -1;
+        bool unverified = false; // the verification ran, and did not confirm everything
+    };
+
+    void ensureWorktree(HarnessSession &s);
+    static QMap<QString, QString> dirtyFiles(const QString &cwd);
+    void noteTool(HarnessSession &s, ActiveRun &r, const QString &tool, const QString &detail, const QString &display,
+                  int step = -1, bool quiet = false);
+    void noteRateLimit(HarnessSession &s, ActiveRun &r, const QString &detail, qint64 resetsAt);
+    void noteDenied(HarnessSession &s, const ActiveRun &r, const QString &tool, const QString &detail);
+    void recordRun(HarnessSession &s, const QString &phaseKey, const ActiveRun &run, const AiUsage &usage, bool isError);
+    QStringList recordChanges(HarnessSession &s, const ActiveRun &run);
+    bool startChecks(const QString &sessionId, bool changed, TaskComplexity complexity);
+    QString checkObjective(const HarnessSession &s) const;
+
+    void planOrRun(const QString &sessionId, const QString &prompt, int contextChars);
+    void planAnswered(const QString &sessionId, const QString &answer);
+    void proposePlan(const QString &sessionId);
+    void startPlan(const QString &sessionId);
+    void advancePlan(const QString &sessionId);
+    void startStep(const QString &sessionId, int index, const StepRun &before);
+    void stepFinished(const QString &sessionId, int index, const QString &resultText, bool isError, const AiUsage &usage);
+    void checksDone(const QString &sessionId);
+    void finishPlan(const QString &sessionId);
+    void recordPlanTurn(HarnessSession &s, const PlanRun &run);
+    bool stopPlan(const QString &sessionId);
+    // The agent and model for a step; none if every candidate has failed at it.
+    std::optional<RouteProposal> stepRoute(const HarnessSession &s, const PlanRun &run, const PlanStep &step,
+                                           const QList<CliAgent> &failed, bool *cheap) const;
+    QString stepPrompt(const PlanRun &run, int index, bool cheap, bool resumed, const StepRun &before) const;
+    TimelineEvent stepEvent(TimelineEventKind kind, const QString &title, const QString &body, int step) const;
 
     void beginProposalOrRun(const QString &sessionId, const QString &prompt, int contextChars);
     void scoutTargetFilesIfNeeded(const QString &sessionId, const QString &prompt, int contextChars);
@@ -193,6 +268,8 @@ private:
     std::shared_ptr<QMap<QString, int>> m_holds = std::make_shared<QMap<QString, int>>();
     std::map<QString, std::unique_ptr<QLockFile>> m_locks;
     QMap<QString, ActiveRun> m_activeRuns;
+    std::map<QString, PlanRun> m_plans;
+    bool m_planning = false;
     QMap<QString, QPair<QString, int>> m_postCompactPrompt;
     FastHttpClient *m_compactHttp = nullptr;
     std::function<bool(const QString &)> m_windowCapture;

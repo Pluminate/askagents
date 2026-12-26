@@ -351,6 +351,10 @@ RouteDecision AiModelRouter::resolve(const RouteRequest &req,
         out.cacheSticky = true;
     }
 
+    // The tier's model belongs to the tier's agent; any other one would refuse it.
+    const bool tierModel = req.manualModel.trimmed().isEmpty() && !(hasCliOverride && !req.manualCli && !actOverride.model.trimmed().isEmpty());
+    if (tierModel && preferredCli != profile.cli) preferredModel.clear();
+
     // 3. Pick first installed, non-rate-limited CLI starting from preferredCli.
     auto isAvailable = [&](CliAgent c) {
         return installedClis.contains(c) && !isRateLimited(c, now);

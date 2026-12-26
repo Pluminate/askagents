@@ -311,7 +311,8 @@ void AiProcess::handleEvent(const AiEvent &ev) {
         emit textDelta(ev.text);
         break;
     case AiEventType::Reasoning:
-        emit reasoningDelta(ev.text);
+        // Codex and OpenCode report whole thoughts; each starts on its own line.
+        emit reasoningDelta(m_cli == CliAgent::Codex || m_cli == CliAgent::OpenCode ? ev.text + QLatin1Char('\n') : ev.text);
         break;
     case AiEventType::ToolUse:
         emit toolUsed(ev.tool, ev.detail, ev.display);

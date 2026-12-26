@@ -1,5 +1,7 @@
 #include "HarnessOrchestrator.h"
 #include "AiDataPaths.h"
+#include "Images.h"
+#include "ModelFacts.h"
 #include "ScopeContext.h"
 #include "ScreenshotCodeLocator.h"
 
@@ -32,9 +34,8 @@ bool harnessDebugEnabled() {
 // harness (with guidance) can be compared against a bare CLI run on the same task.
 // Rough token estimate is chars/4; real provider usage is logged next to it.
 void appendRunMetrics(const QJsonObject &rec) {
-    const QString dir = QDir(AiDataPaths::rootDir()).filePath(QStringLiteral("ai"));
-    QDir().mkpath(dir);
-    QFile f(QDir(dir).filePath(QStringLiteral("run_metrics.jsonl")));
+    QFile f(AiDataPaths::runMetricsFile());
+    QDir().mkpath(QFileInfo(f).path());
     if (!f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) return;
     f.write(QJsonDocument(rec).toJson(QJsonDocument::Compact));
     f.write("\n");
@@ -48,16 +49,6 @@ int commitBlockSize(const QString &prompt) {
 }
 
 #define HARNESS_LOG(msg) do { if (harnessDebugEnabled()) qInfo().noquote() << "[HARNESS]" << (msg); } while (0)
-
-bool isImageAttachment(const QString &path) {
-    static const QSet<QString> suffixes = {
-        QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("jpeg"),
-        QStringLiteral("webp"), QStringLiteral("gif"), QStringLiteral("bmp"),
-        QStringLiteral("tif"), QStringLiteral("tiff"), QStringLiteral("heic"),
-        QStringLiteral("avif"), QStringLiteral("ico"), QStringLiteral("svg")
-    };
-    return suffixes.contains(QFileInfo(path).suffix().toLower());
-}
 
 bool isBinaryAttachment(const QString &path) {
     static const QSet<QString> suffixes = {
@@ -79,9 +70,23 @@ QString formatAttachmentSize(qint64 bytes) {
     return QStringLiteral("%1 B").arg(bytes);
 }
 
+// Whole words up to kSessionTitleMax, not ending on one that leads nowhere ("Add Support for").
+QString shortTitle(const QString &text) {
+    QString out = text.simplified();
+    if (out.size() <= kSessionTitleMax) return out;
+    const int cut = out.lastIndexOf(QLatin1Char(' '), kSessionTitleMax);
+    if (cut <= 0) return out.left(kSessionTitleMax - 1) + QStringLiteral("…"); // one long word, such as a path
+    out.truncate(cut);
+    static const QRegularExpression dangling(
+        QStringLiteral(R"((?:\s+(?:a|an|the|and|or|of|for|to|in|on|at|by|with|from|as|is)|[\s,:;&/+\-])+$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return out.remove(dangling);
+}
+
 QString makeAutoTitle(const QString &prompt) {
-    QString clean = prompt.simplified().trimmed();
-    if (clean.isEmpty()) return QStringLiteral("New Session");
+    static const QRegularExpression image(QStringLiteral("\\[Image: [^\\]]*\\]")); // how the command line names one
+    const QString clean = QString(prompt).remove(image).simplified();
+    if (clean.isEmpty()) return prompt.trimmed().isEmpty() ? QStringLiteral("New Session") : QStringLiteral("About an Image");
 
     // Strip common conversational prefixes so the tab starts with the core topic
     static const QRegularExpression leadRe(QStringLiteral(
@@ -104,19 +109,7 @@ QString makeAutoTitle(const QString &prompt) {
         core.chop(1);
     }
 
-    // Cap to ~26 chars on a word boundary (max 5 words)
-    const QStringList words = core.split(QLatin1Char(' '), Qt::SkipEmptyParts);
-    QString out;
-    int wordCount = 0;
-    for (const QString &w : words) {
-        if (wordCount >= 5) break;
-        const int nextLen = out.isEmpty() ? w.size() : out.size() + 1 + w.size();
-        if (!out.isEmpty() && nextLen > 26) break;
-        if (!out.isEmpty()) out += QLatin1Char(' ');
-        out += w;
-        ++wordCount;
-    }
-    if (out.isEmpty()) out = core.left(24).trimmed();
+    QString out = shortTitle(core.isEmpty() ? clean : core);
     if (!out.isEmpty()) out[0] = out[0].toUpper();
     return out;
 }
@@ -128,12 +121,7 @@ QString sanitizeAiTitle(const QString &raw) {
         if (!t.isEmpty()) { line = t; break; }
     }
     line.remove(QRegularExpression(QStringLiteral(R"(^[\s"'`#*:\-]+|[\s"'`#*.:;!?]+$)")));
-    line = line.simplified().trimmed();
-    if (line.size() > 30) {
-        int cut = line.lastIndexOf(QLatin1Char(' '), 28);
-        line = (cut >= 8 ? line.left(cut) : line.left(28)).trimmed();
-    }
-    return line;
+    return shortTitle(line);
 }
 
 QString extractFilePathFromTool(const QString &tool, const QString &detail) {
@@ -383,6 +371,7 @@ HarnessOrchestrator::HarnessOrchestrator(QObject *parent)
 }
 
 HarnessOrchestrator::~HarnessOrchestrator() {
+    m_plans.clear();
     for (auto it = m_activeRuns.begin(); it != m_activeRuns.end(); ++it) {
         if (it.value().process) {
             it.value().process->disconnect(this);
@@ -424,12 +413,17 @@ int HarnessOrchestrator::busySessionCount() const {
 }
 
 void HarnessOrchestrator::stopAllSessions() {
-    const QStringList running = m_activeRuns.keys();
-    for (const QString &id : running) stopSession(id);
+    QStringList running = m_activeRuns.keys();
+    for (const auto &[id, plan] : m_plans) running << id;
+    for (const QString &id : std::as_const(running)) stopSession(id);
 }
 
 void HarnessOrchestrator::settleIfDone(const QString &sessionId) {
     if (isSessionBusy(sessionId)) return;
+    if (const auto it = m_plans.find(sessionId); it != m_plans.end() && it->second.check != PlanRun::Check::None) {
+        checksDone(sessionId);
+        return;
+    }
     m_locks.erase(sessionId);
     emit sessionSettled(sessionId);
 }
@@ -537,6 +531,40 @@ void HarnessOrchestrator::setProviderEnabled(CliAgent cli, bool enabled) {
     emit providerStatusChanged();
 }
 
+void HarnessOrchestrator::setShowReasoning(bool show) {
+    HarnessConfig cfg = HarnessConfig::load(m_projectPath);
+    cfg.showReasoning = show;
+    HarnessConfig::saveGlobal(cfg);
+    m_config = cfg;
+}
+
+void HarnessOrchestrator::addCustomPreset(const QString &id, const QString &text) {
+    HarnessConfig cfg = HarnessConfig::load(m_projectPath);
+    auto it = std::find_if(cfg.customPresets.begin(), cfg.customPresets.end(),
+                           [&id](const InstructionPreset &p) { return p.id == id; });
+    if (it == cfg.customPresets.end()) {
+        InstructionPreset preset;
+        preset.id = preset.label = preset.shortChip = id;
+        preset.promptText = text;
+        preset.builtIn = false;
+        cfg.customPresets.append(preset);
+        if (!cfg.enabledPresetIds.contains(id)) cfg.enabledPresetIds.append(id);
+    } else {
+        it->promptText = text;
+    }
+    HarnessConfig::saveGlobal(cfg);
+    m_config = cfg;
+}
+
+bool HarnessOrchestrator::removeCustomPreset(const QString &id) {
+    HarnessConfig cfg = HarnessConfig::load(m_projectPath);
+    if (!cfg.customPresets.removeIf([&id](const InstructionPreset &p) { return p.id == id; })) return false;
+    cfg.enabledPresetIds.removeAll(id);
+    HarnessConfig::saveGlobal(cfg);
+    m_config = cfg;
+    return true;
+}
+
 QString HarnessOrchestrator::createSession(const QString &title) {
     HarnessSession s;
     s.id = generateShortId(QStringLiteral("s"));
@@ -588,7 +616,7 @@ bool HarnessOrchestrator::openSession(const QString &sessionId) {
     return true;
 }
 
-void HarnessOrchestrator::closeSessionTab(const QString &sessionId) {
+void HarnessOrchestrator::closeSessionTab(const QString &sessionId, bool replaceLast) {
     refreshFromDisk(sessionId);
     m_openTabs.removeAll(sessionId);
     if (m_sessions.contains(sessionId)) {
@@ -597,7 +625,7 @@ void HarnessOrchestrator::closeSessionTab(const QString &sessionId) {
     } else {
         m_store.setOpenTab(sessionId, false);
     }
-    if (m_openTabs.isEmpty()) {
+    if (m_openTabs.isEmpty() && replaceLast) {
         createSession(QStringLiteral("New Session"));
     } else {
         emit sessionsListChanged();
@@ -672,11 +700,14 @@ HarnessSession *HarnessOrchestrator::mutableSession(const QString &sessionId) {
 }
 
 int HarnessOrchestrator::runningSessionCount() const {
-    return m_activeRuns.size();
+    int n = m_activeRuns.size();
+    for (const auto &[id, plan] : m_plans) n += plan.runs.isEmpty() ? 0 : 1;
+    return n;
 }
 
 bool HarnessOrchestrator::isSessionRunning(const QString &sessionId) const {
-    return m_activeRuns.contains(sessionId);
+    const auto plan = m_plans.find(sessionId);
+    return m_activeRuns.contains(sessionId) || (plan != m_plans.end() && !plan->second.runs.isEmpty());
 }
 
 void HarnessOrchestrator::setSessionPresetActive(const QString &sessionId, const QString &presetId, bool active) {
@@ -779,6 +810,10 @@ bool HarnessOrchestrator::submitPrompt(const QString &sessionId,
     auto *s = mutableSession(sessionId);
     if (!s || prompt.trimmed().isEmpty()) return false;
     if (isSessionRunning(sessionId)) return false;
+    if (const auto it = m_plans.find(sessionId); it != m_plans.end()) {
+        if (it->second.started) return false;
+        m_plans.erase(it); // proposed, and passed over
+    }
 
     const auto hold = holdSession(sessionId);
     if (!claimSession(sessionId)) {
@@ -842,18 +877,18 @@ bool HarnessOrchestrator::submitPrompt(const QString &sessionId,
 void HarnessOrchestrator::summarizeSessionTitleAsync(const QString &sessionId,
                                                      const QString &prompt,
                                                      const QString &initialTitle) {
-    if (prompt.size() < 28) return; // short prompts are already clean
+    if (prompt.simplified().size() <= kSessionTitleMax) return; // already short enough
     const auto *s = session(sessionId);
     if (!s) return;
     const QString cwd = s->effectiveCwd().isEmpty() ? QDir::currentPath() : s->effectiveCwd();
     const QString titlePrompt = QStringLiteral(
-        "Summarize this coding request into a concise 2 to 4 word Title Case tab title "
-        "(maximum 26 characters, no quotes, no trailing punctuation, output ONLY the title):\n\n%1")
-        .arg(prompt.left(400));
+        "Summarize this coding request into a Title Case tab title of 2 or 3 short words that still says what it is about "
+        "(maximum %1 characters including spaces, no quotes, no trailing punctuation, output ONLY the title):\n\n%2")
+        .arg(QString::number(kSessionTitleMax), prompt.left(400));
 
     runCheapSummarization(cwd, titlePrompt, [this, sessionId, initialTitle](const QString &summary, std::optional<CliAgent>) {
         const QString cleaned = sanitizeAiTitle(summary);
-        if (cleaned.size() < 3 || cleaned.size() > 30) return;
+        if (cleaned.size() < 3) return;
         auto *sess = mutableSession(sessionId);
         if (!sess) return;
         // Only apply if user hasn't manually renamed the session in the meantime
@@ -1059,7 +1094,7 @@ void HarnessOrchestrator::preSummarizeIfNeeded(const QString &sessionId,
         }
 
         const bool isExplicitAttach = attachedPaths.contains(rawPath) || attachedPaths.contains(rawPathWithScope);
-        const bool imageAttachment = isImageAttachment(absPath);
+        const bool imageAttachment = isImageFile(absPath);
         if (imageAttachment || isBinaryAttachment(absPath)) {
             // Images and binaries are passed by path; never read them as UTF-8 text.
             const QString line = QStringLiteral("- `%1` (%2)").arg(absPath, formatAttachmentSize(fi.size()));
@@ -1184,8 +1219,7 @@ void HarnessOrchestrator::preSummarizeIfNeeded(const QString &sessionId,
                           .arg(screenshotOcrBlock.trimmed());
         }
         if (includeImagesForVision && !imageAttachments.isEmpty()) {
-            blocks << QStringLiteral("<scoped_images>\nThe user attached these images. Inspect each once with your image/vision or file-reading capability; do not re-read the same image unless a new crop or detail is needed:\n%1\n</scoped_images>")
-                          .arg(imageAttachments.join(QStringLiteral("\n")));
+            blocks << imageBlock(imageAttachments);
         }
         if (!screenshotCodeRefs.trimmed().isEmpty()) {
             blocks << QStringLiteral("<screenshot_code_refs>\nCode locations matched locally from text visible in the screenshot. Use these excerpts directly before grepping the repository:\n%1\n</screenshot_code_refs>")
@@ -1199,7 +1233,7 @@ void HarnessOrchestrator::preSummarizeIfNeeded(const QString &sessionId,
             blocks << QStringLiteral("Focus strictly on the scoped files, folders, images and attachments above to minimize token usage. Only read other files if strictly necessary.");
         }
         if (blocks.isEmpty()) {
-            scoutTargetFilesIfNeeded(sessionId, prompt, contextChars);
+            planOrRun(sessionId, prompt, contextChars);
             return;
         }
         const QString augmented = blocks.join(QStringLiteral("\n\n")) + QStringLiteral("\n\n") + prompt;
@@ -1359,8 +1393,9 @@ void HarnessOrchestrator::beginProposalOrRun(const QString &sessionId, const QSt
 
     const RouterConfig routerCfg = AiModelRouter::loadConfig();
     const QString classifyText = !s->pendingPrompt.isEmpty() ? s->pendingPrompt : prompt;
-    const RouteProposal prop = ComplexityClassifier::proposeRoute(
+    RouteProposal prop = ComplexityClassifier::proposeRoute(
         classifyText, *s, m_config, routerCfg, installed, contextChars);
+    if (!imagesIn(prompt).isEmpty()) ComplexityClassifier::preferSighted(prop, *s, m_config, routerCfg, installed);
 
     s->pendingProposal = prop;
     s->pendingPrompt = prompt;
@@ -1400,12 +1435,14 @@ void HarnessOrchestrator::confirmRoute(const QString &sessionId, const RouteProp
     const QString prompt = s->pendingPrompt;
     s->pendingProposal = proposal;
     s->pendingRouteDeadlineMs = 0;
+    if (m_plans.count(sessionId)) return startPlan(sessionId);
     startExecution(sessionId, proposal, prompt, RunPhase::Execute);
 }
 
 void HarnessOrchestrator::cancelPendingRoute(const QString &sessionId) {
     auto *s = mutableSession(sessionId);
     if (!s) return;
+    stopPlan(sessionId);
     s->pendingProposal.reset();
     s->pendingPrompt.clear();
     s->pendingRouteDeadlineMs = 0;
@@ -1422,30 +1459,33 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
     auto *s = mutableSession(sessionId);
     if (!s) return;
 
-    // Create isolated worktree on first execution if enabled
-    if (phase == RunPhase::Execute && s->worktreeEnabled && s->worktreePath.isEmpty()
-        && !s->projectPath.isEmpty() && WorktreeManager::isGitRepository(s->projectPath)) {
-        const WorktreeCreateResult wt = WorktreeManager::createWorktree(s->projectPath, s->id);
-        if (wt.ok) {
-            s->worktreePath = wt.worktreePath;
-            s->worktreeBranch = wt.branchName;
-            TimelineEvent wtEv;
-            wtEv.id = generateShortId(QStringLiteral("wt"));
-            wtEv.timestampMs = QDateTime::currentMSecsSinceEpoch();
-            wtEv.kind = TimelineEventKind::SystemNotice;
-            wtEv.title = QStringLiteral("Worktree ready · %1").arg(wt.branchName);
-            wtEv.body = wt.worktreePath;
-            appendEvent(*s, wtEv);
-        } else {
-            TimelineEvent wtErr;
-            wtErr.id = generateShortId(QStringLiteral("wt"));
-            wtErr.timestampMs = QDateTime::currentMSecsSinceEpoch();
-            wtErr.kind = TimelineEventKind::SystemNotice;
-            wtErr.title = QStringLiteral("Worktree skipped");
-            wtErr.body = wt.error;
-            appendEvent(*s, wtErr);
+    // Reviews, checks and handoffs spend by the budget too; a model the user chose stays.
+    RouteProposal route = proposal;
+    const bool helper = phase == RunPhase::Review || phase == RunPhase::Verify || phase == RunPhase::VerifyUi;
+    const bool planning = phase == RunPhase::Plan;
+    if (helper || route.model.isEmpty()) ComplexityClassifier::applyBudget(route, m_config);
+
+    // Decided here, where the agent is final: a card or a rate limit may have changed it. The turn and
+    // the run keep the images themselves, for an agent that takes over and can see them.
+    QString sent = prompt;
+    if (!imagesIn(prompt).isEmpty() && !modelSeesImages(route.provider, route.model)) {
+        QStringList found;
+        sent = withImagesRead(prompt, &found);
+        if (phase == RunPhase::Execute) {
+            TimelineEvent ocrEv;
+            ocrEv.id = generateShortId(QStringLiteral("oc"));
+            ocrEv.timestampMs = QDateTime::currentMSecsSinceEpoch();
+            ocrEv.kind = TimelineEventKind::SystemNotice;
+            ocrEv.provider = route.provider;
+            ocrEv.title = QStringLiteral("%1 cannot see images%2 · read them with local OCR")
+                              .arg(cliLabel(route.provider),
+                                   route.model.isEmpty() ? QString() : QStringLiteral(" with ") + route.model);
+            ocrEv.body = found.join(QLatin1Char('\n'));
+            appendEvent(*s, ocrEv);
         }
     }
+
+    if (phase == RunPhase::Execute) ensureWorktree(*s);
 
     // Record the user turn in provider-neutral log for Execute phase
     if (phase == RunPhase::Execute && !prompt.isEmpty()) {
@@ -1458,7 +1498,7 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
     }
 
     // Build shared context packet & common instructions
-    QString finalPrompt = prompt;
+    QString finalPrompt = sent;
     QString cliSessionId;
     int preambleChars = 0;
     int packetChars = 0;
@@ -1473,22 +1513,22 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
         bool compactHandoff = false;
         if (phase == RunPhase::Execute && m_config.freshHandoffContextTokens > 0
             && s->lastContextTokens > m_config.freshHandoffContextTokens
-            && !s->cliSessionIds.value(proposal.provider).isEmpty()) {
+            && !s->cliSessionIds.value(route.provider).isEmpty()) {
             compactHandoff = true;
             HARNESS_LOG(QStringLiteral("fresh handoff: lastContextTokens=%1 > %2, dropping native session for %3")
                             .arg(s->lastContextTokens).arg(m_config.freshHandoffContextTokens)
-                            .arg(cliLabel(proposal.provider)));
+                            .arg(cliLabel(route.provider)));
             TimelineEvent hev;
             hev.id = generateShortId(QStringLiteral("fh"));
             hev.timestampMs = QDateTime::currentMSecsSinceEpoch();
             hev.kind = TimelineEventKind::SystemNotice;
-            hev.provider = proposal.provider;
+            hev.provider = route.provider;
             hev.title = QStringLiteral("Fresh session with compact handoff (previous context ~%1k tokens)")
                             .arg(s->lastContextTokens / 1000);
             hev.collapsed = true;
             appendEvent(*s, hev);
-            s->cliSessionIds.remove(proposal.provider);
-            s->cliLastSyncedTurnIndex.remove(proposal.provider);
+            s->cliSessionIds.remove(route.provider);
+            s->cliLastSyncedTurnIndex.remove(route.provider);
             s->lastContextTokens = 0;
         }
 
@@ -1498,23 +1538,35 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
             prevView.turns.removeLast();
         }
         const QString packet = compactHandoff
-            ? ContextPacketBuilder::buildCompactHandoff(prevView, proposal.provider, diffStat)
-            : ContextPacketBuilder::buildForProvider(prevView, proposal.provider, diffStat);
+            ? ContextPacketBuilder::buildCompactHandoff(prevView, route.provider, diffStat)
+            : ContextPacketBuilder::buildForProvider(prevView, route.provider, diffStat);
         const QString preamble = InstructionComposer::composePreamble(
             m_config, s->activePresetIds, !s->worktreePath.isEmpty());
-        finalPrompt = InstructionComposer::assemblePrompt(prompt, preamble, packet);
+        finalPrompt = InstructionComposer::assemblePrompt(sent, preamble, packet);
         preambleChars = preamble.size();
         packetChars = packet.size();
-        cliSessionId = s->cliSessionIds.value(proposal.provider);
+        cliSessionId = s->cliSessionIds.value(route.provider);
+    }
+
+    if (planning) { // on its own, so that the conversation does not carry it along
+        HarnessSession fresh = *s;
+        fresh.cliSessionIds.clear();
+        const QString packet = ContextPacketBuilder::buildForProvider(fresh, route.provider, QString());
+        finalPrompt = InstructionComposer::assemblePrompt(sent, QString(), packet);
+        packetChars = packet.size();
     }
 
     AiRunOptions opts;
     opts.prompt = finalPrompt;
     opts.cwd = s->effectiveCwd().isEmpty() ? QDir::currentPath() : s->effectiveCwd();
     opts.cliSessionId = (phase == RunPhase::Review) ? QString() : cliSessionId;
-    opts.model = proposal.model;
-    opts.reasoningEffort = proposal.effort;
-    opts.permissionMode = (phase == RunPhase::Review)
+    opts.model = route.model;
+    opts.reasoningEffort = route.effort;
+    if (route.provider == CliAgent::OpenCode && !route.model.isEmpty() && !openCodeTakesEffort(route.model, route.effort, s->manualEffort.has_value())) {
+        opts.reasoningEffort = ReasoningEffort::Default;
+    }
+    opts.showThinking = m_config.showReasoning && !helper;
+    opts.permissionMode = (phase == RunPhase::Review || planning)
         ? PermissionMode::ReadOnly
         : permissionModeFromString(QSettings().value("ai/permissionMode", "autoEdit").toString());
 
@@ -1523,7 +1575,7 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
     run.process = proc;
     run.hold = holdSession(sessionId);
     run.phase = phase;
-    run.route = proposal;
+    run.route = route;
     run.userPrompt = prompt;
     run.startedMs = QDateTime::currentMSecsSinceEpoch();
     run.promptChars = finalPrompt.size();
@@ -1533,15 +1585,10 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
     run.freshCliSession = opts.cliSessionId.isEmpty();
 
     // Snapshot pre-existing dirty files before Execute/Fix so Changes only shows files modified by this run
-    if ((phase == RunPhase::Execute || phase == RunPhase::Fix) && WorktreeManager::isGitRepository(opts.cwd)) {
-        const WorkspaceDiffSummary preDiff = WorktreeManager::collectDiff(opts.cwd, 8192);
-        for (const FileDiffEntry &fe : preDiff.files) {
-            run.preRunDirtyStatus.insert(fe.path, QStringLiteral("%1:%2:%3:%4").arg(fe.status).arg(fe.insertions).arg(fe.deletions).arg(fe.unifiedDiff.size()));
-        }
-    }
+    if (phase == RunPhase::Execute || phase == RunPhase::Fix) run.preRunDirtyStatus = dirtyFiles(opts.cwd);
 
     m_activeRuns.insert(sessionId, run);
-    s->pendingProposal = proposal;
+    s->pendingProposal = route;
 
     if (phase == RunPhase::Review) s->state = SessionRunState::Reviewing;
     else if (phase == RunPhase::Fix) s->state = SessionRunState::Fixing;
@@ -1551,7 +1598,7 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
     connect(proc, &AiProcess::textDelta, this, [this, sessionId](const QString &delta) {
         if (m_activeRuns.contains(sessionId)) {
             m_activeRuns[sessionId].textAccum += delta;
-            emit liveTextDelta(sessionId, delta);
+            if (m_activeRuns[sessionId].phase != RunPhase::Plan) emit liveTextDelta(sessionId, delta); // it answers in JSON
         }
     });
 
@@ -1564,39 +1611,13 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
 
     connect(proc, &AiProcess::toolUsed, this, [this, sessionId](const QString &tool, const QString &detail, const QString &display) {
         if (!m_activeRuns.contains(sessionId)) return;
-        auto &r = m_activeRuns[sessionId];
-        const QString summary = !display.isEmpty() ? display : QStringLiteral("%1 %2").arg(tool, detail).trimmed();
-        r.toolsUsed.append(summary);
-        const QString file = extractFilePathFromTool(tool, detail);
-        if (!file.isEmpty() && !r.filesTouched.contains(file)) {
-            r.filesTouched.append(file);
-        }
-        if (auto *sess = mutableSession(sessionId)) {
-            if (r.phase == RunPhase::Execute || r.phase == RunPhase::Fix) {
-                const QString runCwd = sess->effectiveCwd().isEmpty() ? QDir::currentPath() : sess->effectiveCwd();
-                const AiFileEditEvent editEv = extractFileEditFromTool(
-                    tool, detail, runCwd, sessionId, cliLabel(r.route.provider), !sess->worktreePath.isEmpty());
-                if (editEv.isValid()) {
-                    emit fileEditDetected(editEv);
-                }
-            }
-            TimelineEvent ev;
-            ev.id = generateShortId(QStringLiteral("tl"));
-            ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
-            ev.kind = TimelineEventKind::ToolCall;
-            ev.provider = r.route.provider;
-            ev.title = tool;
-            ev.body = summary;
-            ev.detail = detail;
-            ev.collapsed = true;
-            appendEvent(*sess, ev);
-        }
+        if (auto *sess = mutableSession(sessionId)) noteTool(*sess, m_activeRuns[sessionId], tool, detail, display);
     });
 
     connect(proc, &AiProcess::sessionCaptured, this, [this, sessionId](const QString &capturedId) {
         if (!m_activeRuns.contains(sessionId)) return;
         const auto &r = m_activeRuns[sessionId];
-        if (r.phase == RunPhase::Review) return;
+        if (r.phase == RunPhase::Review || r.phase == RunPhase::Plan) return;
         if (auto *sess = mutableSession(sessionId)) {
             sess->cliSessionIds[r.route.provider] = capturedId;
         }
@@ -1604,36 +1625,12 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
 
     connect(proc, &AiProcess::rateLimited, this, [this, sessionId](const QString &detail, qint64 resetsAt) {
         if (!m_activeRuns.contains(sessionId)) return;
-        auto &r = m_activeRuns[sessionId];
-        r.rateLimitedTriggered = true;
-        const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        AiModelRouter::recordRateLimit(r.route.provider, resetsAt > now ? resetsAt : (now + 30LL * 60 * 1000));
-        emit providerStatusChanged();
-        if (auto *sess = mutableSession(sessionId)) {
-            TimelineEvent ev;
-            ev.id = generateShortId(QStringLiteral("rl"));
-            ev.timestampMs = now;
-            ev.kind = TimelineEventKind::SystemNotice;
-            ev.provider = r.route.provider;
-            ev.title = QStringLiteral("%1 rate limited (cooldown active)").arg(cliLabel(r.route.provider));
-            ev.body = detail;
-            appendEvent(*sess, ev);
-        }
+        if (auto *sess = mutableSession(sessionId)) noteRateLimit(*sess, m_activeRuns[sessionId], detail, resetsAt);
     });
 
     connect(proc, &AiProcess::permissionDenied, this, [this, sessionId](const QString &tool, const QString &detail) {
         if (!m_activeRuns.contains(sessionId)) return;
-        if (auto *sess = mutableSession(sessionId)) {
-            const auto &r = m_activeRuns[sessionId];
-            TimelineEvent ev;
-            ev.id = generateShortId(QStringLiteral("pd"));
-            ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
-            ev.kind = TimelineEventKind::SystemNotice;
-            ev.provider = r.route.provider;
-            ev.title = QStringLiteral("Blocked by permission mode: %1").arg(tool);
-            ev.body = detail;
-            appendEvent(*sess, ev);
-        }
+        if (auto *sess = mutableSession(sessionId)) noteDenied(*sess, m_activeRuns[sessionId], tool, detail);
     });
 
     connect(proc, &AiProcess::finished, this, [this, sessionId](const QString &res, bool isErr, const AiUsage &usage) {
@@ -1642,7 +1639,7 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
 
     HARNESS_LOG(QStringLiteral("startExecution phase=%1 provider=%2 model=%3 effort=%4 cwd=%5 promptChars=%6")
                     .arg(static_cast<int>(phase))
-                    .arg(cliLabel(proposal.provider))
+                    .arg(cliLabel(route.provider))
                     .arg(opts.model.isEmpty() ? QStringLiteral("default") : opts.model)
                     .arg(reasoningEffortString(opts.reasoningEffort))
                     .arg(opts.cwd)
@@ -1660,7 +1657,206 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
     persistSession(*s);
     notifyRunningCount();
     emit sessionUpdated(sessionId);
-    proc->start(proposal.provider, opts);
+    proc->start(route.provider, opts);
+}
+
+void HarnessOrchestrator::ensureWorktree(HarnessSession &s) {
+    // Create isolated worktree on first execution if enabled
+    if (s.worktreeEnabled && s.worktreePath.isEmpty()
+        && !s.projectPath.isEmpty() && WorktreeManager::isGitRepository(s.projectPath)) {
+        const WorktreeCreateResult wt = WorktreeManager::createWorktree(s.projectPath, s.id);
+        if (wt.ok) {
+            s.worktreePath = wt.worktreePath;
+            s.worktreeBranch = wt.branchName;
+            TimelineEvent wtEv;
+            wtEv.id = generateShortId(QStringLiteral("wt"));
+            wtEv.timestampMs = QDateTime::currentMSecsSinceEpoch();
+            wtEv.kind = TimelineEventKind::SystemNotice;
+            wtEv.title = QStringLiteral("Worktree ready · %1").arg(wt.branchName);
+            wtEv.body = wt.worktreePath;
+            appendEvent(s, wtEv);
+        } else {
+            TimelineEvent wtErr;
+            wtErr.id = generateShortId(QStringLiteral("wt"));
+            wtErr.timestampMs = QDateTime::currentMSecsSinceEpoch();
+            wtErr.kind = TimelineEventKind::SystemNotice;
+            wtErr.title = QStringLiteral("Worktree skipped");
+            wtErr.body = wt.error;
+            appendEvent(s, wtErr);
+        }
+    }
+}
+
+// Path to a fingerprint of its uncommitted change.
+QMap<QString, QString> HarnessOrchestrator::dirtyFiles(const QString &cwd) {
+    QMap<QString, QString> dirty;
+    if (!WorktreeManager::isGitRepository(cwd)) return dirty;
+    for (const FileDiffEntry &fe : WorktreeManager::collectDiff(cwd, 8192).files) {
+        dirty.insert(fe.path, QStringLiteral("%1:%2:%3:%4").arg(fe.status).arg(fe.insertions).arg(fe.deletions).arg(fe.unifiedDiff.size()));
+    }
+    return dirty;
+}
+
+void HarnessOrchestrator::noteTool(HarnessSession &s, ActiveRun &r, const QString &tool, const QString &detail, const QString &display,
+                                   int step, bool quiet) {
+    const QString summary = !display.isEmpty() ? display : QStringLiteral("%1 %2").arg(tool, detail).trimmed();
+    r.toolsUsed.append(summary);
+    const QString file = extractFilePathFromTool(tool, detail);
+    if (!file.isEmpty() && !r.filesTouched.contains(file)) {
+        r.filesTouched.append(file);
+    }
+    if (r.phase == RunPhase::Execute || r.phase == RunPhase::Fix) {
+        const QString runCwd = s.effectiveCwd().isEmpty() ? QDir::currentPath() : s.effectiveCwd();
+        const AiFileEditEvent editEv = extractFileEditFromTool(
+            tool, detail, runCwd, s.id, cliLabel(r.route.provider), !s.worktreePath.isEmpty());
+        if (editEv.isValid()) {
+            emit fileEditDetected(editEv);
+        }
+    }
+    TimelineEvent ev;
+    ev.id = generateShortId(QStringLiteral("tl"));
+    ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+    ev.kind = TimelineEventKind::ToolCall;
+    ev.provider = r.route.provider;
+    ev.title = tool;
+    ev.body = summary;
+    ev.detail = detail;
+    ev.collapsed = true;
+    if (step >= 0) ev.meta[QStringLiteral("step")] = step;
+    if (quiet) ev.meta[QStringLiteral("quiet")] = true; // others are at work too: shown as progress instead
+    appendEvent(s, ev);
+}
+
+void HarnessOrchestrator::noteRateLimit(HarnessSession &s, ActiveRun &r, const QString &detail, qint64 resetsAt) {
+    r.rateLimitedTriggered = true;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    AiModelRouter::recordRateLimit(r.route.provider, resetsAt > now ? resetsAt : (now + 30LL * 60 * 1000));
+    emit providerStatusChanged();
+    TimelineEvent ev;
+    ev.id = generateShortId(QStringLiteral("rl"));
+    ev.timestampMs = now;
+    ev.kind = TimelineEventKind::SystemNotice;
+    ev.provider = r.route.provider;
+    ev.title = QStringLiteral("%1 rate limited (cooldown active)").arg(cliLabel(r.route.provider));
+    ev.body = detail;
+    appendEvent(s, ev);
+}
+
+void HarnessOrchestrator::noteDenied(HarnessSession &s, const ActiveRun &r, const QString &tool, const QString &detail) {
+    TimelineEvent ev;
+    ev.id = generateShortId(QStringLiteral("pd"));
+    ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+    ev.kind = TimelineEventKind::SystemNotice;
+    ev.provider = r.route.provider;
+    ev.title = QStringLiteral("Blocked by permission mode: %1").arg(tool);
+    ev.body = detail;
+    appendEvent(s, ev);
+}
+
+void HarnessOrchestrator::recordRun(HarnessSession &s, const QString &phaseKey, const ActiveRun &run, const AiUsage &usage, bool isError) {
+    if (usage.inputTokens > 0) {
+        s.totalInputTokens += usage.inputTokens;
+        s.phaseInputTokens[phaseKey] += usage.inputTokens;
+    }
+    if (usage.outputTokens > 0) {
+        s.totalOutputTokens += usage.outputTokens;
+        s.phaseOutputTokens[phaseKey] += usage.outputTokens;
+    }
+    if (usage.costUsd > 0.0) s.totalCostUsd += usage.costUsd;
+
+    {
+        QJsonObject rec;
+        rec[QStringLiteral("ts")] = QDateTime::currentDateTime().toString(Qt::ISODate);
+        rec[QStringLiteral("sessionId")] = s.id;
+        rec[QStringLiteral("phase")] = phaseKey;
+        rec[QStringLiteral("provider")] = cliLabel(run.route.provider);
+        rec[QStringLiteral("model")] = run.route.model;
+        rec[QStringLiteral("freshCliSession")] = run.freshCliSession;
+        rec[QStringLiteral("promptChars")] = run.promptChars;
+        rec[QStringLiteral("estPromptTokens")] = (run.promptChars + 3) / 4;
+        rec[QStringLiteral("preambleChars")] = run.preambleChars;
+        rec[QStringLiteral("packetChars")] = run.packetChars;
+        rec[QStringLiteral("commitBlockChars")] = run.commitBlockChars;
+        rec[QStringLiteral("inputTokens")] = static_cast<double>(usage.inputTokens);
+        rec[QStringLiteral("outputTokens")] = static_cast<double>(usage.outputTokens);
+        rec[QStringLiteral("cacheReadTokens")] = static_cast<double>(usage.cacheReadTokens);
+        rec[QStringLiteral("contextTokens")] = static_cast<double>(usage.contextTokens);
+        rec[QStringLiteral("costUsd")] = usage.costUsd;
+        rec[QStringLiteral("toolCalls")] = static_cast<int>(run.toolsUsed.size());
+        rec[QStringLiteral("filesTouched")] = static_cast<int>(run.filesTouched.size());
+        rec[QStringLiteral("durationMs")] = static_cast<double>(QDateTime::currentMSecsSinceEpoch() - run.startedMs);
+        rec[QStringLiteral("isError")] = isError;
+        appendRunMetrics(rec);
+    }
+}
+
+// Shows what the run changed, and returns those files.
+QStringList HarnessOrchestrator::recordChanges(HarnessSession &s, const ActiveRun &run) {
+    // Collect git diff if in a repo, filtered to files actually modified during this run
+    WorkspaceDiffSummary diff;
+    // An agent that used no tool cannot have edited anything: what changed meanwhile is someone else's.
+    const bool usedTools = !run.toolsUsed.isEmpty() || !run.filesTouched.isEmpty();
+    if (usedTools && WorktreeManager::isGitRepository(s.effectiveCwd())) {
+        const WorkspaceDiffSummary rawDiff = WorktreeManager::collectDiff(s.effectiveCwd());
+        diff.isGitRepo = rawDiff.isGitRepo;
+        for (const FileDiffEntry &fe : rawDiff.files) {
+            const QString sig = QStringLiteral("%1:%2:%3:%4").arg(fe.status).arg(fe.insertions).arg(fe.deletions).arg(fe.unifiedDiff.size());
+            const bool touchedByTool = run.filesTouched.contains(fe.path);
+            const bool changedSincePreRun = !run.preRunDirtyStatus.contains(fe.path) || run.preRunDirtyStatus.value(fe.path) != sig;
+            if (touchedByTool || changedSincePreRun) {
+                diff.files.append(fe);
+                diff.totalInsertions += fe.insertions;
+                diff.totalDeletions += fe.deletions;
+                if (!fe.unifiedDiff.isEmpty()) {
+                    diff.fullUnifiedDiff += fe.unifiedDiff + QStringLiteral("\n");
+                }
+                diff.diffStat += QStringLiteral("%1 | +%2 -%3\n").arg(fe.path).arg(fe.insertions).arg(fe.deletions);
+            }
+        }
+        diff.diffStat = diff.diffStat.trimmed();
+        if (diff.hasChanges()) {
+            TimelineEvent diffEv;
+            diffEv.id = generateShortId(QStringLiteral("df"));
+            diffEv.timestampMs = s.updatedMs;
+            diffEv.kind = TimelineEventKind::ChangesDiff;
+            diffEv.provider = run.route.provider;
+            diffEv.title = QStringLiteral("Changes · %1 (+%2 −%3)")
+                               .arg(diff.files.size() == 1 ? QStringLiteral("1 file") : QStringLiteral("%1 files").arg(diff.files.size()))
+                               .arg(diff.totalInsertions)
+                               .arg(diff.totalDeletions);
+            diffEv.body = diff.diffStat;
+            diffEv.detail = diff.fullUnifiedDiff;
+            QJsonArray filesArr;
+            for (const FileDiffEntry &fe : diff.files) {
+                QJsonObject fo;
+                fo["path"] = fe.path;
+                fo["status"] = fe.status;
+                fo["ins"] = fe.insertions;
+                fo["del"] = fe.deletions;
+                fo["diff"] = fe.unifiedDiff;
+                filesArr.append(fo);
+            }
+            diffEv.meta["files"] = filesArr;
+            appendEvent(s, diffEv);
+        }
+    }
+    QStringList files;
+    for (const FileDiffEntry &fe : diff.files) files << fe.path;
+    return files;
+}
+
+// The checks that follow a change, as far as they are on. False if there are none to run.
+bool HarnessOrchestrator::startChecks(const QString &sessionId, bool changed, TaskComplexity complexity) {
+    auto *s = mutableSession(sessionId);
+    if (!s) return false;
+    const bool review = s->reviewEnabled && changed && complexityRank(complexity) >= complexityRank(m_config.minReviewComplexity);
+    const bool verify = s->verifyEnabled && changed;
+    if (!review && !verify && !s->verifyUiEnabled) return false;
+    persistSession(*s);
+    if (review) runReviewNow(sessionId);
+    else if (verify) runVerifyNow(sessionId);
+    else runUiVerifyNow(sessionId);
+    return true;
 }
 
 void HarnessOrchestrator::handleProcessFinished(const QString &sessionId,
@@ -1687,43 +1883,11 @@ void HarnessOrchestrator::handleProcessFinished(const QString &sessionId,
     case RunPhase::Verify:
     case RunPhase::VerifyUi: phaseKey = QStringLiteral("verify"); break;
     case RunPhase::Compact: phaseKey = QStringLiteral("compact"); break;
+    case RunPhase::Plan: phaseKey = QStringLiteral("plan"); break;
     }
-    if (usage.inputTokens > 0) {
-        s->totalInputTokens += usage.inputTokens;
-        s->phaseInputTokens[phaseKey] += usage.inputTokens;
-    }
-    if (usage.outputTokens > 0) {
-        s->totalOutputTokens += usage.outputTokens;
-        s->phaseOutputTokens[phaseKey] += usage.outputTokens;
-    }
-    if (usage.costUsd > 0.0) s->totalCostUsd += usage.costUsd;
+    recordRun(*s, phaseKey, run, usage, isError);
     if ((run.phase == RunPhase::Execute || run.phase == RunPhase::Fix) && usage.contextTokens > 0) {
         s->lastContextTokens = usage.contextTokens;
-    }
-
-    {
-        QJsonObject rec;
-        rec[QStringLiteral("ts")] = QDateTime::currentDateTime().toString(Qt::ISODate);
-        rec[QStringLiteral("sessionId")] = sessionId;
-        rec[QStringLiteral("phase")] = phaseKey;
-        rec[QStringLiteral("provider")] = cliLabel(run.route.provider);
-        rec[QStringLiteral("model")] = run.route.model;
-        rec[QStringLiteral("freshCliSession")] = run.freshCliSession;
-        rec[QStringLiteral("promptChars")] = run.promptChars;
-        rec[QStringLiteral("estPromptTokens")] = (run.promptChars + 3) / 4;
-        rec[QStringLiteral("preambleChars")] = run.preambleChars;
-        rec[QStringLiteral("packetChars")] = run.packetChars;
-        rec[QStringLiteral("commitBlockChars")] = run.commitBlockChars;
-        rec[QStringLiteral("inputTokens")] = static_cast<double>(usage.inputTokens);
-        rec[QStringLiteral("outputTokens")] = static_cast<double>(usage.outputTokens);
-        rec[QStringLiteral("cacheReadTokens")] = static_cast<double>(usage.cacheReadTokens);
-        rec[QStringLiteral("contextTokens")] = static_cast<double>(usage.contextTokens);
-        rec[QStringLiteral("costUsd")] = usage.costUsd;
-        rec[QStringLiteral("toolCalls")] = static_cast<int>(run.toolsUsed.size());
-        rec[QStringLiteral("filesTouched")] = static_cast<int>(run.filesTouched.size());
-        rec[QStringLiteral("durationMs")] = static_cast<double>(QDateTime::currentMSecsSinceEpoch() - run.startedMs);
-        rec[QStringLiteral("isError")] = isError;
-        appendRunMetrics(rec);
     }
 
     const QString finalText = !run.textAccum.trimmed().isEmpty() ? run.textAccum.trimmed() : resultText.trimmed();
@@ -1740,7 +1904,8 @@ void HarnessOrchestrator::handleProcessFinished(const QString &sessionId,
     // Handle rate-limit seamless handoff to another provider!
     if (run.rateLimitedTriggered && run.phase == RunPhase::Execute) {
         const auto installed = AiRunner::detectInstalledClis();
-        const auto fallback = ComplexityClassifier::chooseFallbackProvider(run.route.provider, m_config, installed);
+        const auto fallback = ComplexityClassifier::chooseFallbackProvider(run.route.provider, m_config, installed, 0,
+                                                                           !imagesIn(run.userPrompt).isEmpty());
         if (fallback.has_value()) {
             RouteProposal handoff = run.route;
             handoff.previousProvider = run.route.provider;
@@ -1785,6 +1950,11 @@ void HarnessOrchestrator::handleProcessFinished(const QString &sessionId,
         reEv.body = run.reasoningAccum.trimmed();
         reEv.collapsed = true;
         appendEvent(*s, reEv);
+    }
+
+    if (run.phase == RunPhase::Plan) {
+        planAnswered(sessionId, isError ? QString() : finalText);
+        return;
     }
 
     // Phase: Review finished
@@ -1845,21 +2015,25 @@ void HarnessOrchestrator::handleProcessFinished(const QString &sessionId,
             revEv.title = QStringLiteral("Review passed · %1").arg(cliLabel(run.route.provider));
             revEv.body = !report.evidence.isEmpty() ? report.evidence : QStringLiteral("No issues found.");
         } else {
-            revEv.title = QStringLiteral("Review · %1 (%2 findings)")
+            revEv.title = QStringLiteral("Review · %1 (%2 finding%3)")
                               .arg(cliLabel(run.route.provider))
-                              .arg(report.findings.size());
+                              .arg(report.findings.size())
+                              .arg(report.findings.size() == 1 ? QString() : QStringLiteral("s"));
             revEv.body = QStringLiteral("• ") + report.findings.join(QStringLiteral("\n• "));
             revEv.detail = report.evidence;
         }
         revEv.meta["findingsCount"] = report.findings.size();
         appendEvent(*s, revEv);
 
-        if (report.findings.isEmpty() && s->verifyEnabled) {
+        // Reviewing what was there already is all that was asked for.
+        const auto plan = m_plans.find(sessionId);
+        const bool alone = plan != m_plans.end() && plan->second.check == PlanRun::Check::Step;
+        if (report.findings.isEmpty() && s->verifyEnabled && !alone) {
             persistSession(*s);
             runVerifyNow(sessionId);
             return;
         }
-        if (report.findings.isEmpty() && s->verifyUiEnabled) {
+        if (report.findings.isEmpty() && s->verifyUiEnabled && !alone) {
             persistSession(*s);
             runUiVerifyNow(sessionId);
             return;
@@ -1900,6 +2074,7 @@ void HarnessOrchestrator::handleProcessFinished(const QString &sessionId,
             return;
         }
         s->openVerifyRemaining = vrep.remaining;
+        if (const auto it = m_plans.find(sessionId); it != m_plans.end() && !vrep.complete) it->second.unverified = true;
 
         QStringList bodyLines;
         for (const GoalRequirementAudit &req : vrep.requirements) {
@@ -2004,75 +2179,9 @@ void HarnessOrchestrator::handleProcessFinished(const QString &sessionId,
     s->cliLastSyncedTurnIndex[run.route.provider] = s->turns.size();
     s->estimatedContextTokens = ContextPacketBuilder::estimateContextTokens(*s);
 
-    // Collect git diff if in a repo, filtered to files actually modified during this run
-    WorkspaceDiffSummary diff;
-    if (WorktreeManager::isGitRepository(s->effectiveCwd())) {
-        const WorkspaceDiffSummary rawDiff = WorktreeManager::collectDiff(s->effectiveCwd());
-        diff.isGitRepo = rawDiff.isGitRepo;
-        for (const FileDiffEntry &fe : rawDiff.files) {
-            const QString sig = QStringLiteral("%1:%2:%3:%4").arg(fe.status).arg(fe.insertions).arg(fe.deletions).arg(fe.unifiedDiff.size());
-            const bool touchedByTool = run.filesTouched.contains(fe.path);
-            const bool changedSincePreRun = !run.preRunDirtyStatus.contains(fe.path) || run.preRunDirtyStatus.value(fe.path) != sig;
-            if (touchedByTool || changedSincePreRun) {
-                diff.files.append(fe);
-                diff.totalInsertions += fe.insertions;
-                diff.totalDeletions += fe.deletions;
-                if (!fe.unifiedDiff.isEmpty()) {
-                    diff.fullUnifiedDiff += fe.unifiedDiff + QStringLiteral("\n");
-                }
-                diff.diffStat += QStringLiteral("%1 | +%2 -%3\n").arg(fe.path).arg(fe.insertions).arg(fe.deletions);
-            }
-        }
-        diff.diffStat = diff.diffStat.trimmed();
-        if (diff.hasChanges()) {
-            TimelineEvent diffEv;
-            diffEv.id = generateShortId(QStringLiteral("df"));
-            diffEv.timestampMs = s->updatedMs;
-            diffEv.kind = TimelineEventKind::ChangesDiff;
-            diffEv.provider = run.route.provider;
-            diffEv.title = QStringLiteral("Changes · %1 files (+%2 −%3)")
-                               .arg(diff.files.size())
-                               .arg(diff.totalInsertions)
-                               .arg(diff.totalDeletions);
-            diffEv.body = diff.diffStat;
-            diffEv.detail = diff.fullUnifiedDiff;
-            QJsonArray filesArr;
-            for (const FileDiffEntry &fe : diff.files) {
-                QJsonObject fo;
-                fo["path"] = fe.path;
-                fo["status"] = fe.status;
-                fo["ins"] = fe.insertions;
-                fo["del"] = fe.deletions;
-                fo["diff"] = fe.unifiedDiff;
-                filesArr.append(fo);
-            }
-            diffEv.meta["files"] = filesArr;
-            appendEvent(*s, diffEv);
-        }
-    }
+    const bool changed = !recordChanges(*s, run).isEmpty();
 
-    // Trigger automatic code review if enabled, files changed, and complexity meets threshold
-    const bool shouldReview = s->reviewEnabled
-        && diff.hasChanges()
-        && complexityRank(run.route.complexity) >= complexityRank(m_config.minReviewComplexity);
-
-    if (shouldReview) {
-        persistSession(*s);
-        runReviewNow(sessionId);
-        return;
-    }
-
-    if (s->verifyEnabled && diff.hasChanges()) {
-        persistSession(*s);
-        runVerifyNow(sessionId);
-        return;
-    }
-
-    if (s->verifyUiEnabled) {
-        persistSession(*s);
-        runUiVerifyNow(sessionId);
-        return;
-    }
+    if (startChecks(sessionId, changed, run.route.complexity)) return;
 
     s->state = SessionRunState::Completed;
     s->hasUnread = true;
@@ -2081,7 +2190,17 @@ void HarnessOrchestrator::handleProcessFinished(const QString &sessionId,
 }
 
 void HarnessOrchestrator::stopSession(const QString &sessionId) {
-    if (!m_activeRuns.contains(sessionId)) return;
+    const bool planned = stopPlan(sessionId);
+    if (!m_activeRuns.contains(sessionId)) {
+        if (!planned) return;
+        notifyRunningCount();
+        if (auto *s = mutableSession(sessionId)) {
+            s->state = SessionRunState::Interrupted;
+            persistSession(*s);
+            emit sessionUpdated(sessionId);
+        }
+        return;
+    }
     ActiveRun run = m_activeRuns.take(sessionId);
     if (run.process) {
         run.process->disconnect(this);
@@ -2092,7 +2211,7 @@ void HarnessOrchestrator::stopSession(const QString &sessionId) {
     emit runFinished(sessionId);
 
     if (auto *s = mutableSession(sessionId)) {
-        if (!run.textAccum.trimmed().isEmpty()) {
+        if (!run.textAccum.trimmed().isEmpty() && run.phase != RunPhase::Plan) {
             TimelineEvent partial;
             partial.id = generateShortId(QStringLiteral("pt"));
             partial.timestampMs = QDateTime::currentMSecsSinceEpoch();
@@ -2135,7 +2254,11 @@ void HarnessOrchestrator::runReviewNow(const QString &sessionId) {
 
     const QList<CliAgent> installed = AiRunner::detectInstalledClis();
     const CliAgent executor = s->lastProvider.value_or(CliAgent::Agy);
-    const auto reviewer = ComplexityClassifier::chooseReviewer(executor, m_config, installed);
+    auto reviewer = ComplexityClassifier::chooseReviewer(executor, m_config, installed);
+    const auto plan = m_plans.find(sessionId);
+    const bool beforeCommit = plan != m_plans.end();
+    // Asked for by name, it is work for the agent the user chose.
+    if (beforeCommit && plan->second.check == PlanRun::Check::Step && s->manualProvider) reviewer = s->manualProvider;
     if (!reviewer.has_value()) {
         s->state = SessionRunState::Completed;
         persistSession(*s);
@@ -2153,8 +2276,13 @@ void HarnessOrchestrator::runReviewNow(const QString &sessionId) {
     revRoute.effort = revProfile.effort;
     revRoute.reason = QStringLiteral("Cross-provider code review over diff");
 
-    const QString objective = !s->pendingPrompt.isEmpty() ? s->pendingPrompt : s->title;
-    const QString reviewPrompt = buildDiffReviewPrompt(objective, diff);
+    const QString objective = checkObjective(*s);
+    QString reviewPrompt = buildDiffReviewPrompt(objective, diff);
+    if (diff.fullUnifiedDiff.size() > 48000) reviewPrompt += QStringLiteral("\nThe diff above is cut short: read the other changed files yourself.");
+    if (beforeCommit) {
+        reviewPrompt += QStringLiteral("\nA commit follows if there are no findings. List as findings only what should stop it (bugs, a broken "
+                                       "build, lost data, secrets), and put smaller remarks in the evidence.");
+    }
     startExecution(sessionId, revRoute, reviewPrompt, RunPhase::Review);
 }
 
@@ -2209,7 +2337,7 @@ void HarnessOrchestrator::runVerifyNow(const QString &sessionId) {
 
     const QString cwd = s->effectiveCwd();
     const WorkspaceDiffSummary diff = WorktreeManager::collectDiff(cwd);
-    const QString objective = !s->pendingPrompt.isEmpty() ? s->pendingPrompt : s->title;
+    const QString objective = checkObjective(*s);
 
     auto launchAiVerify = [this, hold = holdSession(sessionId), sessionId, diff, objective](const QString &buildCmd, int exitCode, const QString &buildOut) {
         auto *sess = mutableSession(sessionId);
@@ -2297,7 +2425,7 @@ void HarnessOrchestrator::runUiVerifyNow(const QString &sessionId) {
     if (!claimSession(sessionId)) return;
 
     const QString cwd = s->effectiveCwd().isEmpty() ? QDir::currentPath() : s->effectiveCwd();
-    const QString objective = !s->pendingPrompt.isEmpty() ? s->pendingPrompt : s->title;
+    const QString objective = checkObjective(*s);
     const QString target = m_config.verifyUiTarget.isEmpty() ? QStringLiteral("auto") : m_config.verifyUiTarget;
 
     const QString verifyOut = QDir(AiDataPaths::verifyDir()).filePath(s->id);
@@ -2328,6 +2456,7 @@ void HarnessOrchestrator::runUiVerifyNow(const QString &sessionId) {
             errEv.timestampMs = QDateTime::currentMSecsSinceEpoch();
             errEv.kind = TimelineEventKind::Error;
             errEv.title = QStringLiteral("UI Verification script not found");
+            if (const auto it = m_plans.find(sessionId); it != m_plans.end()) it->second.unverified = true;
             errEv.body = QStringLiteral("Could not locate verify_ui.py. Configure a custom UI verify script in Settings > AI > Review & Verify.");
             appendEvent(*s, errEv);
             s->state = SessionRunState::Completed;
@@ -2379,6 +2508,7 @@ void HarnessOrchestrator::runUiVerifyNow(const QString &sessionId) {
                     errEv.timestampMs = QDateTime::currentMSecsSinceEpoch();
                     errEv.kind = TimelineEventKind::Error;
                     errEv.title = QStringLiteral("UI capture failed (%1)").arg(targetLabel);
+                    if (const auto it = m_plans.find(sessionId); it != m_plans.end()) it->second.unverified = true;
                     errEv.body = !obj.value("error").toString().isEmpty()
                         ? obj.value("error").toString()
                         : (!rawErr.isEmpty() ? rawErr : QString::fromUtf8(rawOut).trimmed());
@@ -2593,7 +2723,7 @@ void HarnessOrchestrator::persistSession(const HarnessSession &s) {
 }
 
 void HarnessOrchestrator::notifyRunningCount() {
-    emit runningCountChanged(m_activeRuns.size());
+    emit runningCountChanged(runningSessionCount());
 }
 
 } // namespace AiAgent

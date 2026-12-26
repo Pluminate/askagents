@@ -12,15 +12,60 @@ pluminate-ai -p "explain this repo"                # one task, then exit (also: 
 pluminate-ai sessions                              # --all for every project
 ```
 
-In chat, `/resume`, `/new`, `/clear`, `/cli`, `/model`, `/effort`, `/status`, `/agents`, `/options` and `/exit` are available
+In chat, `/resume`, `/new`, `/clear`, `/steps`, `/cli`, `/model`, `/effort`, `/status`, `/agents`, `/options` and `/exit` are available
 (`/help` lists them). On a terminal, chat keeps an input box at the bottom: you can type while an agent
-works (Enter queues the message), Ctrl-J or Alt-Enter adds a line, ↑↓ recalls earlier prompts, Tab
+works (Enter queues the message; `/` commands run at once, and the options, agent, model, effort or budget they change hold from the next message), Ctrl-J or Alt-Enter adds a line, ↑↓ recalls earlier prompts, Tab
 completes a command, and Esc or Ctrl-C stops a run. `/options` (or Ctrl-O) switches review, verify, worktree, auto-compact and the
 instruction presets for the session: click a box, or press Space on it. `/model`, `/cli`,
-`/effort`, `/resume` and `/options` open a list: ↑↓ to move, type to filter, Enter to select. A new session shows the agents above the box, as the IDE does: green `●` is on, `○` is off, `✗` is not installed,
-red is cooling down; click one to switch it (the IDE shares this setting). `/agents` brings the
-strip back later and Esc hides it. The mouse is only taken while the strip or a list is showing,
-so selecting and scrolling are otherwise the terminal's own. Without the box, `/options <id> on|off` does the same. Replies are formatted; piped output stays plain. `NO_COLOR` turns colours off.
+`/effort`, `/resume` and `/options` open a list: ↑↓ to move, type to filter, Enter to select. The agents stay above the box: green `●` is on, `○` is off, `✗` is not installed,
+red is cooling down. Click one to switch it (the IDE shares this setting). Drag over any text on screen, double-click a word or triple-click a line, to select it, and press Cmd-C (macOS)
+or Ctrl-C to copy. Over SSH and inside tmux or screen it is Ctrl-C only. With nothing selected Ctrl-C stops a run, as ever.
+The chat has the terminal to itself: scroll with the wheel or Shift-PgUp and Shift-PgDn, and Esc goes back to the latest. On the way
+out the conversation is left in the terminal. Without the box, `/options <id> on|off` does the same. Replies are formatted; piped output stays plain. `NO_COLOR` turns colours off.
+
+Add your own option with `/options add <name> <instructions>`, for example
+`/options add changelog Note every fix in CHANGELOG.md.` Its instructions go with each prompt while it is on. A new one is on in
+new sessions; `/options <name> off` skips it for one, and `/options remove <name>` deletes it. The IDE shows the same ones.
+
+The pane on the left lists the open sessions of the project: click one to switch to it, `×` to close it, or `+ new`. A terminal
+under 72 columns has no room for it, and shows them as tabs above the agents. `/close` closes the current one from the keyboard. Closing only removes the tab (in the IDE too); `/resume`
+brings the session back. Each shows its own conversation, and only sessions of the folder you are in are listed.
+New sessions get a title of at most 20 characters; a longer one slides through its row. Each session keeps one context, whichever agents you switch between.
+
+Tabs work side by side: switch away while an agent works (or `/new`) and it carries on, so another tab can run its own.
+`◐` marks a working tab, `?` one waiting for your answer and `✓` one that finished while you were elsewhere. The terminal's bell rings, with a desktop
+notification where the terminal supports it, when another tab finishes or needs an answer, or when a run of over ten
+seconds in this one finishes. Agents in the
+same folder can edit the same files, so turn on `worktree` in `/options` when both will write.
+
+Attach images by dropping or pasting image files, with Ctrl-V for the one on the clipboard, with `/image <file>`, or with
+`--image <file>` on the command line. Each shows in the box as `[Image #1]`; delete that to leave it out. A prompt with
+images goes to an agent whose model can see them. If you chose the agent yourself, or none that is on can see, the text in
+the images is read on this computer (macOS Vision, or `tesseract` elsewhere) and sent instead.
+
+The agents' thinking is shown as they work, where they report it (AGY does not); `/thinking off` hides it. This setting is
+shared with the IDE. Files an agent changed are listed after its reply, and `/diff` shows the changes: each file against the
+last commit, so edits of your own that are not committed are in there too. Every turn ends with a line saying how it went:
+`✓ Done`, `▲` finished with something open, `■ Stopped` or `✗ Failed`.
+
+The line under the box has the folder, branch, agent and model, permission mode, the lines added and removed since the last commit (git repos only,
+untracked files not counted), and the session's tokens and cost, where
+the agent reports one. Beside each agent is how often it ran in this session and its tokens; `/usage` splits that by model.
+
+A request with several parts is split into steps. "Review the changes, then commit and push" is split as it is worded; for a
+larger one an agent first looks at the project and works out the steps, what each needs and which files it touches. The list
+stays above the box with what is running, on which agent and for how long. Steps run side by side (up to three) only if they
+just read, or if the files they touch are known and differ; commits, reviews and builds run alone. Commits, and steps the
+planner calls simple, go to the cheapest agent that is on, in the order and with the models of `/budget saver`; if it fails, the usual
+agent takes over. After `/cli` or `/model` every step uses your choice. A commit waits for the review and verification of what was changed, and
+is held if they find something ("commit anyway" does it regardless); git is asked whether a commit or push really happened.
+Nothing is committed unless you ask. `/steps off` runs every request in one piece. The IDE does not split requests yet.
+
+`/budget` chooses how much to spend: `saver` (opencode → agy → codex → claude, small models), `balanced` or `quality`
+(claude → codex → agy → opencode, large models). The first agent in the order that is installed, on and not rate-limited
+does the work, and reviews and checks follow the same level. `/cli`, `/model` and `/effort` still win, and `/budget off`
+goes back to routing by task difficulty. Change a level with `/budget saver order opencode,agy` or
+`/budget saver model claude haiku` (`default` leaves the model to the CLI). The setting is shared with the IDE.
 
 `-C` picks the project; `--cli`, `--model`, `--effort`, `--review` and `--verify` apply to the sessions used.
 

@@ -17,7 +17,10 @@
 #include "harness/HarnessOrchestrator.h"
 #include "harness/HarnessSessionStore.h"
 #include "harness/HarnessTypes.h"
+#include "harness/Images.h"
 #include "harness/InstructionComposer.h"
+#include "harness/ModelFacts.h"
+#include "harness/TaskPlan.h"
 #include "harness/ScopeContext.h"
 #include "harness/ScreenshotCodeLocator.h"
 #include "harness/WorktreeManager.h"
@@ -57,6 +60,184 @@ private slots:
             qputenv("SHELL", "/bin/sh");
             qputenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
         }
+    }
+
+    void testImagesForModelsThatCannotSee() {
+        QTemporaryDir dir;
+        const auto write = [&dir](const QString &name, const QByteArray &text) {
+            QDir().mkpath(QFileInfo(dir.filePath(name)).path());
+            QFile f(dir.filePath(name));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(text);
+        };
+        write("cache/opencode/models.json", R"({"opencode":{"models":{
+            "sees":{"modalities":{"input":["text","image"]},"reasoning_options":[{"type":"effort","values":["low","high"]}]}, "blind":{"modalities":{"input":["text"]}}}}})");
+        write("config/opencode/opencode.jsonc", "{\n  // mine\n  \"model\": \"opencode/sees\"\n}");
+        write("codex/models_cache.json", R"({"models":[{"slug":"a","input_modalities":["text","image"]},{"slug":"b","input_modalities":["text"]}]})");
+        write("codex/config.toml", "model = \"b\"\n");
+        qputenv("XDG_CACHE_HOME", dir.filePath("cache").toUtf8());
+        qputenv("XDG_CONFIG_HOME", dir.filePath("config").toUtf8());
+        qputenv("CODEX_HOME", dir.filePath("codex").toUtf8());
+        const auto restore = qScopeGuard([] {
+            for (const char *name : {"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "CODEX_HOME"}) qunsetenv(name);
+        });
+
+        QVERIFY(modelSeesImages(CliAgent::OpenCode, "opencode/sees"));
+        QVERIFY(modelSeesImages(CliAgent::OpenCode, "opencode/sees#high"));
+        QVERIFY(modelSeesImages(CliAgent::OpenCode, QString())); // its configured default
+        QVERIFY(!modelSeesImages(CliAgent::OpenCode, "opencode/blind"));
+        QVERIFY(!modelSeesImages(CliAgent::OpenCode, "opencode/unheard-of"));
+        QVERIFY(modelSeesImages(CliAgent::OpenCode, "opencode/sees-free")); // goes by the model it is made from
+        QVERIFY(openCodeTakesEffort("opencode/sees", ReasoningEffort::Low, false));
+        QVERIFY(!openCodeTakesEffort("opencode/sees", ReasoningEffort::Medium, true));
+        QVERIFY(!openCodeTakesEffort("opencode/blind", ReasoningEffort::Low, true));
+        QVERIFY(openCodeTakesEffort("opencode/unheard-of", ReasoningEffort::Low, true));
+        QVERIFY(modelSeesImages(CliAgent::Codex, "a"));
+        QVERIFY(!modelSeesImages(CliAgent::Codex, QString())); // config.toml says b
+        QVERIFY(modelSeesImages(CliAgent::Claude, QString()));
+        QVERIFY(modelSeesImages(CliAgent::Agy, QString()));
+
+        // The saver budget starts with an OpenCode model; with images it gives way to one that sees.
+        HarnessConfig cfg;
+        cfg.budget = QStringLiteral("saver");
+        cfg.budgetProfile.order = {CliAgent::OpenCode, CliAgent::Codex, CliAgent::Agy};
+        cfg.budgetProfile.models = {{CliAgent::OpenCode, "opencode/blind"}, {CliAgent::Codex, "b"}, {CliAgent::Agy, "gemini"}};
+        const RouterConfig router = AiModelRouter::defaultConfig();
+        const QList<CliAgent> all = {CliAgent::OpenCode, CliAgent::Codex, CliAgent::Agy};
+        HarnessSession session;
+        const RouteProposal first = ComplexityClassifier::proposeRoute("what is this", session, cfg, router, all, 0, 1);
+        QCOMPARE(first.provider, CliAgent::OpenCode);
+        RouteProposal route = first;
+        ComplexityClassifier::preferSighted(route, session, cfg, router, all, 1);
+        QCOMPARE(route.provider, CliAgent::Agy);
+        QCOMPARE(route.model, QStringLiteral("gemini"));
+        QCOMPARE(ComplexityClassifier::chooseFallbackProvider(CliAgent::OpenCode, cfg, all, 1), CliAgent::Codex);
+        QCOMPARE(ComplexityClassifier::chooseFallbackProvider(CliAgent::OpenCode, cfg, all, 1, true), CliAgent::Agy);
+        // Nobody else sees, or the user chose: it stays, and the images are read for it.
+        route = first;
+        ComplexityClassifier::preferSighted(route, session, cfg, router, {CliAgent::OpenCode, CliAgent::Codex}, 1);
+        QCOMPARE(route.provider, CliAgent::OpenCode);
+        session.manualProvider = CliAgent::OpenCode;
+        ComplexityClassifier::preferSighted(route, session, cfg, router, all, 1);
+        QCOMPARE(route.provider, CliAgent::OpenCode);
+
+        const QString shot = QFINDTESTDATA("shot.png");
+        const QString prompt = "before\n" + imageBlock({"- `" + shot + "` (1 KB)", "- `/no/such (1).png` (2 KB)"}) + "\nafter";
+        QCOMPARE(imagesIn(prompt), QStringList({shot, "/no/such (1).png"}));
+        QStringList summary;
+        const QString read = withImagesRead(prompt, &summary);
+        QVERIFY(imagesIn(read).isEmpty());
+        QVERIFY(read.startsWith("before\n<screenshot_ocr_text>") && read.endsWith("</screenshot_ocr_text>\nafter"));
+        QVERIFY(read.contains("no text was found"));
+        QCOMPARE(summary.size(), 2);
+#ifdef Q_OS_MACOS
+        QVERIFY2(read.contains("PLUM 4827"), qPrintable(read));
+#endif
+        QCOMPARE(withImagesRead("no images"), QStringLiteral("no images"));
+    }
+
+    void testPlanFromWords() {
+        using Kind = PlanStep::Kind;
+        const auto kinds = [](const QString &request) {
+            QList<Kind> all;
+            if (const auto plan = TaskPlan::fromWords(request)) for (const PlanStep &s : plan->steps) all << s.kind;
+            return all;
+        };
+        const QList<Kind> none;
+        QCOMPARE(kinds("review current changes then commit and push them"), (QList<Kind>{Kind::Review, Kind::Git}));
+        const auto plan = TaskPlan::fromWords("review current changes then commit and push them ");
+        QCOMPARE(plan->steps[0].title, QString("Review current changes"));
+        QCOMPARE(plan->steps[1].title, QString("Commit and push"));
+        QVERIFY(plan->steps[1].simple && plan->sequential());
+        QCOMPARE(kinds("commit and push"), QList<Kind>{Kind::Git});
+        QCOMPARE(kinds("can you please commit this"), QList<Kind>{Kind::Git});
+        QCOMPARE(kinds("fix the login crash and commit it"), (QList<Kind>{Kind::Edit, Kind::Git}));
+        QCOMPARE(kinds("review and fix the issues, then commit, then push"), (QList<Kind>{Kind::Edit, Kind::Git}));
+        QCOMPARE(kinds("find where the title is set, then change it to Hello"), (QList<Kind>{Kind::Look, Kind::Edit}));
+        QCOMPARE(kinds("fix the login crash"), none);
+        QCOMPARE(kinds("fix the crash but do not commit"), none);
+        QCOMPARE(kinds("fix the crash and don't commit it"), none);
+        QCOMPARE(kinds("improve the commit message dialog"), none);
+        QCOMPARE(kinds("add push notifications"), none);
+        QCOMPARE(kinds("how do I commit and push?"), none);
+        QCOMPARE(kinds("if the tests pass then commit"), none);
+        QCOMPARE(kinds("explain what happens then"), none);
+        // The words alone are not a request.
+        for (const char *text : {"Commit button does nothing", "Push is broken", "commit and push buttons overlap", "Commit on save is slow",
+                                 "push to remote fails with a timeout", "commit changes are lost when I switch branch", "fix it but do not automatically commit",
+                                 "Add a commit button to the Git panel, wire it up, and write tests", "add buttons for pull and commit",
+                                 "Redesign the pull request list, add filters, and write tests", "create a pull request list view",
+                                 "add a menu with commit, push and pull", "run the tests before each commit", "Make commit and push faster",
+                                 "add support for fetch, pull and push", "fix the toolbar for pull and push"}) {
+            QVERIFY2(!TaskPlan::asksToCommit(text) && !TaskPlan::asksToPush(text), text);
+            const auto plan = TaskPlan::fromWords(text);
+            QVERIFY2(!plan || plan->steps.last().kind != Kind::Git, text);
+        }
+        struct Ask { const char *text; bool commit, push; };
+        for (const Ask &ask : {Ask{"commit", true, false}, Ask{"push", false, true}, Ask{"push to origin main", false, true},
+                               Ask{"commit this with message fix typo", true, false}, Ask{"commit all the changes and push to origin", true, true},
+                               Ask{"commit anyway", true, false}, Ask{"commit and push anyway", true, true}, Ask{"git commit and git push", true, true},
+                               Ask{"review the changes then push them", true, true}, Ask{"fix the crash and push", true, true},
+                               Ask{"fix the commit dialog, then commit it", true, false}, Ask{"fix the crash and open a PR", true, true},
+                               Ask{"fix them, then commit and push", true, true}, Ask{"1. fix the crash\n2. commit and push", true, true},
+                               Ask{"add a chooser, a list and a page. Then commit everything.", true, false}, Ask{"don't push, just commit", true, false}}) {
+            QVERIFY2(TaskPlan::asksToCommit(ask.text) == ask.commit && TaskPlan::asksToPush(ask.text) == ask.push, ask.text);
+        }
+        QCOMPARE(kinds("review the changes then push them"), (QList<Kind>{Kind::Review, Kind::Git}));
+        QVERIFY(!TaskPlan::asksToPush("commit but don't push"));
+        QVERIFY(TaskPlan::asksToCommit("commit but don't push"));
+        QVERIFY(!TaskPlan::asksToCommit("clean up, without commit or push"));
+    }
+
+    void testWorthPlanning() {
+        QVERIFY(TaskPlan::worthPlanning("I want to make this app when mobile choosen exact same as Salatuk app with azan chooser, qibla, "
+                                        "calendar hijri, alarms related to Azan etc"));
+        QVERIFY(TaskPlan::worthPlanning("add dark mode to the settings and update the docs and write tests"));
+        QVERIFY(TaskPlan::worthPlanning("Please do:\n1. rename the button\n2. fix the crash"));
+        QVERIFY(!TaskPlan::worthPlanning("fix the login crash"));
+        QVERIFY(!TaskPlan::worthPlanning("what does this project do, how is it built, and where are the tests?"));
+        QVERIFY(!TaskPlan::worthPlanning("Continue from where you left off."));
+        QVERIFY(!TaskPlan::worthPlanning("hi"));
+    }
+
+    void testPlanFromAnswer() {
+        const QString answer = R"(Here it is: {"steps":[
+            {"title":"wire it up","after":[2,3],"files":["app.cpp"],"kind":"edit"},
+            {"title":"Models","files":["models.cpp"],"kind":"edit"},
+            {"title":"Player","files":["./player/"],"kind":"edit"},
+            {"title":"Commit","after":[1],"kind":"git"},
+            {"title":"Run the tests","after":[4],"files":["models.cpp"],"kind":"check"}]})";
+        auto plan = TaskPlan::fromAnswer(answer, "build the thing");
+        QVERIFY(plan);
+        QCOMPARE(plan->steps.size(), 4); // the commit nobody asked for is gone, and what waited for it waits for its needs
+        QCOMPARE(plan->steps[0].title, QString("Models"));
+        QCOMPARE(plan->steps[2].title, QString("Wire it up"));
+        QCOMPARE(plan->steps[2].after, (QList<int>{0, 1}));
+        QCOMPARE(plan->steps[3].after, QList<int>{2});
+        QVERIFY(!plan->sequential());
+        QCOMPARE(plan->ready(), (QList<int>{0, 1}));
+        plan->steps[1].files = {"Models.cpp"}; // the same file on a Mac
+        QCOMPARE(plan->ready(), QList<int>{0});
+        plan->steps[1].files.clear(); // anything
+        QCOMPARE(plan->ready(), QList<int>{0});
+        plan->steps[0].state = PlanStep::State::Failed;
+        plan->holdBlocked();
+        QCOMPARE(plan->count(PlanStep::State::Held), 2);
+        QCOMPARE(plan->ready(), QList<int>{1});
+
+        const auto committed = TaskPlan::fromAnswer(answer, "build the thing and commit it");
+        QCOMPARE(committed->steps.size(), 5);
+        QVERIFY(committed->steps[4].kind == PlanStep::Kind::Git && committed->steps[4].after.size() == 4);
+
+        // Work on the commit dialog is work, not a commit.
+        const auto dialog = TaskPlan::fromAnswer(R"({"steps":[{"title":"Commit dialog layout","kind":"edit"},{"title":"Commit list filters","kind":"edit"}]})",
+                                                 "Add a commit dialog to the Git panel, wire it up, and write tests");
+        QVERIFY(dialog && dialog->steps.size() == 2 && dialog->steps[0].kind == PlanStep::Kind::Edit && dialog->steps[1].kind == PlanStep::Kind::Edit);
+
+        QVERIFY(!TaskPlan::fromAnswer("no idea", "x"));
+        QVERIFY(!TaskPlan::fromAnswer(R"({"steps":[{"title":"Only one"}]})", "x"));
+        QVERIFY(!TaskPlan::fromAnswer(R"({"steps":[{"title":"A","after":[2]},{"title":"B","after":[1]}]})", "x"));
+        QVERIFY(!TaskPlan::fromAnswer(R"({"steps":[{"title":"A","after":[7]},{"title":"B"}]})", "x"));
     }
 
     void testComplexityClassification() {
@@ -187,6 +368,32 @@ private slots:
         QVERIFY(prop.previousProvider.has_value());
         QCOMPARE(*prop.previousProvider, CliAgent::Claude);
         QVERIFY(prop.userOverridden);
+    }
+
+    void testBudgetOrderAndModels() {
+        HarnessConfig hcfg;
+        hcfg.budget = QStringLiteral("saver");
+        hcfg.budgetProfile.order = {CliAgent::OpenCode, CliAgent::Agy, CliAgent::Codex, CliAgent::Claude};
+        hcfg.budgetProfile.models = {{CliAgent::OpenCode, QStringLiteral("free/one")}, {CliAgent::Agy, QStringLiteral("cheap-two")}};
+        const QList<CliAgent> installed{CliAgent::Claude, CliAgent::Codex, CliAgent::Agy, CliAgent::OpenCode};
+        HarnessSession sess;
+        sess.lastProvider = CliAgent::Claude; // the budget comes before staying with the last agent
+        AiModelRouter::clearRateLimits();
+
+        RouteProposal prop = ComplexityClassifier::proposeRoute(QStringLiteral("hi"), sess, hcfg, RouterConfig(), installed);
+        QCOMPARE(prop.provider, CliAgent::OpenCode);
+        QCOMPARE(prop.model, QStringLiteral("free/one"));
+
+        AiModelRouter::recordRateLimit(CliAgent::OpenCode);
+        prop = ComplexityClassifier::proposeRoute(QStringLiteral("hi"), sess, hcfg, RouterConfig(), installed);
+        QCOMPARE(prop.provider, CliAgent::Agy);
+        QCOMPARE(prop.model, QStringLiteral("cheap-two"));
+        AiModelRouter::clearRateLimits();
+
+        sess.manualProvider = CliAgent::Claude; // a chosen agent still wins
+        prop = ComplexityClassifier::proposeRoute(QStringLiteral("hi"), sess, hcfg, RouterConfig(), installed);
+        QCOMPARE(prop.provider, CliAgent::Claude);
+        QVERIFY(prop.model.isEmpty());
     }
 
     void testInstructionComposer() {
@@ -835,7 +1042,7 @@ private slots:
 
         // Submit prompt in Suggest mode -> emits routeProposed and enters AwaitingRouteConfirm (if CLIs installed)
         QSignalSpy routeSpy(&orch, &HarnessOrchestrator::routeProposed);
-        orch.submitPrompt(s2, QStringLiteral("Implement a helper function"));
+        orch.submitPrompt(s2, QStringLiteral("Add a helper"));
         if (!AiRunner::detectInstalledClis().isEmpty()) {
             QCOMPARE(routeSpy.count(), 1);
             QCOMPARE(orch.session(s2)->state, SessionRunState::AwaitingRouteConfirm);

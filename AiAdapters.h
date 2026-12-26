@@ -40,6 +40,7 @@ struct AiRunOptions {
     QString model;
     ReasoningEffort reasoningEffort = ReasoningEffort::Default;
     QString apiKey;
+    bool showThinking = false; // asks the agents that keep their thinking to themselves
 };
 
 enum class AiEventType {

@@ -34,6 +34,8 @@ inline QString worktreesDir() {
     if (!override.isEmpty()) return override;
     return QDir(rootDir()).filePath(QStringLiteral("worktrees"));
 }
+// One JSON object per finished run: who did it, for which session, and what it used.
+inline QString runMetricsFile() { return QDir(rootDir()).filePath(QStringLiteral("ai/run_metrics.jsonl")); }
 inline QString configFile() { return QDir(rootDir()).filePath(QStringLiteral("ai.json")); }
 
 inline QString legacyProjectDir(const QString &projectPath) {

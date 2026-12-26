@@ -20,6 +20,10 @@ qt_add_library(pluminate_harness STATIC
   FastHttpClient.cpp
   GoalWorkflow.cpp
   harness/HarnessTypes.cpp
+  harness/Images.cpp
+  harness/ModelFacts.cpp
+  harness/PlanRunner.cpp
+  harness/TaskPlan.cpp
   harness/ComplexityClassifier.cpp
   harness/InstructionComposer.cpp
   harness/ContextPacketBuilder.cpp
@@ -43,6 +47,10 @@ configure_file(scripts/verify_ui.py ${CMAKE_BINARY_DIR}/scripts/verify_ui.py COP
 # The command line is built only from this repository: the IDE uses just the engine.
 if(PROJECT_IS_TOP_LEVEL AND NOT WIN32) # signal handling is POSIX
   qt_add_executable(pluminate-ai cli/main.cpp)
+  if(APPLE)
+    target_sources(pluminate-ai PRIVATE cli/Clipboard_mac.mm)
+    target_link_libraries(pluminate-ai PRIVATE "-framework CoreGraphics")
+  endif()
   target_link_libraries(pluminate-ai PRIVATE pluminate_harness)
   # Line editing and history in chat. Without it long pasted lines are cut off on macOS.
   find_library(PL_LIBEDIT edit)

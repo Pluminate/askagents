@@ -254,6 +254,57 @@ QList<InstructionPreset> HarnessConfig::builtInPresets() {
     };
 }
 
+QStringList HarnessConfig::budgetLevels() {
+    return {QStringLiteral("saver"), QStringLiteral("balanced"), QStringLiteral("quality")};
+}
+
+BudgetProfile HarnessConfig::loadBudget(const QString &level) {
+    BudgetProfile p;
+    if (level == QLatin1String("saver")) { // free and cheap first
+        p.order = {CliAgent::OpenCode, CliAgent::Agy, CliAgent::Codex, CliAgent::Claude};
+        p.models = {{CliAgent::OpenCode, QStringLiteral("opencode/big-pickle")}, {CliAgent::Agy, QStringLiteral("gemini-4-neon-low")},
+                    {CliAgent::Codex, QStringLiteral("gpt-6-luna")}, {CliAgent::Claude, QStringLiteral("haiku")}};
+        p.effort = ReasoningEffort::Low;
+    } else if (level == QLatin1String("balanced")) {
+        p.order = {CliAgent::Agy, CliAgent::Codex, CliAgent::Claude, CliAgent::OpenCode};
+        p.models = {{CliAgent::Agy, QStringLiteral("gemini-4-neon-medium")}, {CliAgent::Claude, QStringLiteral("sonnet")}};
+        p.effort = ReasoningEffort::Medium;
+    } else if (level == QLatin1String("quality")) {
+        p.order = {CliAgent::Claude, CliAgent::Codex, CliAgent::Agy, CliAgent::OpenCode};
+        p.models = {{CliAgent::Agy, QStringLiteral("gemini-4-neon-high")}, {CliAgent::Claude, QStringLiteral("opus")}};
+        p.effort = ReasoningEffort::High;
+    } else {
+        return p;
+    }
+
+    QSettings s;
+    const QString key = QStringLiteral("ai/harness/budgets/%1/").arg(level);
+    const QStringList stored = s.value(key + QStringLiteral("order")).toStringList();
+    if (!stored.isEmpty()) {
+        p.order.clear();
+        for (const QString &id : stored) p.order << cliFromId(id);
+    }
+    for (CliAgent cli : allClis()) {
+        const QString model = key + QStringLiteral("models/") + cliId(cli);
+        if (s.contains(model)) p.models[cli] = s.value(model).toString();
+    }
+    return p;
+}
+
+void HarnessConfig::saveBudget(const QString &level) {
+    QSettings().setValue("ai/harness/budget", level);
+}
+
+void HarnessConfig::saveBudgetOrder(const QString &level, const QList<CliAgent> &order) {
+    QStringList ids;
+    for (CliAgent cli : order) ids << cliId(cli);
+    QSettings().setValue(QStringLiteral("ai/harness/budgets/%1/order").arg(level), ids);
+}
+
+void HarnessConfig::saveBudgetModel(const QString &level, CliAgent cli, const QString &model) {
+    QSettings().setValue(QStringLiteral("ai/harness/budgets/%1/models/%2").arg(level, cliId(cli)), model);
+}
+
 HarnessConfig HarnessConfig::load(const QString &projectPath) {
     HarnessConfig cfg;
     QSettings s;
@@ -308,6 +359,12 @@ HarnessConfig HarnessConfig::load(const QString &projectPath) {
         cfg.enabledProviders[cli] = s.value(QStringLiteral("ai/harness/providers/%1/enabled").arg(cliId(cli)), true).toBool();
     }
 
+    const QString budget = s.value("ai/harness/budget").toString();
+    if (budgetLevels().contains(budget)) {
+        cfg.budget = budget;
+        cfg.budgetProfile = loadBudget(budget);
+    }
+
     cfg.enabledPresetIds = s.value("ai/harness/enabledPresets").toStringList();
     cfg.customGlobalInstructions = s.value("ai/harness/customGlobalInstructions").toString();
 
@@ -331,6 +388,7 @@ HarnessConfig HarnessConfig::load(const QString &projectPath) {
     }
 
     cfg.showReasoning = s.value("ai/harness/showReasoning", true).toBool();
+    cfg.planSteps = s.value("ai/harness/planSteps", true).toBool();
     cfg.compactCards = s.value("ai/harness/compactCards", false).toBool();
 
     // Optional system-wide overrides in the per-user data directory. Legacy

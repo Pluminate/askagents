@@ -231,6 +231,9 @@ QStringList buildCommandArgs(CliAgent cli, const AiRunOptions &opts) {
         if (!effortStr.isEmpty()) {
             args << "-c" << QString("model_reasoning_effort=\"%1\"").arg(effortStr);
         }
+        if (opts.showThinking) {
+            args << "-c" << "model_reasoning_summary=\"auto\"";
+        }
         args.append(permissionFlags(CliAgent::Codex, opts));
         break;
     }
@@ -262,7 +265,7 @@ QStringList buildCommandArgs(CliAgent cli, const AiRunOptions &opts) {
             }
             args << "--model" << model;
         }
-        if (!effortStr.isEmpty()) {
+        if (!effortStr.isEmpty() || opts.showThinking) {
             args << "--thinking";
         }
         args.append(permissionFlags(CliAgent::OpenCode, opts));
@@ -437,6 +440,12 @@ std::optional<AiEvent> parseLine(CliAgent cli, const QString &line) {
             if (itemType == "agent_message" && item.contains("text")) {
                 AiEvent ev;
                 ev.type = AiEventType::Text;
+                ev.text = item.value("text").toString();
+                return ev;
+            }
+            if (itemType == "reasoning" && !item.value("text").toString().isEmpty()) {
+                AiEvent ev;
+                ev.type = AiEventType::Reasoning;
                 ev.text = item.value("text").toString();
                 return ev;
             }

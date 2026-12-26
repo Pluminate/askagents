@@ -1,9 +1,9 @@
 # CODEMAP — pluminate-ai
 
-_Grep this to locate code — do NOT read it whole (4 files, 30 symbols):_
+_Grep this to locate code — do NOT read it whole (4 files, 50 symbols):_
 _  `grep -n 'SymbolName' CODEMAP.md`  ·  `grep -nA20 '^### dir/path' CODEMAP.md`_
 _The '## Main flows' block below is short — read that directly for call paths._
-_Generated 2026-12-23T21:51:48+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
+_Generated 2026-12-26T18:13:04+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
 
 <!-- HAND-WRITTEN: edit freely — regeneration keeps this block -->
 ## Main flows (fill this in — a few lines, updated rarely)
@@ -37,19 +37,39 @@ _Generated 2026-12-23T21:51:48+04:00 by `gen_codemap.sh`. Regenerate: `gen_codem
 
 **cli_test.sh**
   - say()  (13)
-  - fail()  (44)
-  - run()  (45)
-  - snapshot()  (46)
-  - wait_for_agent()  (47)
+  - fail()  (48)
+  - run()  (49)
+  - snapshot()  (50)
+  - wait_for_agent()  (51)
 
 **composer_test.py**
-  - class Screen  (25)
-  - class Chat  (66)
-  - def fail()  (128)
-  - def child_of_chat()  (133)
-  - def click()  (141)
-  - def mouse_on()  (156)
-  - def click_word()  (160)
-  - def agents()  (171)
-  - def options()  (195)
-  - def main()  (260)
+  - class Marked  (26)
+  - class Screen  (30)
+  - class Chat  (100)
+  - def fail()  (166)
+  - def child_of_chat()  (171)
+  - def copied_text()  (179)
+  - def press()  (198)
+  - def click()  (206)
+  - def mouse_on()  (216)
+  - def find()  (220)
+  - def click_word()  (229)
+  - def click_pane()  (233)
+  - def drag()  (242)
+  - def agents()  (253)
+  - def tabs()  (290)
+  - def parallel()  (341)
+  - def pages()  (377)
+  - def extras()  (468)
+  - def options()  (577)
+  - def during()  (639)
+  - def folder()  (720)
+  - def basics()  (735)
+  - def quietly()  (819)
+  - def script()  (826)
+  - def copying()  (834)
+  - def commits()  (991)
+  - def splits()  (1115)
+  - def scrolling()  (1183)
+  - def switching()  (1250)
+  - def main()  (1292)

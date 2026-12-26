@@ -12,6 +12,20 @@ class AiModelRouterTest : public QObject {
     Q_OBJECT
 
 private slots:
+    void testTierModelStaysWithItsAgent() {
+        RouterConfig cfg = AiModelRouter::defaultConfig();
+        cfg.tiers[ModelTier::Fast] = {CliAgent::Agy, QStringLiteral("gemini"), ReasoningEffort::Default};
+        RouteRequest req;
+        req.requestedTier = ModelTier::Fast;
+        const QList<CliAgent> all = {CliAgent::Agy, CliAgent::OpenCode};
+        QCOMPARE(AiModelRouter::resolve(req, cfg, all, 1).model, QStringLiteral("gemini"));
+        req.manualCli = CliAgent::OpenCode;
+        QCOMPARE(AiModelRouter::resolve(req, cfg, all, 1).cli, CliAgent::OpenCode);
+        QCOMPARE(AiModelRouter::resolve(req, cfg, all, 1).model, QString());
+        req.manualModel = QStringLiteral("opencode/mine");
+        QCOMPARE(AiModelRouter::resolve(req, cfg, all, 1).model, QStringLiteral("opencode/mine"));
+    }
+
     void init() {
         AiModelRouter::clearRateLimits();
     }

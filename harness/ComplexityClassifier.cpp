@@ -1,4 +1,5 @@
 #include "ComplexityClassifier.h"
+#include "ModelFacts.h"
 
 #include <QRegularExpression>
 
@@ -32,6 +33,11 @@ QList<CliAgent> filterEligible(const QList<CliAgent> &installed, const HarnessCo
         if (cfg.isProviderEnabled(c)) {
             out.append(c);
         }
+    }
+    if (!cfg.budget.isEmpty()) { // tried in the budget's order, unlisted ones last
+        const QList<CliAgent> &order = cfg.budgetProfile.order;
+        const auto rank = [&order](CliAgent c) { return order.contains(c) ? order.indexOf(c) : order.size(); };
+        std::stable_sort(out.begin(), out.end(), [&rank](CliAgent a, CliAgent b) { return rank(a) < rank(b); });
     }
     return out;
 }
@@ -102,6 +108,13 @@ ComplexityClassifier::ClassificationResult ComplexityClassifier::classify(const 
     return {TaskComplexity::Medium, ModelTier::Balanced, reason};
 }
 
+void ComplexityClassifier::applyBudget(RouteProposal &route, const HarnessConfig &cfg) {
+    if (cfg.budget.isEmpty()) return;
+    route.model = cfg.budgetProfile.models.value(route.provider);
+    // Agy's model names carry the effort, and Claude and OpenCode pick their own.
+    route.effort = route.provider == CliAgent::Codex ? cfg.budgetProfile.effort : ReasoningEffort::Default;
+}
+
 RouteProposal ComplexityClassifier::proposeRoute(const QString &prompt,
                                                  const HarnessSession &session,
                                                  const HarnessConfig &harnessCfg,
@@ -121,7 +134,8 @@ RouteProposal ComplexityClassifier::proposeRoute(const QString &prompt,
     // Session manual overrides take precedence
     if (session.manualProvider.has_value()) {
         req.manualCli = session.manualProvider;
-    } else if (session.lastProvider.has_value()
+    } else if (harnessCfg.budget.isEmpty()
+               && session.lastProvider.has_value()
                && eligible.contains(*session.lastProvider)
                && !AiModelRouter::isRateLimited(*session.lastProvider, nowMs)) {
         // Keep provider sticky within session for prompt cache efficiency unless user overrides
@@ -148,6 +162,19 @@ RouteProposal ComplexityClassifier::proposeRoute(const QString &prompt,
                           || session.manualEffort.has_value();
     prop.fellBack = decision.fellBack;
 
+    if (!harnessCfg.budget.isEmpty()) {
+        if (!req.manualCli && req.manualModel.isEmpty()) {
+            for (CliAgent c : eligible) {
+                if (AiModelRouter::isRateLimited(c, nowMs)) continue;
+                prop.provider = c;
+                break;
+            }
+        }
+        applyBudget(prop, harnessCfg);
+        if (!req.manualModel.isEmpty()) prop.model = req.manualModel;
+        if (req.manualEffort) prop.effort = *req.manualEffort;
+    }
+
     if (session.lastProvider.has_value() && *session.lastProvider != prop.provider) {
         prop.isHandoff = true;
         prop.previousProvider = session.lastProvider;
@@ -157,6 +184,8 @@ RouteProposal ComplexityClassifier::proposeRoute(const QString &prompt,
     whyParts << cls.reason;
     if (prop.userOverridden) {
         whyParts << QStringLiteral("user override");
+    } else if (!harnessCfg.budget.isEmpty()) {
+        whyParts << QStringLiteral("%1 budget").arg(harnessCfg.budget);
     } else if (decision.cacheSticky) {
         whyParts << QStringLiteral("session cache sticky");
     } else if (decision.fellBack) {
@@ -167,6 +196,33 @@ RouteProposal ComplexityClassifier::proposeRoute(const QString &prompt,
     }
     prop.reason = whyParts.join(QStringLiteral(" · "));
     return prop;
+}
+
+void ComplexityClassifier::preferSighted(RouteProposal &route,
+                                         const HarnessSession &session,
+                                         const HarnessConfig &harnessCfg,
+                                         const RouterConfig &routerCfg,
+                                         const QList<CliAgent> &installedClis,
+                                         qint64 nowMs) {
+    if (session.manualProvider || !session.manualModel.trimmed().isEmpty()
+        || modelSeesImages(route.provider, route.model)) {
+        return;
+    }
+    for (CliAgent c : filterEligible(installedClis, harnessCfg)) {
+        if (c == route.provider || AiModelRouter::isRateLimited(c, nowMs)) continue;
+        RouteProposal other = route;
+        other.provider = c;
+        const TierProfile profile = routerCfg.tiers.value(route.tier);
+        other.model = profile.cli == c ? profile.cliModel : QString(); // model ids belong to one agent
+        applyBudget(other, harnessCfg);
+        if (session.manualEffort) other.effort = *session.manualEffort;
+        if (!modelSeesImages(c, other.model)) continue;
+        other.isHandoff = session.lastProvider && *session.lastProvider != c;
+        other.previousProvider = other.isHandoff ? session.lastProvider : std::nullopt;
+        other.reason += QStringLiteral(" · %1 cannot see images").arg(cliLabel(route.provider));
+        route = other;
+        return;
+    }
 }
 
 std::optional<CliAgent> ComplexityClassifier::chooseReviewer(CliAgent executor,
@@ -208,8 +264,15 @@ std::optional<CliAgent> ComplexityClassifier::chooseReviewer(CliAgent executor,
 std::optional<CliAgent> ComplexityClassifier::chooseFallbackProvider(CliAgent failed,
                                                                      const HarnessConfig &harnessCfg,
                                                                      const QList<CliAgent> &installedClis,
-                                                                     qint64 nowMs) {
+                                                                     qint64 nowMs,
+                                                                     bool withImages) {
     const QList<CliAgent> eligible = filterEligible(installedClis, harnessCfg);
+    for (CliAgent c : eligible) {
+        if (withImages && c != failed && !AiModelRouter::isRateLimited(c, nowMs)
+            && modelSeesImages(c, harnessCfg.budget.isEmpty() ? QString() : harnessCfg.budgetProfile.models.value(c))) {
+            return c;
+        }
+    }
     for (CliAgent c : eligible) {
         if (c != failed && !AiModelRouter::isRateLimited(c, nowMs)) {
             return c;
