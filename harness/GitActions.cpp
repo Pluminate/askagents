@@ -152,6 +152,8 @@ GitActions::~GitActions() {
     }
 }
 
+void GitActions::pull(const QString &cwd) { enqueue(Kind::Pull, cwd); }
+
 void GitActions::commit(const QString &cwd) { enqueue(Kind::Commit, cwd); }
 
 void GitActions::push(const QString &cwd) { enqueue(Kind::Push, cwd); }
@@ -248,9 +250,9 @@ void GitActions::startNext() {
 }
 
 void GitActions::runPreflight() {
-    emit progress(m_current.kind == Kind::Commit
-                      ? QStringLiteral("Checking repository before commit…")
-                      : QStringLiteral("Checking repository before push…"));
+    emit progress(m_current.kind == Kind::Pull       ? QStringLiteral("Checking repository before pull…")
+                  : m_current.kind == Kind::Commit   ? QStringLiteral("Checking repository before commit…")
+                                                     : QStringLiteral("Checking repository before push…"));
 
     runGit(m_current.cwd,
            {QStringLiteral("rev-parse"),
@@ -305,6 +307,8 @@ void GitActions::checkBranch() {
 
                if (m_current.kind == Kind::Commit) {
                    startCommit();
+               } else if (m_current.kind == Kind::Pull) {
+                   startPull();
                } else {
                    startPush();
                }
@@ -416,7 +420,24 @@ void GitActions::runGitCommit(const QString &message) {
            });
 }
 
-// ---- Push flow ----
+// ---- Pull / Push flow ----
+
+void GitActions::startPull() {
+    runGit(m_repoRoot,
+           {QStringLiteral("rev-parse"),
+            QStringLiteral("--abbrev-ref"),
+            QStringLiteral("--symbolic-full-name"),
+            QStringLiteral("@{u}")},
+           [this](const ProcessResult &res) {
+               if (res.ok && !res.stdoutText.trimmed().isEmpty()) {
+                   m_hasUpstream = true;
+                   checkTrackedChangesBeforePull();
+               } else {
+                   m_hasUpstream = false;
+                   resolveRemoteForUpstream();
+               }
+           });
+}
 
 void GitActions::startPush() {
     runGit(m_repoRoot,
@@ -458,7 +479,11 @@ void GitActions::resolveRemoteForUpstream() {
                               .arg(m_branch));
             return;
         }
-        runPush();
+        if (m_current.kind == Kind::Pull) {
+            checkTrackedChangesBeforePull();
+        } else {
+            runPush();
+        }
     });
 }
 
@@ -513,7 +538,9 @@ void GitActions::checkTrackedChangesBeforePull() {
                if (!res.stdoutText.trimmed().isEmpty()) {
                    finishCurrent(
                        false,
-                       QStringLiteral("Remote has newer commits and tracked files have uncommitted changes. Commit first."));
+                       m_current.kind == Kind::Pull
+                           ? QStringLiteral("Tracked files have uncommitted changes. Commit first.")
+                           : QStringLiteral("Remote has newer commits and tracked files have uncommitted changes. Commit first."));
                    return;
                }
                runPull();
@@ -536,7 +563,17 @@ void GitActions::runPull() {
     runGit(m_repoRoot, args, [this](const ProcessResult &res) {
         if (res.ok) {
             m_startedMerge = false;
-            runPush();
+            if (m_current.kind == Kind::Pull) {
+                const QString output = combineOutput(res.stderrText, res.stdoutText, res.errorString);
+                if (output.contains(QLatin1String("Already up to date"), Qt::CaseInsensitive)
+                    || output.contains(QLatin1String("Already up-to-date"), Qt::CaseInsensitive)) {
+                    finishCurrent(true, QStringLiteral("Already up to date."));
+                } else {
+                    finishCurrent(true, QStringLiteral("Pulled %1.").arg(m_branch));
+                }
+            } else {
+                runPush();
+            }
             return;
         }
         const QString pullError = combineOutput(res.stderrText, res.stdoutText, res.errorString);
@@ -637,7 +674,11 @@ void GitActions::commitResolvedMerge() {
                }
                m_startedMerge = false;
                m_conflictedFiles.clear();
-               runPush();
+               if (m_current.kind == Kind::Pull) {
+                   finishCurrent(true, QStringLiteral("Pulled %1 (resolved conflicts).").arg(m_branch));
+               } else {
+                   runPush();
+               }
            });
 }
 

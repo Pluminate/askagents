@@ -337,7 +337,7 @@ public:
 private:
     enum class State { Idle, Running, Asking };
     enum class Voice { Off, Recording, Transcribing, Correcting, Downloading };
-    enum class GitKind { Commit, Push };
+    enum class GitKind { Pull, Commit, Push };
 
     struct GitJob {
         GitKind kind = GitKind::Commit;
@@ -433,8 +433,15 @@ private:
         m_box.paneFooter = [this] {
             Term::Composer::PaneFooter f;
             if (!branch().isEmpty()) {
+                f.pull = [this] { triggerGitAction(GitKind::Pull); };
                 f.commit = [this] { triggerGitAction(GitKind::Commit); };
                 f.push = [this] { triggerGitAction(GitKind::Push); };
+                if (m_git && m_git->busy() && !m_gitJobs.isEmpty()) {
+                    const GitKind active = m_gitJobs.first().kind;
+                    f.pullRunning = (active == GitKind::Pull);
+                    f.commitRunning = (active == GitKind::Commit);
+                    f.pushRunning = (active == GitKind::Push);
+                }
             }
             return f;
         };
@@ -688,9 +695,12 @@ private:
         if (m_git->busy() && !m_gitJobs.isEmpty() && m_gitJobs.last() == job) return;
         m_gitJobs.append(job);
         if (m_gitProgress.isEmpty()) {
-            m_gitProgress = kind == GitKind::Commit ? QStringLiteral("Committing…") : QStringLiteral("Pushing…");
+            m_gitProgress = kind == GitKind::Pull     ? QStringLiteral("Pulling…")
+                : kind == GitKind::Commit             ? QStringLiteral("Committing…")
+                                                      : QStringLiteral("Pushing…");
         }
-        if (kind == GitKind::Commit) m_git->commit(cwd);
+        if (kind == GitKind::Pull) m_git->pull(cwd);
+        else if (kind == GitKind::Commit) m_git->commit(cwd);
         else m_git->push(cwd);
         if (composer) m_box.refresh();
     }
@@ -777,14 +787,20 @@ private:
             return QStringLiteral("  ") + text;
         }
         if (!m_heldGit.isEmpty()) {
-            bool hasCommit = false, hasPush = false;
+            bool hasPull = false, hasCommit = false, hasPush = false;
             for (const GitJob &job : m_heldGit) {
-                if (job.kind == GitKind::Commit) hasCommit = true;
+                if (job.kind == GitKind::Pull) hasPull = true;
+                else if (job.kind == GitKind::Commit) hasCommit = true;
                 else hasPush = true;
             }
-            const QString what = (hasCommit && hasPush) ? QStringLiteral("Commit and push")
-                : hasCommit                             ? QStringLiteral("Commit")
-                                                        : QStringLiteral("Push");
+            QStringList parts;
+            if (hasPull) parts << QStringLiteral("pull");
+            if (hasCommit) parts << QStringLiteral("commit");
+            if (hasPush) parts << QStringLiteral("push");
+            QString what = parts.size() == 1 ? parts[0]
+                : parts.size() == 2          ? parts[0] + QStringLiteral(" and ") + parts[1]
+                                             : QStringLiteral("pull, commit and push");
+            if (!what.isEmpty()) what[0] = what[0].toUpper();
             return QStringLiteral("  %1 waiting for the running agent…").arg(what);
         }
         if (m_gitResultAge.isValid() && m_gitResultAge.elapsed() < 5000 && !m_gitResult.isEmpty()) {

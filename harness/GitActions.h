@@ -29,6 +29,7 @@ public:
     GitActions(WriteMessage writeMessage, Resolve resolve, QObject *parent = nullptr);
     ~GitActions() override;
 
+    void pull(const QString &cwd);
     void commit(const QString &cwd);
     void push(const QString &cwd);
     bool busy() const;
@@ -39,7 +40,7 @@ signals:
     void finished(bool ok, const QString &summary);
 
 private:
-    enum class Kind { Commit, Push };
+    enum class Kind { Pull, Commit, Push };
 
     struct Job {
         Kind kind = Kind::Commit;
@@ -69,6 +70,7 @@ private:
     void runGitCommit(const QString &message);
 
     // Push + pull + conflict-resolution flow
+    void startPull();
     void startPush();
     void resolveRemoteForUpstream();
     void runPush();

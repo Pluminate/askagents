@@ -218,9 +218,10 @@ public:
         std::function<void()> openPluminate;
     };
     std::function<PaneHeader()> paneHeader;
-    // Buttons pinned to the bottom of the left pane; shown only when both are set.
+    // Buttons pinned to the bottom of the left pane; shown only when all are set.
     struct PaneFooter {
-        std::function<void()> commit, push;
+        std::function<void()> pull, commit, push;
+        bool pullRunning = false, commitRunning = false, pushRunning = false;
     };
     std::function<PaneFooter()> paneFooter;
     // Something to browse in the pane on the right: it unfolds to show body, or else a click runs act.
@@ -956,7 +957,7 @@ private:
         const bool hasHeader = paneHeader && high >= 6;
         const int top = hasHeader ? 2 : 0, searchY = top + 3, first = top + 6; // the search box is a row either side of searchY
         const PaneFooter foot = paneFooter ? paneFooter() : PaneFooter();
-        const bool hasFooter = foot.commit && foot.push && high - 2 >= first + 3; // not if too short to list above it
+        const bool hasFooter = foot.pull && foot.commit && foot.push && high - 2 >= first + 3; // not if too short to list above it
         const int listBottom = m_paneListBottom = hasFooter ? high - 2 : high;
         m_paneSearchRow = searchY;
         put(top, QStringLiteral(" Sessions"), "1", {});
@@ -1063,13 +1064,23 @@ private:
         }
         if (hasFooter) {
             rows[listBottom] = paint(QString(width, QChar(0x2500)), "2");
-            // Side by side, each taking the clicks on its half of the row.
-            const QString left = QStringLiteral(" Commit"), right = QStringLiteral("Push ");
-            const int gap = qMax(1, width - widthOf(left) - widthOf(right));
-            const QString both = fit(left + QString(gap, QLatin1Char(' ')) + right, width);
-            rows[listBottom + 1] = paint(both + QString(width - widthOf(both), QLatin1Char(' ')), "36");
-            m_paneHits << Frame::Hit{listBottom + 1, 0, width / 2, foot.commit}
-                       << Frame::Hit{listBottom + 1, width / 2, width, foot.push};
+            // Three buttons across the row: Pull on the left, Commit in the middle, Push on the right.
+            const QString spin = spinner();
+            const QString left = foot.pullRunning ? QStringLiteral(" ") + spin + QStringLiteral(" Pull") : QStringLiteral(" Pull");
+            const QString mid = foot.commitRunning ? spin + QStringLiteral(" Commit") : QStringLiteral("Commit");
+            const QString right = foot.pushRunning ? spin + QStringLiteral(" Push ") : QStringLiteral("Push ");
+            const int totalGap = qMax(2, width - widthOf(left) - widthOf(mid) - widthOf(right));
+            const int leftGap = totalGap / 2;
+            const int rightGap = totalGap - leftGap;
+            const QString allThree = fit(left + QString(leftGap, QLatin1Char(' ')) + mid
+                                             + QString(rightGap, QLatin1Char(' ')) + right,
+                                         width);
+            rows[listBottom + 1] = paint(allThree + QString(width - widthOf(allThree), QLatin1Char(' ')), "36");
+            const int split1 = qMin(width, widthOf(left) + leftGap / 2);
+            const int split2 = qMin(width, widthOf(left) + leftGap + widthOf(mid) + rightGap / 2);
+            m_paneHits << Frame::Hit{listBottom + 1, 0, split1, foot.pull}
+                       << Frame::Hit{listBottom + 1, split1, split2, foot.commit}
+                       << Frame::Hit{listBottom + 1, split2, width, foot.push};
         }
         if (hasHeader) {
             const int headY = 0, sepY = 1;
