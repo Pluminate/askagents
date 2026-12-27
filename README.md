@@ -141,6 +141,23 @@ Skills synced from claude.ai are found too, under their plain names (Claude Code
 Not covered: plugins synced from claude.ai, custom paths declared in a plugin's manifest, shell injection (`` !`command` ``), and the
 `allowed-tools`, `model` and `context` frontmatter.
 
+## Install on another Mac
+
+This needs a GitHub account with access to the `Pluminate` private repositories. Install
+[Homebrew](https://brew.sh), then:
+
+```sh
+brew install gh
+gh auth login -h github.com -p https -w
+gh auth setup-git
+brew tap pluminate/private
+brew trust pluminate/private
+brew install pluminate-ai
+```
+
+Homebrew builds it from source. Upgrade with `brew update && brew upgrade pluminate-ai`.
+The coding-agent CLIs it drives (claude, codex, agy, opencode) are installed and logged in separately.
+
 ## Build
 
 Needs CMake 3.21+, Ninja and Qt 6 (macOS or Linux).
