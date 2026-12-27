@@ -334,7 +334,7 @@ def tabs(work):
     os.makedirs(work + "/sessions")
     chat = Chat(work)
     chat.expect(r"● AGY")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯$")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯$")
     chat.send("hi\r")
     chat.expect(r"Run with AGY\?")
     chat.pump(0.8)
@@ -366,11 +366,11 @@ def tabs(work):
     click_word(chat, "+ new")
     chat.expect(r"next prompt starts a new session")
     chat.resize(100, 40)  # and it gets the pane when there is room
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯\n\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯\n\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
     click_pane(chat, "History")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯\n\n   \S[^\n]* ×\n\n ▾ History \(1\)\n   \S")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯\n\n   \S[^\n]* ×\n\n ▾ History \(1\)\n   \S")
     click_pane(chat, "History")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯\n\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯\n\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
     if "+ new" in chat.screen.text():
         fail("tabs next to the pane")
     chat.resize(70, 40)
@@ -1338,17 +1338,17 @@ def switching(work):
         json.dump(index, f)
     chat = Chat(work, cols=60, high=24)
     open_tabs(chat, [f"s-{n}" for n in range(30)])
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯\n\n   Number 15 +×\n(?:   Number \d+ +×\n){14}   \+15 more$")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯\n\n   Number 15 +×\n(?:   Number \d+ +×\n){14}   \+15 more$")
     click_pane(chat, "Search sessions")
     chat.send("Number 25")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Number 25 +× │\n ╰─+╯\n\n   Number 25 +×$")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Number 25 +× │\n ╰─+╯\n\n   Number 25 +×$")
     chat.send("\x1b")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯\n\n   Number 15 +×\n(?:   Number \d+ +×\n){14}   \+15 more$")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯\n\n   Number 15 +×\n(?:   Number \d+ +×\n){14}   \+15 more$")
     click_pane(chat, "Search sessions")
     chat.send("Number 25")
-    chat.expect_pane(r"│ > Number 25 +× │")
-    click_pane(chat, "> Number 25", on="×")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯\n\n   Number 15 +×\n(?:   Number \d+ +×\n){14}   \+15 more$")
+    chat.expect_pane(r"│ Number 25 +× │")
+    click_pane(chat, "│ Number 25", on="×")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯\n\n   Number 15 +×\n(?:   Number \d+ +×\n){14}   \+15 more$")
     click_pane(chat, "+15 more")
     chat.expect(r"Resume a session")
     click_pane(chat, "Number 16")  # closes the list
@@ -1900,7 +1900,7 @@ def buttons(work):
     script(work, "agy", BUTTON_AGY)
     chat = Chat(work)
     chat.expect(r"│ > Ask anything")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯$")  # not a repository: nothing below
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯$")  # not a repository: nothing below
     chat.leave()
 
     proj, remote, other = work + "/proj", work + "/remote.git", work + "/other"  # a remote on this disk, never a real one

@@ -962,21 +962,21 @@ private:
         m_paneSearchRow = searchY;
         put(top, QStringLiteral(" Sessions"), "1", {});
         put(top + 1, QStringLiteral(" + new"), "36", onNew);
-        // Framed like the input box: a column clear of the pane's edges, and the same prompt.
+        // Framed like the input box: a column clear of the pane's edges.
         if (searchY + 1 < listBottom && width >= 12) {
             const int inner = width - 6; // the margins, the frame and the space inside it
             const QString rule(width - 4, QChar(0x2500));
             rows[searchY - 1] = QLatin1Char(' ') + paint(QStringLiteral("╭") + rule + QStringLiteral("╮"), "2") + QLatin1Char(' ');
             rows[searchY + 1] = QLatin1Char(' ') + paint(QStringLiteral("╰") + rule + QStringLiteral("╯"), "2") + QLatin1Char(' ');
             const bool hasClear = !m_paneFilter.isEmpty();
-            const int room = inner - 2 - (hasClear ? 2 : 0); // after "> " and before " ×"
+            const int room = inner - (hasClear ? 2 : 0); // before " ×"
             const bool empty = m_paneFilter.isEmpty(); // the placeholder stays until something is typed, as in the input box
             const QString body = empty ? fit(QStringLiteral("Search sessions"), room) : fit(m_paneFilter, room, true);
-            rows[searchY] = paint(QStringLiteral(" │ "), "2") + paint(QStringLiteral("> "), "1;36")
+            rows[searchY] = paint(QStringLiteral(" │ "), "2")
                 + (empty ? paint(body, "2") : body) + QString(qMax(0, room - widthOf(body)), QLatin1Char(' '))
                 + (hasClear ? paint(QStringLiteral(" ×"), "2") : QString())
                 + paint(QStringLiteral(" │"), "2") + QLatin1Char(' ');
-            m_paneSearchCursor = QPoint(6 + (empty ? 0 : widthOf(body)), searchY + 1);
+            m_paneSearchCursor = QPoint(4 + (empty ? 0 : widthOf(body)), searchY + 1);
             if (hasClear) { // ahead of the box's own hits, which it sits inside
                 m_paneHits << Frame::Hit{searchY, width - 5, width - 2, [this] {
                     m_paneFilter.clear();
