@@ -23,7 +23,7 @@ QString formatTurnLine(const SessionTurn &t, int maxTextChars = 2500) {
 
     QString body = t.text.trimmed();
     if (body.size() > maxTextChars) {
-        body = body.left(maxTextChars) + QStringLiteral("\n… [truncated]");
+        body = QStringLiteral("[truncated] …\n") + body.right(maxTextChars);
     }
 
     QString out = QStringLiteral("### %1\n%2").arg(speaker, body);

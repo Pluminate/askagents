@@ -131,6 +131,8 @@ public:
     // turns and what is already typed. `done` gets what was heard when there is no model, or no usable answer.
     void correctTranscript(const QString &sessionId, const QString &heard, const QString &draft,
                            std::function<void(const QString &text)> done);
+    // Suggests a short follow-up prompt for the user based on the session's recent turns.
+    void suggestNextMessage(const QString &sessionId, std::function<void(const QString &suggestion)> done);
     // Queues changes to what is remembered, from the user's own messages, for them to accept.
     void suggestMemories(const QString &sessionId, const QString &projectPath, qint64 since,
                          std::function<void(int added, const QString &error)> done);

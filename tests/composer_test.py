@@ -16,6 +16,7 @@ echo '{"event":"init","conversation_id":"fake"}'
 case "$*" in
 models*) printf 'alpha-1\nbeta-2\n'; exit 0 ;;
 *'output ONLY the title'*) say "Explain The Whole Of The Project Structure" ;;
+*'Output ONLY the suggested message'*) say "Run the tests" ;;
 *'codebase scout'*) sleep 1; say "file.txt" ;;
 *SLOW*) say 'still thinking'; sleep 60 ;;
 *) sleep 1; say 'The answer has **two** par'; sleep 2; say 'ts.\n\nAll done.' ;;
@@ -1051,6 +1052,7 @@ echo '{"event":"init","conversation_id":"fake"}'
 case "$*" in
 models*) exit 0 ;;
 *'output ONLY the title'*) say "Fake Title" ;;
+*'Output ONLY the suggested message'*) say "Run the tests" ;;
 *'"remaining"'*) echo verify >> "$work/calls"; say "$(cat "$work/verify")" ;;
 *'"findings"'*) echo review >> "$work/calls"; printf '%s' "$*" > "$work/prompt.review"; sleep 1; say "$(cat "$work/review")" ;;
 *'commit the uncommitted'*) echo agy-commit >> "$work/calls"; git add -A; git commit -qm "By the other" ; say "Committed." ;;
@@ -1879,6 +1881,7 @@ echo '{"event":"init","conversation_id":"fake"}'
 case "$*" in
 models*) exit 0 ;;
 *'output ONLY the title'*) say "Fake Title" ;;
+*'Output ONLY the suggested message'*) say "Run the tests" ;;
 *'Write a git commit message for the diff below'*)
     echo message >> "$work/calls"
     say "By the button"

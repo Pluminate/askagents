@@ -160,6 +160,14 @@ void GitActions::push(const QString &cwd) { enqueue(Kind::Push, cwd); }
 
 bool GitActions::busy() const { return m_active || !m_queue.isEmpty() || m_aborting; }
 
+void GitActions::setCanModifyTree(std::function<bool(const QString &cwd)> canModifyTree) {
+    m_canModifyTree = std::move(canModifyTree);
+}
+
+bool GitActions::modifiesTree() const {
+    return (m_active || m_aborting) && (m_current.kind == Kind::Pull || m_pullFallback);
+}
+
 void GitActions::cancel() {
     m_queue.clear();
     if (!m_active && !m_aborting) return;
@@ -520,7 +528,13 @@ void GitActions::runPush() {
             return;
         }
 
+        if (m_canModifyTree && !m_canModifyTree(m_current.cwd)) {
+            finishCurrent(false, QStringLiteral("Remote has newer commits; push again when the agent finishes."));
+            return;
+        }
+
         ++m_pullRetries;
+        m_pullFallback = true; // before the async status check, so nothing starts in between
         checkTrackedChangesBeforePull();
     });
 }
@@ -783,6 +797,7 @@ void GitActions::resetCurrentState() {
     m_active = false;
     m_startedMerge = false;
     m_aborting = false;
+    m_pullFallback = false;
     m_current = {};
     m_gitDir.clear();
     m_repoRoot.clear();

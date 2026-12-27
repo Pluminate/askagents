@@ -1127,6 +1127,65 @@ void HarnessOrchestrator::correctTranscript(const QString &sessionId, const QStr
         }, http);
 }
 
+void HarnessOrchestrator::suggestNextMessage(const QString &sessionId,
+                                             std::function<void(const QString &suggestion)> done) {
+    if (!done) return;
+    const HarnessSession *s = sessionId.isEmpty() ? nullptr : session(sessionId);
+    if (!s || s->turns.isEmpty()) return done(QString());
+
+    QString context;
+    for (qsizetype i = qMax<qsizetype>(0, s->turns.size() - 6); i < s->turns.size(); ++i) {
+        const QString &role = s->turns[i].role;
+        const QString snippet = s->turns[i].text.trimmed();
+        if (snippet.isEmpty()) continue;
+        // Keep more of the most recent assistant message, less of older turns.
+        const int limit = (i == s->turns.size() - 1) ? 1600 : 500;
+        context += role + QStringLiteral(": ") + snippet.left(limit) + QLatin1Char('\n');
+    }
+    if (context.trimmed().isEmpty()) return done(QString());
+
+    const QString prompt = QStringLiteral(
+        "Based on the recent conversation between a developer and a coding assistant below, suggest one short, "
+        "natural next message the developer would likely type next (e.g. a concrete follow-up action, test, "
+        "commit, or clarifying answer if the assistant asked a question).\n"
+        "Rules:\n"
+        "- Output ONLY the suggested message text, as a single concise line (under 100 characters).\n"
+        "- No quotes, no markdown, no bullet points, no preamble, no explanation.\n"
+        "- Write from the developer's perspective (imperative or short question).\n"
+        "- If there is no clear next step, output nothing.\n\n"
+        "<conversation>\n%1</conversation>")
+        .arg(context);
+
+    const QString cwd = s->effectiveCwd();
+    auto *http = new FastHttpClient(this);
+    QPointer<FastHttpClient> httpGuard(http);
+    auto called = std::make_shared<bool>(false);
+    auto donePtr = std::make_shared<std::function<void(const QString &)>>(std::move(done));
+    runCheapSummarization(cwd, prompt,
+        [httpGuard, called, donePtr](const QString &reply, std::optional<CliAgent>) {
+            if (*called) return;
+            *called = true;
+            if (httpGuard) httpGuard->deleteLater();
+            QString text = reply.trimmed();
+            // Take only the first non-empty line.
+            for (const QString &line : text.split(QLatin1Char('\n'))) {
+                const QString t = line.trimmed();
+                if (!t.isEmpty()) {
+                    text = t;
+                    break;
+                }
+            }
+            if ((text.startsWith(QLatin1Char('"')) && text.endsWith(QLatin1Char('"')))
+                || (text.startsWith(QLatin1Char('\'')) && text.endsWith(QLatin1Char('\'')))) {
+                text = text.mid(1, text.size() - 2).trimmed();
+            }
+            if (text.size() > 140) text.clear();
+            if (const auto cb = std::exchange(*donePtr, nullptr)) {
+                cb(text);
+            }
+        }, http);
+}
+
 void HarnessOrchestrator::writeCommitMessage(const QString &cwd,
                                              const QString &diff,
                                              const QString &recentSubjects,

@@ -464,9 +464,17 @@ private:
             if (const QString git = gitNotice(); !git.isEmpty()) return git;
             return voiceNotice(); // the box redraws on its own timer, with or without a run
         };
+        m_box.suggestion = [this] { return m_suggestions.value(m_sid); };
         m_box.footer = [this] {
             const int room = Term::Composer::columns() - 3;
-            for (const QString &keys : {QStringLiteral("  ·  / commands · Ctrl-O options"), QStringLiteral(" · / commands")}) {
+            const bool hasSug = !m_suggestions.value(m_sid).isEmpty() && m_box.empty() && m_state == State::Idle;
+            const QStringList hints = hasSug
+                ? QStringList{QStringLiteral("  ·  Tab to accept · / commands · Ctrl-O options"),
+                              QStringLiteral(" · Tab to accept · / commands"),
+                              QStringLiteral(" · Tab to accept")}
+                : QStringList{QStringLiteral("  ·  / commands · Ctrl-O options"),
+                              QStringLiteral(" · / commands")};
+            for (const QString &keys : hints) {
                 if (Term::widthOf(setup() + keys) <= room) return setup() + keys;
             }
             return setup();
@@ -631,12 +639,13 @@ private:
         return false;
     }
 
+    // Only work that changes the working tree blocks an agent: a Pull, even a queued one, or a Push that is pulling.
     bool gitBusyFor(const QString &folder) const {
         if (!m_git || !m_git->busy()) return false;
         for (const GitJob &job : m_gitJobs) {
-            if (job.cwd == folder) return true;
+            if (job.kind == GitKind::Pull && job.cwd == folder) return true;
         }
-        return false;
+        return !m_gitJobs.isEmpty() && m_gitJobs.first().cwd == folder && m_git->modifiesTree();
     }
 
     bool hasHeldGitFor(const QString &folder) const {
@@ -663,6 +672,7 @@ private:
                 m_orch->resolveConflicts(cwd, files, std::move(done));
             },
             this);
+        m_git->setCanModifyTree([this](const QString &cwd) { return !agentWorkingIn(cwd); });
         connect(m_git.get(), &GitActions::progress, this, [this](const QString &text) {
             m_gitProgress = oneLine(text);
             if (composer) m_box.refresh();
@@ -675,7 +685,7 @@ private:
     void triggerGitAction(GitKind kind) {
         if (!m_git || m_quitting) return;
         const QString cwd = activeCwd();
-        if (agentWorkingIn(cwd)) {
+        if (kind == GitKind::Pull && agentWorkingIn(cwd)) {
             for (qsizetype i = m_heldGit.size(); i-- > 0;) {
                 if (m_heldGit[i].cwd == cwd) {
                     if (m_heldGit[i].kind == kind) return;
@@ -786,23 +796,7 @@ private:
             const QString text = m_gitProgress.isEmpty() ? QStringLiteral("Working with git…") : m_gitProgress;
             return QStringLiteral("  ") + text;
         }
-        if (!m_heldGit.isEmpty()) {
-            bool hasPull = false, hasCommit = false, hasPush = false;
-            for (const GitJob &job : m_heldGit) {
-                if (job.kind == GitKind::Pull) hasPull = true;
-                else if (job.kind == GitKind::Commit) hasCommit = true;
-                else hasPush = true;
-            }
-            QStringList parts;
-            if (hasPull) parts << QStringLiteral("pull");
-            if (hasCommit) parts << QStringLiteral("commit");
-            if (hasPush) parts << QStringLiteral("push");
-            QString what = parts.size() == 1 ? parts[0]
-                : parts.size() == 2          ? parts[0] + QStringLiteral(" and ") + parts[1]
-                                             : QStringLiteral("pull, commit and push");
-            if (!what.isEmpty()) what[0] = what[0].toUpper();
-            return QStringLiteral("  %1 waiting for the running agent…").arg(what);
-        }
+        if (!m_heldGit.isEmpty()) return QStringLiteral("  Pull waiting for the running agent…");
         if (m_gitResultAge.isValid() && m_gitResultAge.elapsed() < 5000 && !m_gitResult.isEmpty()) {
             return QStringLiteral("  %1 %2").arg(m_gitResultOk ? QStringLiteral("✓") : QStringLiteral("✗"), m_gitResult);
         }
@@ -2061,6 +2055,8 @@ private:
     }
 
     bool send(const QString &id, const QString &prompt) {
+        m_suggestions.remove(id);
+        ++m_suggestionGen[id];
         const QStringList attached = std::exchange(m_attached, {});
         QStringList files = attached;
         const std::optional<QString> skill = skillPrompt(prompt);
@@ -2988,7 +2984,22 @@ private:
         } else if (!m_declined) {
             conclude(outcome(state, m_findings, m_unverified, m_turn.elapsed(), m_tally, s));
         }
+        if (m_req.chat && !m_req.json && composer && state == SessionRunState::Completed && m_queue.isEmpty()) {
+            requestSuggestion(m_sid);
+        }
         finishTurn(code);
+    }
+
+    void requestSuggestion(const QString &id) {
+        if (!m_orch || id.isEmpty()) return;
+        const quint64 gen = ++m_suggestionGen[id];
+        m_suggestions.remove(id);
+        m_orch->suggestNextMessage(id, [this, id, gen](const QString &suggestion) {
+            if (m_quitting || m_suggestionGen.value(id) != gen) return;
+            if (suggestion.isEmpty()) return;
+            m_suggestions.insert(id, suggestion);
+            if (composer && id == m_sid) m_box.refresh();
+        });
     }
 
     static Tally tallyFrom(const HarnessSession *s) {
@@ -3365,6 +3376,8 @@ private:
     QMap<QString, bool> m_options; // chosen before the session exists
     QMap<QString, Parked> m_parked; // by session id
     QMap<QString, Later> m_later;   // by session id
+    QMap<QString, QString> m_suggestions; // next-message ghost text, by session id
+    QMap<QString, quint64> m_suggestionGen; // invalidates in-flight suggestion requests
     std::optional<QString> m_budget; // chosen since the settings were last read
     QMap<QString, Term::Composer::Page> m_pages; // what other tabs had on screen, by session id
     QElapsedTimer m_scroll;             // moves the long tab titles

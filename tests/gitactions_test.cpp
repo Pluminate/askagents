@@ -439,8 +439,11 @@ private slots:
         QVERIFY(QTest::qWaitFor([&] { return static_cast<bool>(savedDone); }, 15000));
         QVERIFY(QFileInfo::exists(QDir(fx.localDir).filePath(QStringLiteral(".git/MERGE_HEAD"))));
 
+        QVERIFY(actions.modifiesTree());
         actions.cancel();
+        QVERIFY(actions.modifiesTree()); // the merge is still being aborted
         QVERIFY(finished.wait(15000));
+        QVERIFY(!actions.modifiesTree());
         QCOMPARE(finished.count(), 1);
         QCOMPARE(finished.at(0).at(0).toBool(), false);
         QVERIFY(!QFileInfo::exists(QDir(fx.localDir).filePath(QStringLiteral(".git/MERGE_HEAD"))));
@@ -561,6 +564,139 @@ private slots:
         const CmdResult remoteContent = runGitSync(fx.bareDir, {QStringLiteral("show"), QStringLiteral("main:queued.txt")});
         QVERIFY(remoteContent.ok);
         QCOMPARE(remoteContent.out, QStringLiteral("hello\n"));
+    }
+
+    void rejectedPushLeavesTreeAloneWhenNotAllowedToModifyIt() {
+        RepoFixture fx;
+        QVERIFY(fx.init());
+        QVERIFY(fx.initPeer());
+
+        QVERIFY(writeText(QDir(fx.peerDir).filePath(QStringLiteral("remote.txt")), QStringLiteral("from peer\n")));
+        QVERIFY(runGitSync(fx.peerDir, {QStringLiteral("add"), QStringLiteral("-A")}).ok);
+        QVERIFY(runGitSync(fx.peerDir, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("Peer commit")}).ok);
+        QVERIFY(runGitSync(fx.peerDir, {QStringLiteral("push")}).ok);
+
+        QVERIFY(writeText(QDir(fx.localDir).filePath(QStringLiteral("local.txt")), QStringLiteral("from local\n")));
+        QVERIFY(runGitSync(fx.localDir, {QStringLiteral("add"), QStringLiteral("-A")}).ok);
+        QVERIFY(runGitSync(fx.localDir, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("Local commit")}).ok);
+        // An edit in flight, as an agent would leave it.
+        QVERIFY(writeText(QDir(fx.localDir).filePath(QStringLiteral("README.md")), QStringLiteral("half-finished edit\n")));
+
+        // Pushed from a subfolder: the predicate gets that folder, not the repository root.
+        const QString subDir = QDir(fx.localDir).filePath(QStringLiteral("sub"));
+        QVERIFY(QDir().mkpath(subDir));
+
+        const QStringList headArgs{QStringLiteral("rev-parse"), QStringLiteral("HEAD")};
+        const QStringList statusArgs{QStringLiteral("status"), QStringLiteral("--porcelain")};
+        const QString headBefore = runGitSync(fx.localDir, headArgs).out;
+        const QString statusBefore = runGitSync(fx.localDir, statusArgs).out;
+        const QString remoteBefore = runGitSync(fx.bareDir, {QStringLiteral("rev-parse"), QStringLiteral("refs/heads/main")}).out;
+
+        QStringList asked;
+        GitActions actions(nullptr, nullptr);
+        actions.setCanModifyTree([&](const QString &cwd) {
+            asked << cwd;
+            return false;
+        });
+        QSignalSpy finished(&actions, &GitActions::finished);
+        actions.push(subDir);
+        QVERIFY(finished.wait(15000));
+
+        QCOMPARE(finished.count(), 1);
+        QCOMPARE(finished.at(0).at(0).toBool(), false);
+        QCOMPARE(finished.at(0).at(1).toString(),
+                 QStringLiteral("Remote has newer commits; push again when the agent finishes."));
+        QCOMPARE(asked, QStringList{QDir::cleanPath(subDir)});
+        QVERIFY(!actions.modifiesTree());
+        QCOMPARE(runGitSync(fx.localDir, headArgs).out, headBefore);
+        QCOMPARE(runGitSync(fx.localDir, statusArgs).out, statusBefore);
+        QCOMPARE(readText(QDir(fx.localDir).filePath(QStringLiteral("README.md"))), QStringLiteral("half-finished edit\n"));
+        QVERIFY(!QFileInfo::exists(QDir(fx.localDir).filePath(QStringLiteral("remote.txt"))));
+        QCOMPARE(runGitSync(fx.bareDir, {QStringLiteral("rev-parse"), QStringLiteral("refs/heads/main")}).out, remoteBefore);
+    }
+
+    void rejectedPushPullsWhenAllowedAndReportsModifyingTree() {
+        RepoFixture fx;
+        QVERIFY(fx.init());
+        QVERIFY(fx.initPeer());
+
+        QVERIFY(writeText(QDir(fx.peerDir).filePath(QStringLiteral("README.md")), QStringLiteral("remote version\n")));
+        QVERIFY(runGitSync(fx.peerDir, {QStringLiteral("add"), QStringLiteral("-A")}).ok);
+        QVERIFY(runGitSync(fx.peerDir, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("Remote edit")}).ok);
+        QVERIFY(runGitSync(fx.peerDir, {QStringLiteral("push")}).ok);
+
+        QVERIFY(writeText(QDir(fx.localDir).filePath(QStringLiteral("README.md")), QStringLiteral("local version\n")));
+        QVERIFY(runGitSync(fx.localDir, {QStringLiteral("add"), QStringLiteral("-A")}).ok);
+        QVERIFY(runGitSync(fx.localDir, {QStringLiteral("commit"), QStringLiteral("-m"), QStringLiteral("Local edit")}).ok);
+
+        GitActions *self = nullptr;
+        bool whileResolving = false;
+        GitActions actions(
+            nullptr,
+            [&](const QString &cwd, const QStringList &, std::function<void(bool, const QString &)> done) {
+                whileResolving = self->modifiesTree();
+                QVERIFY(writeText(QDir(cwd).filePath(QStringLiteral("README.md")), QStringLiteral("merged version\n")));
+                done(true, QString());
+            });
+        self = &actions;
+
+        int asked = 0;
+        actions.setCanModifyTree([&](const QString &) {
+            ++asked;
+            return true;
+        });
+        bool whilePulling = false;
+        connect(&actions, &GitActions::progress, this, [&](const QString &text) {
+            if (text.startsWith(QStringLiteral("Pulling remote changes"))) whilePulling = actions.modifiesTree();
+        });
+
+        QSignalSpy finished(&actions, &GitActions::finished);
+        actions.push(fx.localDir);
+        QVERIFY(!actions.modifiesTree()); // a plain push until it is rejected
+        QVERIFY(finished.wait(15000));
+
+        QVERIFY2(finished.at(0).at(0).toBool(), qPrintable(finished.at(0).at(1).toString()));
+        QCOMPARE(asked, 1);
+        QVERIFY(whilePulling);
+        QVERIFY(whileResolving);
+        QVERIFY(!actions.modifiesTree());
+        const CmdResult remoteContent = runGitSync(fx.bareDir, {QStringLiteral("show"), QStringLiteral("main:README.md")});
+        QCOMPARE(remoteContent.out, QStringLiteral("merged version\n"));
+    }
+
+    void modifiesTreeOnlyForPullNotForCommitOrPlainPush() {
+        RepoFixture fx;
+        QVERIFY(fx.init());
+        QVERIFY(writeText(QDir(fx.localDir).filePath(QStringLiteral("plain.txt")), QStringLiteral("plain\n")));
+
+        GitActions actions(
+            [](const QString &, const QString &, const QString &, std::function<void(const QString &)> done) {
+                done(QStringLiteral("Add plain file"));
+            },
+            nullptr);
+        int seen = 0;
+        bool modified = false;
+        connect(&actions, &GitActions::progress, this, [&] {
+            ++seen;
+            modified = modified || actions.modifiesTree();
+        });
+        QSignalSpy finished(&actions, &GitActions::finished);
+
+        actions.commit(fx.localDir);
+        QVERIFY(!actions.modifiesTree());
+        QVERIFY(finished.wait(15000));
+        actions.push(fx.localDir);
+        QVERIFY(!actions.modifiesTree());
+        QVERIFY(finished.wait(15000));
+        QVERIFY(finished.at(0).at(0).toBool());
+        QVERIFY(finished.at(1).at(0).toBool());
+        QVERIFY(seen > 0);
+        QVERIFY(!modified);
+
+        actions.pull(fx.localDir);
+        QVERIFY(actions.modifiesTree());
+        QVERIFY(finished.wait(15000));
+        QVERIFY(!actions.modifiesTree());
     }
 
     void remoteHookRejectionIsReportedWithoutPulling() {

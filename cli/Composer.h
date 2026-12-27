@@ -182,6 +182,7 @@ public:
     std::function<void(const QString &)> onCopy; // the selected text, when asked to
     std::function<QString()> footer;
     std::function<QString()> notice;       // takes the footer's place for a moment
+    std::function<QString()> suggestion;   // ghost text shown when the box is empty and idle; Tab or → accepts
     std::function<QList<Button>()> status; // the facts under the box, the most telling first
     std::function<QString(const QString &)> onPaste; // what to insert for a paste
     std::function<void()> onPasteImage;    // Ctrl-V, or a paste with no text in it
@@ -1225,9 +1226,11 @@ private:
         } else if (m_text.isEmpty()) {
             frame.cursorRow = frame.rows.size();
             frame.cursorColumn = 4;
-            boxed(QStringLiteral("> "), "1;36",
-                  fit(busy && busy() ? QStringLiteral("Type to queue a message, or / for commands") : QStringLiteral("Ask anything, or / for commands"), inner - 2),
-                  "2");
+            const QString sug = activeSuggestion();
+            const QString placeholder = !sug.isEmpty() ? sug
+                : (busy && busy() ? QStringLiteral("Type to queue a message, or / for commands")
+                                  : QStringLiteral("Ask anything, or / for commands"));
+            boxed(QStringLiteral("> "), "1;36", fit(placeholder, inner - 2), "2");
         } else {
             int cursorLine = 0, cursorCell = 0;
             const QStringList lines = wrap(inner - 2, &cursorLine, &cursorCell);
@@ -1755,7 +1758,9 @@ private:
             if (!matches.isEmpty()) m_selected = qMin<int>(matches.size() - 1, m_selected + 1);
             else if (!moveLine(1)) recall(1);
         } else if (code == "C") {
-            if (m_chunkSize <= 3 && commandHeld()) lineEnd();
+            if (m_text.isEmpty()) {
+                if (const QString sug = activeSuggestion(); !sug.isEmpty()) setDraft(sug);
+            } else if (m_chunkSize <= 3 && commandHeld()) lineEnd();
             else m_cursor = qMin<qsizetype>(m_text.size(), m_cursor + 1);
         } else if (code == "D") {
             if (m_chunkSize <= 3 && commandHeld()) lineStart();
@@ -1951,7 +1956,16 @@ private:
         edited();
     }
 
+    QString activeSuggestion() const {
+        if (!m_text.isEmpty() || (busy && busy()) || !suggestion) return {};
+        return sanitized(suggestion()).simplified();
+    }
+
     void complete() {
+        if (m_text.isEmpty()) {
+            if (const QString sug = activeSuggestion(); !sug.isEmpty()) setDraft(sug);
+            return;
+        }
         const QList<Command> matches = menu();
         if (matches.isEmpty()) return;
         const Command &chosen = matches[qBound(0, m_selected, matches.size() - 1)];

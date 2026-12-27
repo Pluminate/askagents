@@ -29,10 +29,17 @@ public:
     GitActions(WriteMessage writeMessage, Resolve resolve, QObject *parent = nullptr);
     ~GitActions() override;
 
+    // Asked, with the folder the job was requested for, before a rejected push
+    // pulls. Returning false fails the push instead. Unset means always allowed.
+    void setCanModifyTree(std::function<bool(const QString &cwd)> canModifyTree);
+
     void pull(const QString &cwd);
     void commit(const QString &cwd);
     void push(const QString &cwd);
     bool busy() const;
+    // True while the active job may rewrite the working tree: any Pull, or a
+    // Push once it has fallen back to pulling. Queued jobs do not count.
+    bool modifiesTree() const;
     void cancel();
 
 signals:
@@ -92,10 +99,12 @@ private:
 
     WriteMessage m_writeMessage;
     Resolve m_resolve;
+    std::function<bool(const QString &cwd)> m_canModifyTree;
 
     bool m_active = false;
     bool m_startedMerge = false;
     bool m_aborting = false;
+    bool m_pullFallback = false;
     quint64 m_generation = 0;
 
     Job m_current;
