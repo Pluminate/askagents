@@ -1895,8 +1895,8 @@ echo '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":10,
 
 
 def buttons(work):
-    """Commit and Push sit at the bottom of the pane in a git repository and run in the background."""
-    footer = r"\n─+\n Commit +Push$"
+    """Pull, Commit, and Push sit at the bottom of the pane in a git repository and run in the background."""
+    footer = r"\n─+\n Pull +Commit +Push$"
     script(work, "agy", BUTTON_AGY)
     chat = Chat(work)
     chat.expect(r"│ > Ask anything")
