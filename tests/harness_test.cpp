@@ -1121,7 +1121,7 @@ private slots:
             SessionTurn a;
             a.role = QStringLiteral("assistant");
             a.provider = CliAgent::Agy;
-            a.text = QStringLiteral("Answer %1 ").arg(i) + QString(3000, QLatin1Char('a'));
+            a.text = QString(3000, QLatin1Char('a')) + QStringLiteral(" Answer %1").arg(i);
             a.filesTouched = {QStringLiteral("src/file%1.cpp").arg(i)};
             s.turns.append(a);
         }

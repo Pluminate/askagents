@@ -1311,11 +1311,11 @@ def scrolling(work):
     chat.send("/usage\r")
     chat.expect(r"This session\n(?:[^\n]*\n)*  agent AGY")
     chat.resize(80, 12)
-    chat.expect(r"│ > Ask")
+    chat.expect(r"│ > (Ask|Run the tests)")  # the hint, or the suggested next message
     chat.resize(80, 5)
     chat.pump(0.5)
     chat.resize(80, 24)
-    chat.expect(r"│ > Ask")
+    chat.expect(r"│ > (Ask|Run the tests)")  # the hint, or the suggested next message
     chat.leave()
     shown = chat.screen.text()  # the way out leaves the conversation behind, and nothing else
     if chat.screen.normal is not None or "> tell me" not in shown or shown.count("line 60 of the long answer") != 2 or "╭" in shown or "Sessions" in shown:
@@ -1832,6 +1832,55 @@ def skills(work):
     titles = [s["title"] for s in saved if isinstance(s, dict) and s.get("timeline")]
     if titles != ["/greet Ada"]:  # short enough to stand as it is, so no agent is asked
         fail(f"the session is titled {titles}")
+    skill_menu(work)
+
+
+def skill_menu(work):
+    """The / menu stays short: a few rows in two columns, a count of the rest, and only the first of a description."""
+    def skill(name, description, hint=""):
+        os.makedirs(f"{work}/proj/.claude/skills/{name}", exist_ok=True)
+        with open(f"{work}/proj/.claude/skills/{name}/SKILL.md", "w") as f:
+            f.write(f"---\nname: {name}\ndescription: {description}\n" + (f"argument-hint: {hint}\n" if hint else "") + "---\nGo.\n")
+
+    long, hint = "zz-00-a-name-far-too-long-for-its-column", "[branch-or-pull-request-number] [path ...]"
+    skill(long, "Goes through every single file of the project and then reports at length on all of it. "
+                "Numbat is in the second sentence.", hint)
+    skill("zz-01", "Tidies the files. Quokka is in the second sentence.", hint)
+    for n in range(2, 10):
+        skill(f"zz-{n:02}", f"Plain skill {n}")
+
+    def rows(shown):  # the menu's commands, under the box
+        return [row for row in re.split(r"╰─+╯\n", shown)[-1].split("\n") if re.match(r"(❯ |  )/", row)]
+
+    chat = Chat(work, cols=80, high=60)
+    chat.expect(r"● AGY")
+    chat.send("/")
+    shown = chat.expect(r"❯ /resume(?s:.*)\n  1 of \d+$")
+    if len(rows(shown)) != 8 or int(shown.rsplit(" ", 1)[1]) <= 8:
+        fail(f"the menu is not cut to 8 rows of more:\n{shown}")
+
+    chat.send("zz")
+    shown = chat.expect(r"\n  1 of 10$")
+    listed = rows(shown)
+    if len(listed) != 8 or "Numbat" in shown or "Quokka" in shown:
+        fail(f"not 8 rows with the first sentence of each:\n{shown}")
+    for row in listed:  # two cells of marker, 23 of usage, a space, then the help
+        if len(row) <= 26 or row[25] != " " or row[26] == " ":
+            fail(f"no space between the usage and the help, or the help is out of line: {row!r}\n{shown}")
+    if listed[0][24] != "…" or not listed[0].endswith("…"):
+        fail(f"the long name and help do not end in …:\n{shown}")
+    if listed[1][2:].split(None, 1) != ["/zz-01", "Tidies the files."]:  # the hint does not fit, so it goes
+        fail(f"the long hint or the second sentence is shown:\n{shown}")
+
+    chat.send("\x1b[B" * 8)
+    shown = chat.expect(r"❯ /zz-08 (?s:.*)\n  9 of 10$")
+    listed = rows(shown)
+    if len(listed) != 8 or long[:8] in "".join(listed) or not listed[-1].startswith("❯ /zz-08 "):
+        fail(f"the menu did not scroll to the ninth:\n{shown}")
+    chat.send("\x1b[B")
+    chat.expect(r"❯ /zz-09 (?s:.*)\n  10 of 10$")
+    chat.send("\x15")
+    chat.leave()
 
 
 def history(work):

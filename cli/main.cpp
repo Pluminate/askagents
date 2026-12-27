@@ -610,6 +610,24 @@ private:
         return parts.join(QStringLiteral(" · "));
     }
 
+    // Short display form of a skill description for menus: one line, first sentence, at most ~60 characters.
+    // Display only; the full text still goes to the agents.
+    static QString skillSummary(const QString &description) {
+        static constexpr int cap = 60;
+        QString text = Term::sanitized(description).simplified();
+        for (int i = 0; i + 1 < text.size(); ++i) {
+            if (text.at(i) == QLatin1Char('.') && text.at(i + 1) == QLatin1Char(' ')) {
+                text = text.left(i + 1);
+                break;
+            }
+        }
+        if (text.size() <= cap) return text;
+        int cut = cap - 1; // room for the ellipsis
+        const int space = text.lastIndexOf(QLatin1Char(' '), cut);
+        if (space > cap / 2) cut = space; // prefer a word boundary when it is not too early
+        return text.left(cut).trimmed() + QChar(0x2026);
+    }
+
     QString sessionFolder(const QString &id) const {
         if (m_orch && !id.isEmpty()) {
             if (const HarnessSession *s = m_orch->session(id)) {
@@ -1780,7 +1798,7 @@ private:
             m_box.commands << Term::Command{
                 skill.name,
                 skill.argumentHint,
-                skill.description.isEmpty() ? QStringLiteral("Claude skill (%1)").arg(skill.scope) : skill.description
+                skill.description.isEmpty() ? QStringLiteral("Claude skill (%1)").arg(skill.scope) : skillSummary(skill.description)
             };
         }
     }
@@ -1840,7 +1858,7 @@ private:
             for (const ClaudeSkill &s : skills) {
                 if (!s.userInvocable) continue;
                 const QString hint = QStringLiteral("[%1]%2")
-                    .arg(s.scope, s.description.isEmpty() ? QString() : QStringLiteral(" ") + s.description);
+                    .arg(s.scope, s.description.isEmpty() ? QString() : QStringLiteral(" ") + skillSummary(s.description));
                 choices << Term::Choice{QStringLiteral("/") + s.name, hint, [this, s] {
                     if (m_state == State::Idle && !gitBlocking(activeCwd())) echo(QStringLiteral("/") + s.name); // a queued one is echoed in its turn
                     runSkill(s, QString());
@@ -1854,7 +1872,7 @@ private:
         for (const ClaudeSkill &s : skills) {
             const QString tag = QStringLiteral("[%1]").arg(s.scope);
             err(QStringLiteral("  ") + Term::paint((QStringLiteral("/") + s.name).leftJustified(24) + QLatin1Char(' '), "36")
-                + Term::paint(tag.leftJustified(10), "2") + s.description);
+                + Term::paint(tag.leftJustified(10), "2") + skillSummary(s.description));
         }
         return false;
     }

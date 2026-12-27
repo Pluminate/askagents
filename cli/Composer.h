@@ -87,6 +87,12 @@ inline int widthOf(const QString &text) {
     return width;
 }
 
+// The start of a plain text, with … where it was cut.
+inline QString elided(const QString &text, int width) {
+    if (width <= 0) return {};
+    return widthOf(text) <= width ? text : fit(text, width - 1) + QChar(0x2026);
+}
+
 // Breaks lines between words, where a terminal would cut through them. What follows a bullet or an
 // indent lines up with it. Code, which starts with a bar, is left to the terminal.
 inline QString wrapped(const QString &text, int width) {
@@ -1286,15 +1292,25 @@ private:
         }
 
         const QList<Command> matches = m_question.isEmpty() ? menu() : QList<Command>();
-        const int listed = qMin<int>(matches.size(), qMax(3, size().ws_row - 4 - int(frame.rows.size())));
-        const int from = qMax(0, m_selected - listed + 1);
-        for (int i = from; i < from + listed && i < matches.size(); ++i) {
-            const QString usage = QStringLiteral("/%1 %2").arg(matches[i].name, matches[i].args);
-            plain((i == m_selected ? QStringLiteral("❯ ") : QStringLiteral("  ")) + usage.leftJustified(24)
-                      + matches[i].help,
-                  i == m_selected ? "36" : "2");
-        }
-        if (matches.isEmpty()) {
+        if (!matches.isEmpty()) {
+            // A few rows, and a count of the rest, which takes one of the rows there is room for.
+            const int height = qMax(3, size().ws_row - 4 - int(frame.rows.size()));
+            int listed = qMin<int>(matches.size(), qMin(8, height));
+            const bool more = matches.size() > listed;
+            if (more) listed = qMin(listed, height - 1);
+            const int selected = qBound(0, m_selected, int(matches.size()) - 1);
+            const int from = qMax(0, selected - listed + 1);
+            for (int i = from; i < from + listed; ++i) {
+                QString usage = QLatin1Char('/') + matches[i].name;
+                const QString args = sanitized(matches[i].args).simplified();
+                if (!args.isEmpty() && widthOf(usage) + 1 + widthOf(args) <= 23) usage += QLatin1Char(' ') + args;
+                usage = elided(usage, 23);
+                plain((i == selected ? QStringLiteral("❯ ") : QStringLiteral("  ")) + usage
+                          + QString(24 - widthOf(usage), QLatin1Char(' ')) + elided(matches[i].help, width - 26),
+                      i == selected ? "36" : "2");
+            }
+            if (more) plain(QStringLiteral("  %1 of %2").arg(selected + 1).arg(matches.size()), "2");
+        } else {
             if (const QString said = notice ? notice() : QString(); !said.isEmpty()) {
                 plain(said, "2");
             } else if (m_kept.some) {
