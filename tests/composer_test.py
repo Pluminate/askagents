@@ -34,9 +34,10 @@ class Screen:
     def __init__(self, cols, high):
         self.cols, self.high, self.r, self.c, self.reverse = cols, high, 0, 0, False
         self.rows, self.normal, self.rest = [[] for _ in range(high)], None, ""
+        self.stale = False  # resized, and not yet drawn anew
 
     def resize(self, cols, high):
-        self.cols, self.high = cols, high
+        self.cols, self.high, self.stale = cols, high, True
         self.rows = (self.rows + [[] for _ in range(high)])[:high]
 
     def feed(self, text):
@@ -45,6 +46,9 @@ class Screen:
         self.rest, text = (cut.group(), text[:cut.start()]) if cut else ("", text)
         text = re.sub(r"\x1b\][^\x07]*\x07", "", text)
         for token in re.findall(r"\x1b\[[0-9;?>]*[A-Za-z]|\r|\n|[^\x1b\r\n\x07]", text):
+            # Resized and not yet drawn anew: what was drawn for the size before is overwritten anyway.
+            if self.stale and self.normal is not None and not token.endswith("J") and "?1049" not in token:
+                continue
             if token == "\r":
                 self.c = 0
             elif token == "\n":
@@ -60,7 +64,7 @@ class Screen:
                     if self.r >= self.high or self.c >= self.cols:
                         fail(f"wrote at {n}, outside of {self.high};{self.cols}")
                 elif op == "J":
-                    self.rows = [[] for _ in range(self.high)]
+                    self.rows, self.stale = [[] for _ in range(self.high)], False
                 elif op == "K":
                     del self.rows[self.r][self.c:]
                 elif n == "?1049" and op == "h":
@@ -126,6 +130,8 @@ class Chat:
                "PATH": work + "/bin:/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "en_US.UTF-8",
                "PL_AI_SESSION_DIR": work + "/sessions", "PL_AI_MEMORY_DIR": work + "/memory",
                "PL_AI_NATURAL_SCROLL": "0",
+               "PL_AI_SPEECH_HELPER": "off",  # never the real microphone or a permission prompt
+               "PL_AI_VOICE_CORRECT": "off",
                "PL_SETTINGS_DIR": work + "/settings", **(more or {})}
         cols += 0 if not pane else 28 if cols >= 63 else 25  # cols are the conversation's
         self.screen, self.raw, self.stty = Screen(cols, high), b"", work + "/stty"
@@ -328,7 +334,7 @@ def tabs(work):
     os.makedirs(work + "/sessions")
     chat = Chat(work)
     chat.expect(r"● AGY")
-    chat.expect_pane(r"^ Sessions\n \+ new$")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯$")
     chat.send("hi\r")
     chat.expect(r"Run with AGY\?")
     chat.pump(0.8)
@@ -360,11 +366,11 @@ def tabs(work):
     click_word(chat, "+ new")
     chat.expect(r"next prompt starts a new session")
     chat.resize(100, 40)  # and it gets the pane when there is room
-    chat.expect_pane(r"^ Sessions\n \+ new\n\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯\n\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
     click_pane(chat, "History")
-    chat.expect_pane(r"^ Sessions\n \+ new\n\n   \S[^\n]* ×\n\n ▾ History \(1\)\n   \S")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯\n\n   \S[^\n]* ×\n\n ▾ History \(1\)\n   \S")
     click_pane(chat, "History")
-    chat.expect_pane(r"^ Sessions\n \+ new\n\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯\n\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
     if "+ new" in chat.screen.text():
         fail("tabs next to the pane")
     chat.resize(70, 40)
@@ -836,12 +842,36 @@ def basics(work):
     chat.expect(r"│   start-three-end +│\n╰")
     chat.send("\x03")
     chat.expect(r"│ > Ask anything")
-    chat.send("x" * 300 + "END", 1)
+
+    # Focus reports (ESC [ I and ESC [ O) are not keys: they type nothing and keep a selection.
+    drag(chat, "The answer", "All done.")
+    chat.send("\x1b[O", 0.2)
+    chat.send("\x1b[I", 0.2)
+    if "characters selected" not in chat.screen.text():
+        fail(f"focus reports dropped the selection:\n{chat.screen.text()}")
+    chat.expect(r"│ > Ask anything")  # nothing was typed into the box
+    chat.send("x" * 300 + "END", 1)  # a typed key clears the selection, as before
     chat.expect(r"END +│\n╰")
     chat.send("\x15")
     chat.send("\x1b[A")  # history
     chat.expect(r"│ > and then this")
     chat.send("\x15")
+
+    # What is between backticks is gray, in the box and in the echoed message.
+    gray = b"\x1b[90m`ls -la`\x1b[0m"
+    chat.send("run `ls -la` now", 0.5)
+    chat.expect(r"│ > run `ls -la` now +│\n╰")
+    if gray not in chat.raw:
+        fail("quoted text in the box is not gray")
+    sent = len(chat.raw)
+    chat.send("\r")
+    chat.expect(r"> run `ls -la` now")
+    chat.expect(r"│ Run with AGY\?")
+    if gray not in chat.raw[sent:]:
+        fail("quoted text in the sent message is not gray")
+    chat.pump(0.8)
+    chat.send("n")
+    chat.expect(r"│ > Ask anything")
 
     chat.send("SLOW please\r", 0.2)
     chat.expect(r"│ Run with AGY\?")
@@ -993,7 +1023,7 @@ def copying(work):
     # Back to a session, by a hand that is not still.
     click_pane(chat, "+ new")
     chat.expect(r"next prompt starts a new session")
-    click_pane(chat, "×", slip=1, on=chat.screen.pane().split("\n")[3][5:9])
+    click_pane(chat, "×", slip=1, on=chat.screen.pane().split("\n")[6][5:9])
     chat.expect(r"> tell me\n")
     chat.expect_pane(r"▸  ")
     chat.leave()
@@ -1308,13 +1338,23 @@ def switching(work):
         json.dump(index, f)
     chat = Chat(work, cols=60, high=24)
     open_tabs(chat, [f"s-{n}" for n in range(30)])
-    chat.expect_pane(r"^ Sessions\n \+ new\n\n   Number 12 +×\n(?:   Number \d+ +×\n){17}   \+12 more$")
-    click_pane(chat, "+12 more")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯\n\n   Number 15 +×\n(?:   Number \d+ +×\n){14}   \+15 more$")
+    click_pane(chat, "Search sessions")
+    chat.send("Number 25")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Number 25 +× │\n ╰─+╯\n\n   Number 25 +×$")
+    chat.send("\x1b")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯\n\n   Number 15 +×\n(?:   Number \d+ +×\n){14}   \+15 more$")
+    click_pane(chat, "Search sessions")
+    chat.send("Number 25")
+    chat.expect_pane(r"│ > Number 25 +× │")
+    click_pane(chat, "> Number 25", on="×")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯\n\n   Number 15 +×\n(?:   Number \d+ +×\n){14}   \+15 more$")
+    click_pane(chat, "+15 more")
     chat.expect(r"Resume a session")
-    click_pane(chat, "Number 12")  # closes the list
-    chat.expect(r"> question 12\n")
+    click_pane(chat, "Number 16")  # closes the list
+    chat.expect(r"> question 16\n")
     chat.expect(r"│ > Ask anything")
-    chat.expect_pane(r"▸  Number 12")
+    chat.expect_pane(r"▸  Number 16")
 
     # The wheel and a middle click scroll the list to what did not fit.
     resting = chat.screen.pane()
@@ -1323,7 +1363,7 @@ def switching(work):
     chat.send("\x1b[<64;5;10M" * 40)
     if chat.screen.pane() != resting:
         fail(f"the list did not come back:\n{chat.screen.pane()}")
-    middle = "\x1b[<1;5;10M\x1b[<1;5;10m"
+    middle = "\x1b[<1;5;6M\x1b[<1;5;6m"
     chat.send(middle, 0.5)
     if "◆" not in chat.screen.pane() or "◆" in chat.screen.text():
         fail(f"no marker in the list, or one elsewhere:\n{chat.screen.pane()}")
@@ -1358,8 +1398,8 @@ def switching(work):
 
     chat.send("explain this\r")
     chat.expect(r"│ Run with AGY\?")
-    click_pane(chat, "Number 15")
-    chat.expect(r"> question 15\n")
+    click_pane(chat, "Number 16")
+    chat.expect(r"> question 16\n")
     chat.expect(r"│ > Ask anything")
     chat.expect_pane(r" \? Number 12")
     click_pane(chat, "Number 12")
@@ -1367,8 +1407,11 @@ def switching(work):
     chat.pump(0.8)
     chat.send("n")
     chat.expect(r"Not run")
-    click_pane(chat, "Number 15", on="×")
-    chat.expect(r"Closed: Number 15")
+    click_pane(chat, "Number 17", on="×")
+    chat.expect(r"Closed: Number 17")
+    row18 = chat.screen.pane_top() + chat.screen.pane().split("\n").index(next(l for l in chat.screen.pane().split("\n") if "Number 18" in l)) + 1
+    chat.send(f"\x1b[<1;5;{row18}M\x1b[<1;5;{row18}m", 0.5)
+    chat.expect(r"Closed: Number 18")
     os.kill(child_of_chat(chat), signal.SIGTERM)
     chat.leave(data="")
     if chat.screen.normal is not None or "> explain this" not in chat.screen.text():
@@ -1540,6 +1583,14 @@ cat "$work/said"
 '''
 
 
+FAKE_HELPER = """#!/bin/sh
+case $1 in
+record) printf 'abcd'; exec sleep 30 ;;
+transcribe) echo 'heard by the mac' ;;
+esac
+"""
+
+
 def voice(work):
     """What is said is written into the box, for the user to send; no recorder is left behind."""
     for name, text in (("sox", FAKE_SOX), ("whisper-cli", FAKE_WHISPER)):
@@ -1565,7 +1616,7 @@ def voice(work):
     def record(key="\x12"):
         before = len(lines("pids"))
         chat.send(key, 0.1)
-        chat.expect(r"Recording… Ctrl-R to finish, Esc to cancel")
+        chat.expect(r"Recording… Enter sends, Ctrl-R to review, Esc cancels")
         for _ in range(100):
             if len(lines("pids")) > before:
                 return
@@ -1589,10 +1640,14 @@ def voice(work):
     chat = Chat(work, more=model)
     chat.expect(r"│ > Ask anything")
     chat.send("/voi", 1)
-    chat.expect(r"record what you say")
+    chat.expect(r"voice input: what it needs")
     chat.send("\x15")
     written("words spoken after Ctrl-R", "\x12")
-    written("words spoken after the command", "/voice\r")
+    chat.send("/voice\r", 1)
+    chat.expect(r"Voice input is ready")
+    if len(lines("pids")) != 1:
+        fail("/voice started a recording")
+    written("words spoken once more", "\x12")
     if len(lines("heard")) != 2:
         fail(f"transcribed {len(lines('heard'))} times, not twice")
 
@@ -1611,14 +1666,116 @@ def voice(work):
         fail(f"recorded {len(lines('pids'))} times, not 4")
     gone()
 
-    # Not set up: voice input is not offered, and Ctrl-R does nothing. The model is what is taken away,
+    # macOS's own helper is enough by itself: listed, completed by Tab, and it writes what was said.
+    script(work, "helper", FAKE_HELPER)
+    os.system(f"'{work}/bin/helper' check")
+    chat = Chat(work, more={"PL_AI_SPEECH_HELPER": work + "/bin/helper"})
+    chat.expect(r"│ > Ask anything")
+    chat.send("/voi", 1)
+    chat.expect(r"voice input: what it needs")
+    chat.send("\t", 1)
+    chat.expect(r"│ > /voice +│")
+    chat.send("\r", 1)
+    chat.expect(r"Voice input is ready")
+    chat.send("\x12", 0.1)
+    chat.expect(r"Recording…")
+    chat.pump(2)
+    chat.send("\x12", 0.1)
+    chat.expect(r"│ > heard by the mac +│")
+    chat.send("\x15")
+    chat.leave()
+
+    # What was heard is put right by a model. Esc meanwhile writes nothing; a useless answer keeps what was heard.
+    agy = work + "/bin/agy"
+    with open(agy) as f:
+        usual = f.read()
+    for answer, wait, escape, written in (("heard by the Mac.", 0, False, "heard by the Mac."),
+                                          ("x " * 100, 0, False, "heard by the mac"),
+                                          ("", 0, False, "heard by the mac"),
+                                          ("too late.", 4, True, "")):
+        script(work, "agy", f"""#!/bin/sh
+sleep {wait}
+echo '{{"event":"init","conversation_id":"fake"}}'
+echo '{{"event":"step_update","step_update":{{"step_type":"agent_response","text_delta":"{answer}"}}}}'
+echo '{{"event":"result","result":{{"status":"SUCCESS"}}}}'
+""")
+        chat = Chat(work, more={"PL_AI_SPEECH_HELPER": work + "/bin/helper", "PL_AI_VOICE_CORRECT": "on"})
+        chat.expect(r"│ > Ask anything")
+        chat.send("\x12", 1)
+        chat.expect(r"Recording…")
+        chat.send("\x12", 0.1)
+        if escape:
+            chat.expect(r"Checking the words…")
+            chat.send("\x1b", wait + 2)
+            chat.expect(r"│ > Ask anything")
+        else:
+            chat.expect(r"│ > " + re.escape(written) + r" +│")
+            chat.send("\x15")
+        chat.leave()
+    script(work, "agy", usual)
+
+    # Enter ends the recording and sends it with what was typed. A second one does not send the box early,
+    # and after Esc nothing is sent, then or by the next recording.
+    script(work, "agy", """#!/bin/sh
+sleep 4
+echo '{"event":"init","conversation_id":"fake"}'
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"heard by the Mac."}}'
+echo '{"event":"result","result":{"status":"SUCCESS"}}'
+""")
+    chat = Chat(work, more={"PL_AI_SPEECH_HELPER": work + "/bin/helper", "PL_AI_VOICE_CORRECT": "on"})
+    chat.expect(r"│ > Ask anything")
+    chat.send("\x12", 1)
+    chat.expect(r"Recording…")
+    chat.send("\r", 0.1)
+    chat.expect(r"Checking the words…")
+    chat.send("\x1b", 6)
+    chat.expect(r"│ > Ask anything")
+    chat.send("\x12", 1)
+    chat.expect(r"Recording…")
+    chat.send("\x12", 0.1)
+    chat.expect(r"│ > heard by the Mac\. +│")
+    chat.pump(1)
+    chat.expect(r"│ > heard by the Mac\. +│")
+    chat.send("\x15")
+    chat.leave()
+    script(work, "agy", usual)
+
+    chat = Chat(work, more={"PL_AI_SPEECH_HELPER": work + "/bin/helper"})
+    chat.expect(r"│ > Ask anything")
+    chat.send("typed first")
+    chat.send("\x12", 1)
+    chat.expect(r"Recording…")
+    chat.send("\r", 0.1)
+    chat.expect(r"> typed first heard by the mac")
+    chat.expect(r"Run with AGY\?")
+    chat.send("\x1b", 1)  # declined: only that it was sent matters
+    chat.leave()
+
+    script(work, "agy", """#!/bin/sh
+sleep 4
+echo '{"event":"init","conversation_id":"fake"}'
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"heard by the Mac."}}'
+echo '{"event":"result","result":{"status":"SUCCESS"}}'
+""")
+    chat = Chat(work, more={"PL_AI_SPEECH_HELPER": work + "/bin/helper", "PL_AI_VOICE_CORRECT": "on"})
+    chat.expect(r"│ > Ask anything")
+    chat.send("draft")
+    chat.send("\x12", 1)
+    chat.expect(r"Recording…")
+    chat.send("\r", 0.1)
+    chat.expect(r"Checking the words…")
+    chat.send("\r", 1)
+    chat.expect(r"│ > draft +│")
+    chat.expect(r"> draft heard by the Mac\.")
+    chat.expect(r"Run with AGY\?")
+    chat.send("\x1b", 1)  # declined: only that it was sent matters
+    chat.leave()
+    script(work, "agy", usual)
+
+    # Not set up: Ctrl-R does nothing, and /voice says what is missing. The model is what is taken away,
     # as the tools are also looked for outside PATH, where real ones may be.
     chat = Chat(work, more={"PL_AI_WHISPER_MODEL": work + "/missing.bin"})
     chat.expect(r"│ > Ask anything")
-    chat.send("/voi", 1)
-    if "record what you say" in chat.screen.text():
-        fail(f"/voice is listed without a model:\n{chat.screen.text()}")
-    chat.send("\x15")
     chat.send("still here")
     chat.send("\x12", 1)
     chat.expect(r"│ > still here +│")
@@ -1626,11 +1783,53 @@ def voice(work):
         fail(f"Ctrl-R did something without a model:\n{chat.screen.text()}")
     chat.send("\x15")
     chat.send("/help\r", 1)
-    if "records your voice" in chat.screen.text() or "record what you say" in chat.screen.text():
-        fail(f"/help offers voice input without a model:\n{chat.screen.text()}")
-    chat.send("/voice setup\r", 1)
+    if "records your voice" in chat.screen.text():
+        fail(f"/help offers Ctrl-R without a model:\n{chat.screen.text()}")
+    chat.send("/voice\r", 1)
     chat.expect(r"points to")
     chat.leave()
+
+
+SKILL_AGY = r'''#!/bin/sh
+say() { printf '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"%s"}}\n' "$1"; }
+echo '{"event":"init","conversation_id":"fake"}'
+case "$*" in
+models*) echo alpha-1; exit 0 ;;
+*'output ONLY the title'*) say "Skill Run" ;;
+*) printf '%s\n=====\n' "$*" >> "$(dirname "$0")/../prompts"; sleep 2; say 'Skill answered.' ;;
+esac
+echo '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":10,"output_tokens":2}}}'
+'''
+
+
+def skills(work):
+    """A skill is shown and kept as it was typed; the agent is sent its text, at once or from the queue."""
+    quietly(work)
+    script(work, "agy", SKILL_AGY)
+    os.makedirs(work + "/proj/.claude/skills/greet", exist_ok=True)
+    with open(work + "/proj/.claude/skills/greet/SKILL.md", "w") as f:
+        f.write("---\nname: greet\ndescription: Says hello\n---\nSay hello to $0 warmly.\n")
+    chat = Chat(work, cols=80, high=60)
+    chat.expect(r"● AGY")
+    chat.send("/greet Ada\r")
+    chat.send("/greet Grace\r")  # while the first is still at work
+    chat.expect(r"(?s)Done in.*> /greet Grace.*Skill answered.*Done in")
+    sent = open(work + "/prompts").read()
+    for name in ("Ada", "Grace"):
+        if f"Say hello to {name} warmly." not in sent:
+            fail(f"the agent was not sent the skill for {name}:\n{sent}")
+    shown = chat.screen.text()
+    if "warmly" in shown or "> /greet Ada" not in shown or shown.count("> /greet Grace") != 1:
+        fail(f"the skill was not shown as typed:\n{shown}")
+    chat.leave()
+    saved = [json.load(open(os.path.join(d, f))) for d, _, files in os.walk(work + "/sessions")
+             for f in files if f.endswith(".json")]
+    typed = [e.get("body") for s in saved if isinstance(s, dict) for e in s.get("timeline", []) if e.get("kind") == "user"]
+    if typed != ["/greet Ada", "/greet Grace"]:
+        fail(f"the session kept {typed}")
+    titles = [s["title"] for s in saved if isinstance(s, dict) and s.get("timeline")]
+    if titles != ["/greet Ada"]:  # short enough to stand as it is, so no agent is asked
+        fail(f"the session is titled {titles}")
 
 
 def history(work):
@@ -1673,10 +1872,115 @@ def history(work):
     chat.leave()
 
 
+BUTTON_AGY = r"""#!/bin/sh
+work=$(dirname "$0")/..
+say() { printf '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"%s"}}\n' "$1"; }
+echo '{"event":"init","conversation_id":"fake"}'
+case "$*" in
+models*) exit 0 ;;
+*'output ONLY the title'*) say "Fake Title" ;;
+*'Write a git commit message for the diff below'*)
+    echo message >> "$work/calls"
+    say "By the button"
+    ;;
+*'Resolve the git merge conflicts in the following files'*)
+    echo resolve >> "$work/calls"
+    printf 'one\nlocal and remote\n' > file.txt
+    say "Resolved."
+    ;;
+*) echo other >> "$work/calls"; say "Plain reply." ;;
+esac
+echo '{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":10,"output_tokens":2}}}'
+"""
+
+
+def buttons(work):
+    """Commit and Push sit at the bottom of the pane in a git repository and run in the background."""
+    footer = r"\n─+\n Commit +Push$"
+    script(work, "agy", BUTTON_AGY)
+    chat = Chat(work)
+    chat.expect(r"│ > Ask anything")
+    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ > Search sessions +│\n ╰─+╯$")  # not a repository: nothing below
+    chat.leave()
+
+    proj, remote, other = work + "/proj", work + "/remote.git", work + "/other"  # a remote on this disk, never a real one
+    git = lambda args, where=proj: os.popen(f"cd '{where}' && git {args} 2>&1").read().strip()
+    os.system(f"git init -q --bare -b trunk '{remote}'; cd '{proj}' && git init -q -b trunk && git config user.name T && "
+              f"git config user.email t@example.com && git add . && git commit -qm one && git remote add origin '{remote}' && "
+              f"git push -q -u origin trunk && git clone -q '{remote}' '{other}' && "
+              f"cd '{other}' && git config user.name O && git config user.email o@example.com")
+    first = git("rev-parse HEAD")
+    with open(proj + "/file.txt", "a") as f:
+        f.write("change\n")
+
+    # Even in suggest mode, Commit and Push run in the background: no echoed prompt and no confirmation question.
+    chat = Chat(work)
+    chat.expect(r"│ > Ask anything")
+    chat.expect_pane(footer)
+    if len(chat.screen.whole_pane().split("\n")) != chat.screen.high:
+        fail(f"the buttons are not at the bottom:\n{chat.screen.whole_pane()}")
+    click_pane(chat, "Commit")
+    shown = chat.expect(r"✓ Committed \[trunk [0-9a-f]+\] By the button")
+    if "> commit" in shown or "Run with " in shown:
+        fail(f"Commit echoed a prompt or asked a question:\n{shown}")
+    if git("log -1 --format=%s") != "By the button" or git("rev-parse trunk", remote) != first:
+        fail(f"not committed with generated message, or pushed as well:\n{shown}")
+
+    click_pane(chat, "Push")
+    shown = chat.expect(r"✓ Pushed trunk\.")
+    if "> push" in shown or "Run with " in shown:
+        fail(f"Push echoed a prompt or asked a question:\n{shown}")
+    if git("rev-parse trunk", remote) != git("rev-parse HEAD"):
+        fail(f"not pushed to remote:\n{shown}")
+    chat.leave()
+
+    # A rejected push pulls first and then pushes.
+    git("pull -q", other)
+    open(other + "/remote.txt", "w").write("from remote\n")
+    git("add remote.txt && git commit -qm 'remote change' && git push -q origin trunk", other)
+    open(proj + "/local.txt", "w").write("from local\n")
+    git("add local.txt && git commit -qm 'local change'")
+
+    chat = Chat(work)
+    chat.expect(r"│ > Ask anything")
+    chat.expect_pane(footer)
+    click_pane(chat, "Push")
+    shown = chat.expect(r"✓ Pushed trunk\.")
+    if "> push" in shown or "Run with " in shown:
+        fail(f"rejected Push echoed a prompt or asked a question:\n{shown}")
+    if git("rev-parse trunk", remote) != git("rev-parse HEAD") or not os.path.exists(proj + "/remote.txt"):
+        fail(f"rejected push did not pull and push:\n{shown}")
+    chat.leave()
+
+    # A conflicting pull is resolved by the AI agent in the background and then pushed.
+    git("pull -q", other)
+    open(other + "/file.txt", "w").write("one\nremote line\n")
+    git("add file.txt && git commit -qm 'remote conflict' && git push -q origin trunk", other)
+    open(proj + "/file.txt", "w").write("one\nlocal line\n")
+    git("add file.txt && git commit -qm 'local conflict'")
+
+    chat = Chat(work)
+    chat.expect(r"│ > Ask anything")
+    chat.expect_pane(footer)
+    click_pane(chat, "Push")
+    shown = chat.expect(r"✓ Pushed trunk\.")
+    if "> push" in shown or "Run with " in shown:
+        fail(f"conflicting Push echoed a prompt or asked a question:\n{shown}")
+    if git("rev-parse trunk", remote) != git("rev-parse HEAD"):
+        fail(f"conflict resolution was not pushed:\n{shown}")
+    if open(proj + "/file.txt").read() != "one\nlocal and remote\n":
+        fail(f"conflict was not resolved as expected:\n{open(proj + '/file.txt').read()}")
+    calls = open(work + "/calls").read().split()
+    if calls != ["message", "resolve"]:
+        fail(f"unexpected AI calls: {calls}")
+    chat.expect_pane(footer)
+    chat.leave()
+
+
 def main():
     # Side by side, each with its own folder, as they mostly wait.
     sections = {}
-    for section in (basics, agents, tabs, parallel, pages, extras, options, during, copying, commits, splits, scrolling, history, switching, beside, voice):
+    for section in (basics, agents, tabs, parallel, pages, extras, options, during, copying, commits, splits, scrolling, history, switching, beside, voice, skills, buttons):
         pid = os.fork()
         if pid == 0:
             work = folder()

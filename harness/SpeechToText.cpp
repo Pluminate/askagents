@@ -2,6 +2,7 @@
 
 #include "AiDataPaths.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -41,11 +42,38 @@ QString cleanTranscript(QString text) {
     return text.simplified();
 }
 
+// Empty when macOS can do the transcribing, else why not. Never prompts.
+QString nativeProblem(const QString &helper) {
+    QProcess process;
+    process.setStandardInputFile(QProcess::nullDevice());
+    process.start(helper, {QStringLiteral("check")});
+    if (!process.waitForFinished(5000) || process.exitStatus() != QProcess::NormalExit)
+        return QStringLiteral("macOS speech recognition did not answer: %1").arg(process.errorString());
+    if (process.exitCode() == 0) return {};
+    return QString::fromUtf8(process.readAllStandardError()).trimmed();
+}
+
+// Naming a whisper model asks for whisper.
+bool wantsWhisper() { return !qEnvironmentVariableIsEmpty(kModelEnv); }
+
 } // namespace
 
 SpeechToText::SpeechToText(QObject *parent) : QObject(parent) {}
 
 SpeechToText::~SpeechToText() { cancel(); }
+
+QString SpeechToText::nativeHelper() {
+    QString helper = qEnvironmentVariable("PL_AI_SPEECH_HELPER");
+    if (helper == QLatin1String("off")) return {};
+#ifdef Q_OS_MACOS
+    // Beside the program itself, not beside a link to it.
+    if (helper.isEmpty()) {
+        const QString program = QFileInfo(QCoreApplication::applicationFilePath()).canonicalFilePath();
+        helper = QFileInfo(program).dir().filePath(QStringLiteral("pluminate-voice"));
+    }
+#endif
+    return QFileInfo(helper).isExecutable() ? helper : QString();
+}
 
 QString SpeechToText::findTool() {
     const QString name = QStringLiteral("whisper-cli");
@@ -66,6 +94,11 @@ QString SpeechToText::modelPath() {
 }
 
 QString SpeechToText::setupProblem() {
+    QString native;
+    if (const QString helper = nativeHelper(); !helper.isEmpty() && !wantsWhisper()) {
+        native = nativeProblem(helper);
+        if (native.isEmpty()) return {};
+    }
     QStringList problems;
     if (findTool().isEmpty()) {
         problems << QStringLiteral(
@@ -95,6 +128,9 @@ QString SpeechToText::setupProblem() {
                             .arg(path, QLatin1String(kModelUrl));
         }
     }
+    // whisper.cpp does as well, so a set-up one is no problem.
+    if (problems.isEmpty()) return {};
+    if (!native.isEmpty()) problems.prepend(native + QStringLiteral("\nOr use whisper.cpp instead:"));
     return problems.join(QStringLiteral("\n\n"));
 }
 
@@ -111,6 +147,8 @@ void SpeechToText::transcribe(const QString &wavPath) {
         return;
     }
 
+    const QString helper = nativeHelper();
+    const bool native = !helper.isEmpty() && !wantsWhisper() && nativeProblem(helper).isEmpty();
     m_wavPath = wavPath;
     m_process = new QProcess(this);
     m_process->setStandardInputFile(QProcess::nullDevice());
@@ -119,6 +157,10 @@ void SpeechToText::transcribe(const QString &wavPath) {
     connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (error == QProcess::FailedToStart) finishTranscription();
     });
+    if (native) {
+        m_process->start(helper, {QStringLiteral("transcribe"), wavPath});
+        return;
+    }
     // -nt no timestamps, -np nothing but the transcript on stdout; the default language is English.
     m_process->start(findTool(), {QStringLiteral("-m"), modelPath(),
                                   QStringLiteral("-l"), QStringLiteral("auto"),
@@ -136,6 +178,7 @@ void SpeechToText::finishTranscription() {
     m_wavPath.clear();
 
     const QString errors = QString::fromUtf8(process->readAllStandardError()).trimmed();
+    const QString tool = QFileInfo(process->program()).completeBaseName();
     const bool started = process->error() != QProcess::FailedToStart;
     const bool ok = started && process->exitStatus() == QProcess::NormalExit && process->exitCode() == 0;
     const QString text = ok ? cleanTranscript(QString::fromUtf8(process->readAllStandardOutput())) : QString();
@@ -149,7 +192,7 @@ void SpeechToText::finishTranscription() {
             const QStringList audio = lines.filter(QStringLiteral("failed to read audio"));
             detail = (audio.isEmpty() ? lines.last() : audio.first()).trimmed();
         }
-        emit failed(QStringLiteral("whisper-cli failed: %1").arg(detail));
+        emit failed(QStringLiteral("%1 failed: %2").arg(tool, detail));
     } else if (text.isEmpty()) {
         emit failed(QStringLiteral("No speech heard."));
     } else {

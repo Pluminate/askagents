@@ -9,7 +9,8 @@ class QTimer;
 
 namespace AiAgent {
 
-// Records the default microphone into a 16 kHz mono 16-bit WAV file, using SoX (or arecord on Linux).
+// Records the default microphone into a 16 kHz mono 16-bit WAV file, using pluminate-voice on macOS,
+// else SoX (or arecord on Linux).
 // Needs a running event loop. After a successful start(), one of finished() or failed() follows,
 // unless cancel() is called first.
 //

@@ -1,5 +1,7 @@
 #include "VoiceRecorder.h"
 
+#include "SpeechToText.h"
+
 #include <QDataStream>
 #include <QDir>
 #include <QFile>
@@ -19,6 +21,7 @@ constexpr int kMaxSeconds = 5 * 60;
 constexpr qsizetype kMaxBytes = qsizetype(kSampleRate) * kBytesPerSample * kMaxSeconds;
 
 QStringList recordArguments(const QString &tool) {
+    if (tool == SpeechToText::nativeHelper()) return {QStringLiteral("record")};
     const QString rate = QString::number(kSampleRate);
     if (QFileInfo(tool).completeBaseName() == QLatin1String("arecord")) {
         return {QStringLiteral("-q"), QStringLiteral("-t"), QStringLiteral("raw"), QStringLiteral("-f"),
@@ -105,6 +108,7 @@ VoiceRecorder::~VoiceRecorder() {
 }
 
 QString VoiceRecorder::findTool() {
+    if (const QString helper = SpeechToText::nativeHelper(); !helper.isEmpty()) return helper;
     QString tool = QStandardPaths::findExecutable(QStringLiteral("sox"));
 #ifdef Q_OS_LINUX
     if (tool.isEmpty()) tool = QStandardPaths::findExecutable(QStringLiteral("arecord"));

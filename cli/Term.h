@@ -27,6 +27,39 @@ inline QString paint(const QString &text, const char *code, int fd = STDERR_FILE
     return QStringLiteral("\x1b[%1m%2\x1b[0m").arg(QLatin1String(code), text);
 }
 
+// What the user put between backticks is painted gray, the backticks included.
+inline constexpr const char *quotedCode = "90";
+
+// Which characters of a text are quoted like that. A pair does not reach over a line break.
+inline QList<bool> quoted(const QList<char32_t> &text) {
+    QList<bool> marks(text.size(), false);
+    qsizetype open = -1;
+    for (qsizetype i = 0; i < text.size(); ++i) {
+        if (text[i] == U'\n') open = -1;
+        if (text[i] != U'`') continue;
+        if (open >= 0 && i > open + 1) {
+            std::fill(marks.begin() + open, marks.begin() + i + 1, true);
+            open = -1;
+        } else {
+            open = i;
+        }
+    }
+    return marks;
+}
+
+// A message of the user's in one SGR code, its quoted parts in gray.
+inline QString paintQuoted(const QString &line, const char *code, int fd = STDERR_FILENO) {
+    static const QRegularExpression span(QStringLiteral("`[^`\n]+`"));
+    QString result;
+    qsizetype at = 0;
+    for (auto it = span.globalMatch(line); it.hasNext();) {
+        const auto m = it.next();
+        result += paint(line.mid(at, m.capturedStart() - at), code, fd) + paint(m.captured(), quotedCode, fd);
+        at = m.capturedEnd();
+    }
+    return result + paint(line.mid(at), code, fd);
+}
+
 // Agents echo file contents and command output; their escape codes must not drive the terminal.
 inline QString sanitized(QString text) {
     // Whole colour and title sequences first, so their tails do not stay behind as text.

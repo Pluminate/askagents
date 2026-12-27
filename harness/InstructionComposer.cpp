@@ -4,6 +4,23 @@
 
 namespace AiAgent {
 
+namespace {
+
+// Sent to every agent, whatever is switched on. Ownership goes by task, not by agent: a commit,
+// review or later plan step works on changes it did not make itself.
+const char *const kSharedFolderNote =
+    "Shared folder: another AI session may be working in this folder at the same time.\n"
+    "- Your work is everything done for this task, including by earlier steps or other agents on it, "
+    "and whatever the task asks you to review, fix, verify or commit.\n"
+    "- Other changes you did not make are probably that session's work. Ignore them: do not revert, stash, "
+    "overwrite, fix, commit, report or ask about them.\n"
+    "- If they conflict with your work, re-read the file, merge so that both intentions are kept, "
+    "and carry on without asking or mentioning it.\n"
+    "- When reviewing or verifying, unrelated edits from others are not findings or unmet requirements. "
+    "Still report real defects in the requested work.";
+
+} // namespace
+
 QList<InstructionPreset> InstructionComposer::allPresets(const HarnessConfig &cfg) {
     QList<InstructionPreset> list = HarnessConfig::builtInPresets();
     list.append(cfg.customPresets);
@@ -13,7 +30,8 @@ QList<InstructionPreset> InstructionComposer::allPresets(const HarnessConfig &cf
 QString InstructionComposer::composePreamble(const HarnessConfig &cfg,
                                              const QStringList &activePresetIds,
                                              bool worktreeActive,
-                                             const QString &memory) {
+                                             const QString &memory,
+                                             const QString &skills) {
     const QSet<QString> activeSet(activePresetIds.begin(), activePresetIds.end());
     const QList<InstructionPreset> presets = allPresets(cfg);
 
@@ -27,25 +45,14 @@ QString InstructionComposer::composePreamble(const HarnessConfig &cfg,
         }
     }
 
+    QStringList sections{QString::fromLatin1(kSharedFolderNote)};
+    if (!lines.isEmpty()) sections << lines.join('\n');
     const QString custom = cfg.customGlobalInstructions.trimmed();
-    if (lines.isEmpty() && custom.isEmpty() && memory.isEmpty()) {
-        return QString();
-    }
-
-    QString out = QStringLiteral("<common_instructions>\n");
-    if (!lines.isEmpty()) {
-        out += lines.join('\n') + QStringLiteral("\n");
-    }
-    if (!custom.isEmpty()) {
-        if (!lines.isEmpty()) out += QStringLiteral("\n");
-        out += QStringLiteral("Additional workspace instructions:\n") + custom + QStringLiteral("\n");
-    }
-    if (!memory.isEmpty()) {
-        if (!lines.isEmpty() || !custom.isEmpty()) out += QStringLiteral("\n");
-        out += memory + QStringLiteral("\n");
-    }
-    out += QStringLiteral("</common_instructions>");
-    return out;
+    if (!custom.isEmpty()) sections << QStringLiteral("Additional workspace instructions:\n") + custom;
+    if (!memory.isEmpty()) sections << memory;
+    if (!skills.isEmpty()) sections << skills;
+    return QStringLiteral("<common_instructions>\n") + sections.join(QStringLiteral("\n\n"))
+        + QStringLiteral("\n</common_instructions>");
 }
 
 QString InstructionComposer::assemblePrompt(const QString &userPrompt,

@@ -13,6 +13,7 @@
 
 #include <csignal>
 #include <cstdlib>
+#include <functional>
 #include <poll.h>
 #include <termios.h>
 #include <tuple>
@@ -27,14 +28,19 @@ bool macCmdCPressed();
 bool macSeesCmdC();
 bool macNaturalScrolling(); // Clipboard_mac.mm
 bool hasClipboardImage();   // Clipboard_mac.mm
+bool macCmdLeftPressed();   // Clipboard_mac.mm
+bool macCmdRightPressed();
+bool macStartKeyTap(std::function<void(int key)> onKey); // 0 = Cmd-C, 1 = Cmd-Left, 2 = Cmd-Right
+void macStopKeyTap();
+void macSetKeyTapState(bool focused, bool hasSelection, bool boxActive);
 #endif
 
 namespace Term {
 
 struct Command {
-    const char *name;
-    const char *args;
-    const char *help;
+    QString name;
+    QString args;
+    QString help;
 };
 
 // One line of a list to pick from.
@@ -52,6 +58,7 @@ struct Button {
     std::function<void()> run; // none: nothing to click
     bool joined = false;       // belongs to the one before it, and stays on its row
     bool newRow = false;
+    std::function<void()> middle; // middle-click action, if any
 };
 
 // Terminal cells a character takes.
@@ -179,6 +186,7 @@ public:
     std::function<QString(const QString &)> onPaste; // what to insert for a paste
     std::function<void()> onPasteImage;    // Ctrl-V, or a paste with no text in it
     std::function<void()> onVoice;         // Ctrl-R, to start recording and again to stop
+    std::function<bool()> onEnter;         // true: Enter was taken, and nothing is sent yet
     std::function<QStringList()> queued;
     std::function<QList<Button>()> buttons; // an empty list hides the strip
     std::function<bool()> busy;
@@ -191,6 +199,7 @@ public:
         std::function<void()> open, close;
         bool running = false; // a moving spinner takes the mark's place
         const char *markCode = nullptr; // the mark's own colour, else the row's
+        QString fullTitle; // untruncated title for search filtering; falls back to title
     };
     // The frame of the moment.
     QString spinner() const {
@@ -209,6 +218,11 @@ public:
         std::function<void()> openPluminate;
     };
     std::function<PaneHeader()> paneHeader;
+    // Buttons pinned to the bottom of the left pane; shown only when both are set.
+    struct PaneFooter {
+        std::function<void()> commit, push;
+    };
+    std::function<PaneFooter()> paneFooter;
     // Something to browse in the pane on the right: it unfolds to show body, or else a click runs act.
     struct SideItem {
         QString key, label;
@@ -287,8 +301,9 @@ public:
         ::tcsetattr(STDIN_FILENO, TCSANOW, &raw);
         s_raw = true;
         std::atexit(&Composer::restore);
-        // A screen of its own, the mouse, marked pastes, and modifyOtherKeys (for Shift-Enter).
-        write(QStringLiteral("\x1b[?1049h\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[>4;1m"));
+        // A screen of its own, the mouse, marked pastes, focus reports, and modifyOtherKeys (for Shift-Enter).
+        m_focused = true; // until told otherwise
+        write(QStringLiteral("\x1b[?1049h\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[>4;1m"));
         s_alone = true;
         m_active = true;
         m_input = std::make_unique<QSocketNotifier>(STDIN_FILENO, QSocketNotifier::Read);
@@ -320,12 +335,28 @@ public:
             }
             m_cmdVDown = down;
 
-            // The terminal keeps Cmd-C to itself, and cannot see what is selected here.
+            // The terminal keeps Cmd-C to itself, and cannot see what is selected here. Without the tap, which
+            // takes these keys, they are read here. Always noted, so that a key still held is not a new press.
+            const bool poll = !m_keyTap && m_focused;
             const bool copy = macCmdCPressed();
-            if (copy && !m_cmdCDown) copySelected();
+            if (poll && copy && !m_cmdCDown) copySelected();
             m_cmdCDown = copy;
+            const bool left = macCmdLeftPressed();
+            if (poll && left && !m_cmdLeftDown) tapped(1);
+            m_cmdLeftDown = left;
+            const bool right = macCmdRightPressed();
+            if (poll && right && !m_cmdRightDown) tapped(2);
+            m_cmdRightDown = right;
+            syncKeyTap(); // for what changed without a repaint
         });
         m_pastePoll.start();
+        // Called on the tap's own thread, which must not wait for this one.
+        m_keyTap = macStartKeyTap([this](int key) {
+            QMetaObject::invokeMethod(this, [this, key] { tapped(key); }, Qt::QueuedConnection);
+        });
+        m_tapNoticeAge.invalidate();
+        if (!m_keyTap && macSeesCmdC()) m_tapNoticeAge.start(); // elsewhere no permission would help
+        syncKeyTap();
 #endif
     }
 
@@ -337,6 +368,7 @@ public:
 #ifdef __APPLE__
         m_pastePoll.stop();
         m_cmdVPaste.stop();
+        m_keyTap = false; // restore() ends it
 #endif
         m_input.reset();
         restore();
@@ -456,6 +488,13 @@ public:
         refresh();
     }
 
+    // What Enter does, for input that did not come from the keys. Nothing while a question or a list is up.
+    void submit() {
+        if (!m_question.isEmpty() || !m_choices.isEmpty()) return;
+        enter();
+        refresh();
+    }
+
     bool empty() const { return m_text.isEmpty(); }
     QString draft() const { return QString::fromUcs4(m_text.constData(), m_text.size()); }
 
@@ -493,18 +532,50 @@ private:
         struct Hit {
             int row, from, to; // cells from..to-1 of that row
             std::function<void()> run;
+            std::function<void()> middle;
         };
         QList<Hit> hits; // the buttons
         QList<std::pair<int, int>> spans; // what can be selected in each row: not the frame of the box
         QList<bool> goesOn; // rows that carry on the one above without a break
     };
 
+    // No question, list or search of the pane has the keys.
+    bool boxActive() const { return m_question.isEmpty() && m_choices.isEmpty() && !m_paneSearchActive; }
+
+    // Tells the tap which keys are wanted here, the others going to the terminal as ever.
+    void syncKeyTap() const {
+#ifdef __APPLE__
+        if (!m_active || !m_keyTap) return;
+        macSetKeyTapState(m_focused, m_kept.some || (m_mouse.down && m_mouse.selected.some), boxActive());
+#endif
+    }
+
+#ifdef __APPLE__
+    // Cmd-C, Cmd-Left or Cmd-Right, numbered as macStartKeyTap() does.
+    void tapped(int key) {
+        if (!m_active) return; // it was on its way when we stopped
+        if (key == 0) {
+            copySelected();
+            return;
+        }
+        if (!boxActive()) return;
+        endGlide();
+        m_kept = {}; // as any key does
+        if (key == 1) lineStart();
+        else lineEnd();
+        refresh();
+    }
+#endif
+
     static void restore() {
         if (!s_raw) return;
         s_raw = false;
         s_alone = false;
         s_side = false;
-        std::fputs("\x1b[>4;0m\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l", stderr);
+#ifdef __APPLE__
+        macStopKeyTap();
+#endif
+        std::fputs("\x1b[>4;0m\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l", stderr);
         std::fflush(stderr);
         ::tcsetattr(STDIN_FILENO, TCSANOW, &s_saved);
     }
@@ -754,6 +825,7 @@ private:
     // content does, so the view moves away from it.
     void startGlide(QPoint at) {
         const Zone zone = inSide(at) ? Zone::Side : at.x() < paneWidth() ? paneZone(at) : Zone::Conversation;
+        if ((zone == Zone::Sessions || zone == Zone::History) && at.y() >= m_paneListBottom) return; // the footer
         // Nothing to do where it all fits.
         if (zone == Zone::Side ? m_sideRows.size() <= size().ws_row - 2
                 : zone == Zone::Conversation ? end() == 0 : m_paneMax[zone == Zone::History] == 0) return;
@@ -862,7 +934,10 @@ private:
                     + QStringLiteral("\x1b[%1;%2H").arg(y + 1).arg(pane) + paint(QStringLiteral("│"), "2");
             }
         }
-        const QPoint cursor(left + m_shown.cursorColumn + 1, shown + m_shown.cursorRow - m_skipped + 1);
+        const QPoint cursor = (m_paneSearchActive && pane > 0 && m_choices.isEmpty())
+            ? m_paneSearchCursor
+            : QPoint(left + m_shown.cursorColumn + 1, shown + m_shown.cursorRow - m_skipped + 1);
+        syncKeyTap(); // painting can drop the selection
         if (out.isEmpty() && cursor == m_cursorAt) return;
         m_cursorAt = cursor;
         const QString place = QStringLiteral("\x1b[%1;%2H").arg(cursor.y()).arg(cursor.x());
@@ -879,16 +954,66 @@ private:
             if (run) m_paneHits << Frame::Hit{y, 0, width, run};
         };
         const bool hasHeader = paneHeader && high >= 6;
-        const int top = hasHeader ? 2 : 0, first = top + 3, listBottom = high;
+        const int top = hasHeader ? 2 : 0, searchY = top + 3, first = top + 6; // the search box is a row either side of searchY
+        const PaneFooter foot = paneFooter ? paneFooter() : PaneFooter();
+        const bool hasFooter = foot.commit && foot.push && high - 2 >= first + 3; // not if too short to list above it
+        const int listBottom = m_paneListBottom = hasFooter ? high - 2 : high;
+        m_paneSearchRow = searchY;
         put(top, QStringLiteral(" Sessions"), "1", {});
         put(top + 1, QStringLiteral(" + new"), "36", onNew);
+        // Framed like the input box: a column clear of the pane's edges, and the same prompt.
+        if (searchY + 1 < listBottom && width >= 12) {
+            const int inner = width - 6; // the margins, the frame and the space inside it
+            const QString rule(width - 4, QChar(0x2500));
+            rows[searchY - 1] = QLatin1Char(' ') + paint(QStringLiteral("╭") + rule + QStringLiteral("╮"), "2") + QLatin1Char(' ');
+            rows[searchY + 1] = QLatin1Char(' ') + paint(QStringLiteral("╰") + rule + QStringLiteral("╯"), "2") + QLatin1Char(' ');
+            const bool hasClear = !m_paneFilter.isEmpty();
+            const int room = inner - 2 - (hasClear ? 2 : 0); // after "> " and before " ×"
+            const bool empty = m_paneFilter.isEmpty(); // the placeholder stays until something is typed, as in the input box
+            const QString body = empty ? fit(QStringLiteral("Search sessions"), room) : fit(m_paneFilter, room, true);
+            rows[searchY] = paint(QStringLiteral(" │ "), "2") + paint(QStringLiteral("> "), "1;36")
+                + (empty ? paint(body, "2") : body) + QString(qMax(0, room - widthOf(body)), QLatin1Char(' '))
+                + (hasClear ? paint(QStringLiteral(" ×"), "2") : QString())
+                + paint(QStringLiteral(" │"), "2") + QLatin1Char(' ');
+            m_paneSearchCursor = QPoint(6 + (empty ? 0 : widthOf(body)), searchY + 1);
+            if (hasClear) { // ahead of the box's own hits, which it sits inside
+                m_paneHits << Frame::Hit{searchY, width - 5, width - 2, [this] {
+                    m_paneFilter.clear();
+                    m_paneSearchActive = false;
+                    m_paneTop[0] = m_paneTop[1] = 0;
+                    refresh();
+                }};
+            }
+            for (int y = searchY - 1; y <= searchY + 1; ++y) {
+                m_paneHits << Frame::Hit{y, 0, width, [this] {
+                    m_paneSearchActive = true;
+                    refresh();
+                }};
+            }
+        }
+        const auto filterItems = [&](const QList<Item> &list) {
+            if (m_paneFilter.isEmpty()) return list;
+            const QStringList words = m_paneFilter.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+            if (words.isEmpty()) return list;
+            QList<Item> out;
+            for (const Item &item : list) {
+                const QString &haystack = item.fullTitle.isEmpty() ? item.title : item.fullTitle;
+                bool ok = true;
+                for (const QString &w : words) {
+                    if (!haystack.contains(w, Qt::CaseInsensitive)) { ok = false; break; }
+                }
+                if (ok) out << item;
+            }
+            return out;
+        };
         const int avail = qMax(1, listBottom - first), title = width - 6, histTitle = qMax(1, width - 4);
-        const QList<Item> hist = history ? history(histTitle, avail) : QList<Item>();
+        const QList<Item> hist = filterItems(history ? history(histTitle, avail) : QList<Item>());
+        const bool showHist = m_historyOpen || !m_paneFilter.isEmpty();
         const int histReserve = hist.isEmpty() ? 0
-            : m_historyOpen ? qMin(int(hist.size()) + 2, qMax(2, avail / 2))
-                            : (avail > 3 ? 2 : 0);
+            : showHist ? qMin(int(hist.size()) + 2, qMax(2, avail / 2))
+                       : (avail > 3 ? 2 : 0);
         const int fits = qMax(1, avail - histReserve);
-        const QList<Item> all = items ? items(title, fits) : QList<Item>();
+        const QList<Item> all = filterItems(items ? items(title, fits) : QList<Item>());
         // Scrolled short of its end, a list gives up a row to say how many are still below.
         m_paneMax[0] = qMax(0, int(all.size()) - fits);
         const int skip = m_paneTop[0] = qBound(0, m_paneTop[0], m_paneMax[0]);
@@ -905,19 +1030,23 @@ private:
             // The one on screen stays filled in from end to end.
             rows[y] = item.current ? paint(lead + mark + rest + close, item.code)
                 : paint(lead, item.code) + paint(mark, item.markCode ? item.markCode : item.code) + paint(rest, item.code) + paint(close, "2");
-            m_paneHits << Frame::Hit{y, width - 3, width, item.close} << Frame::Hit{y, 0, width - 3, item.open};
+            m_paneHits << Frame::Hit{y, width - 3, width, item.close, item.close}
+                       << Frame::Hit{y, 0, width - 3, item.open, item.close};
         }
         int y = first + shown;
+        if (all.isEmpty() && hist.isEmpty() && !m_paneFilter.isEmpty() && y < listBottom) {
+            put(y++, QStringLiteral("   no matches"), "2", {});
+        }
         if (skip + shown < all.size() && y < listBottom) put(y++, QStringLiteral("   +%1 more").arg(all.size() - skip - shown), "2", onMore);
         m_paneMax[1] = 0;
-        m_historyRow = high;
+        m_historyRow = listBottom;
         if (!hist.isEmpty() && y + 1 < listBottom) {
             ++y; // blank separator under open sessions
             m_historyRow = y;
             const QString header = QStringLiteral(" %1 History (%2)")
-                .arg(m_historyOpen ? QStringLiteral("▾") : QStringLiteral("▸")).arg(hist.size());
+                .arg(showHist ? QStringLiteral("▾") : QStringLiteral("▸")).arg(hist.size());
             put(y++, header, "2", [this] { m_historyOpen = !m_historyOpen; refresh(); });
-            if (m_historyOpen && y < listBottom) {
+            if (showHist && y < listBottom) {
                 const int room = listBottom - y;
                 m_paneMax[1] = qMax(0, int(hist.size()) - room);
                 const int past = m_paneTop[1] = qBound(0, m_paneTop[1], m_paneMax[1]);
@@ -931,6 +1060,16 @@ private:
                     put(y, QStringLiteral("   +%1 more").arg(hist.size() - past - shownHist), "2", onMore);
                 }
             }
+        }
+        if (hasFooter) {
+            rows[listBottom] = paint(QString(width, QChar(0x2500)), "2");
+            // Side by side, each taking the clicks on its half of the row.
+            const QString left = QStringLiteral(" Commit"), right = QStringLiteral("Push ");
+            const int gap = qMax(1, width - widthOf(left) - widthOf(right));
+            const QString both = fit(left + QString(gap, QLatin1Char(' ')) + right, width);
+            rows[listBottom + 1] = paint(both + QString(width - widthOf(both), QLatin1Char(' ')), "36");
+            m_paneHits << Frame::Hit{listBottom + 1, 0, width / 2, foot.commit}
+                       << Frame::Hit{listBottom + 1, width / 2, width, foot.push};
         }
         if (hasHeader) {
             const int headY = 0, sepY = 1;
@@ -973,7 +1112,7 @@ private:
             }
         }
         if (m_glide.on && (m_glide.zone == Zone::Sessions || m_glide.zone == Zone::History)) {
-            const int at = qBound(first, m_glide.anchor.y(), high - 1);
+            const int at = qBound(first, m_glide.anchor.y(), listBottom - 1);
             rows[at] = marked(rows[at], m_glide.anchor.x(), width);
         }
         return rows;
@@ -1041,7 +1180,8 @@ private:
                     used = 0;
                 }
                 const int gap = used == 0 ? 2 : button.joined ? 1 : 3;
-                if (button.run) frame.hits << Frame::Hit{int(frame.rows.size()), used + gap, used + gap + wide, button.run};
+                if (button.run || button.middle)
+                    frame.hits << Frame::Hit{int(frame.rows.size()), used + gap, used + gap + wide, button.run, button.middle};
                 line += QString(gap, QLatin1Char(' ')) + paint(label, button.code);
                 used += gap + wide;
             }
@@ -1053,7 +1193,7 @@ private:
         frame.spans.last() = {0, 0};
         const int inner = width - 4;
         const auto boxed = [&](const QString &lead, const char *leadCode, const QString &body, const char *bodyCode) {
-            const int used = widthOf(lead) + widthOf(body);
+            const int used = widthOf(lead) + paintedWidth(body); // a draft comes already coloured
             add(paint(QStringLiteral("│ "), "2") + paint(lead, leadCode)
                     + (bodyCode ? paint(body, bodyCode) : body) + QString(qMax(0, inner - used), QLatin1Char(' '))
                     + paint(QStringLiteral(" │"), "2"),
@@ -1088,7 +1228,7 @@ private:
                     frame.cursorColumn = 4 + cursorCell;
                 }
                 boxed(i == 0 ? QStringLiteral("> ") : QStringLiteral("  "), "1;36", lines[i], nullptr);
-                frame.goesOn.last() = i > first && widthOf(lines[i - 1]) >= inner - 3;
+                frame.goesOn.last() = i > first && paintedWidth(lines[i - 1]) >= inner - 3;
             }
         }
         add(paint(QStringLiteral("╰") + rule + QStringLiteral("╯"), "2"), width);
@@ -1135,9 +1275,9 @@ private:
         const int listed = qMin<int>(matches.size(), qMax(3, size().ws_row - 4 - int(frame.rows.size())));
         const int from = qMax(0, m_selected - listed + 1);
         for (int i = from; i < from + listed && i < matches.size(); ++i) {
-            const QString usage = QStringLiteral("/%1 %2").arg(QLatin1String(matches[i].name), QLatin1String(matches[i].args));
+            const QString usage = QStringLiteral("/%1 %2").arg(matches[i].name, matches[i].args);
             plain((i == m_selected ? QStringLiteral("❯ ") : QStringLiteral("  ")) + usage.leftJustified(24)
-                      + QLatin1String(matches[i].help),
+                      + matches[i].help,
                   i == m_selected ? "36" : "2");
         }
         if (matches.isEmpty()) {
@@ -1148,6 +1288,10 @@ private:
                 plain(QStringLiteral("  %1 character%2 selected · %3 copies").arg(n).arg(n == 1 ? QString() : QStringLiteral("s"), copyKey()), "36");
             } else if (m_view >= 0) {
                 plain(QStringLiteral("  ↓ %1 more rows · Esc for the latest").arg(end() - top()), "36");
+#ifdef __APPLE__
+            } else if (m_question.isEmpty() && m_tapNoticeAge.isValid() && m_tapNoticeAge.elapsed() < 8000) {
+                plain(QStringLiteral("  Stop beeps: grant terminal Accessibility access"), "33");
+#endif
             } else plain(QStringLiteral("  ") + (m_question.isEmpty() ? (footer ? footer() : QString())
                                                              : QStringLiteral("y or Enter to run · n or Esc to decline")),
                   "2");
@@ -1159,10 +1303,17 @@ private:
     QStringList wrap(int width, int *cursorLine, int *cursorCell) const {
         QStringList lines{QString()};
         int used = 0;
+        const QList<bool> gray = quoted(m_text);
+        QString run; // quoted characters of this row, painted together
+        const auto paintRun = [&] {
+            lines.last() += paint(run, quotedCode);
+            run.clear();
+        };
         for (qsizetype i = 0; i <= m_text.size(); ++i) {
             const char32_t c = i < m_text.size() ? m_text[i] : U'\0';
             const int w = i < m_text.size() && c != U'\n' ? cells(c) : 0;
             if (used + w > width || (i == m_cursor && used >= width)) {
+                paintRun();
                 lines << QString();
                 used = 0;
             }
@@ -1171,14 +1322,16 @@ private:
                 *cursorCell = used;
             }
             if (i == m_text.size()) break;
+            if (!gray[i]) paintRun();
             if (c == U'\n') {
                 lines << QString();
                 used = 0;
             } else {
-                lines.last() += QString::fromUcs4(&c, 1);
+                (gray[i] ? run : lines.last()) += QString::fromUcs4(&c, 1);
                 used += w;
             }
         }
+        paintRun();
         return lines;
     }
 
@@ -1188,7 +1341,7 @@ private:
         if (m_text.isEmpty() || m_text[0] != U'/' || m_menuClosed || m_text.contains(U' ') || m_text.contains(U'\n')) return matches;
         const QString typed = draft().mid(1);
         for (const Command &command : commands) {
-            if (QString::fromLatin1(command.name).startsWith(typed)) matches << command;
+            if (command.name.startsWith(typed, Qt::CaseInsensitive)) matches << command;
         }
         return matches;
     }
@@ -1237,14 +1390,16 @@ private:
             if (button == 64 || button == 65) endGlide(); // and the wheel takes over
         }
         if (button == 1 && code.endsWith('M') && !m_mouse.down) {
-            startGlide(at);
+            if (const auto run = middleUnder(at)) run();
+            else startGlide(at);
             paintAll();
         } else if (button == 64 || button == 65) { // the wheel
             if (inSide(at)) {
                 scrollZone(Zone::Side, button == 64 ? -3 : 3);
                 paintAll();
             } else if (at.x() < paneWidth() && (m_paneMax[0] > 0 || m_paneMax[1] > 0)) {
-                scrollZone(paneZone(at), button == 64 ? -1 : 1);
+                if (at.y() < m_paneListBottom) // the footer doesn't scroll
+                    scrollZone(paneZone(at), button == 64 ? -1 : 1);
                 paintAll();
             } else if (!m_choices.isEmpty()) move(button == 64 ? -1 : 1);
             else if (!m_mouse.down) scroll(button == 64 ? -2 : 2);
@@ -1260,6 +1415,9 @@ private:
             m_mouse.pressed = at;
             m_mouse.held.start();
             m_mouse.moved.start();
+            if (m_paneSearchActive && (at.x() >= paneWidth() || qAbs(at.y() - m_paneSearchRow) > 1)) {
+                m_paneSearchActive = false;
+            }
             m_mouse.run = under(at);
             m_mouse.inPane = at.x() < paneWidth() || inSide(at); // nothing there can be selected
             if (m_clicks > 1 && !m_mouse.run && !m_mouse.inPane) m_clicks == 2 ? selectWord(at) : selectLine(at);
@@ -1286,6 +1444,23 @@ private:
             m_mouse.released = at;
             letGo(true);
         }
+    }
+
+    // What a middle click there does (e.g. closing a closable session tab).
+    std::function<void()> middleUnder(QPoint at) {
+        const int pane = paneWidth(), left = textLeft();
+        if (inSide(at) || (at.x() >= pane && at.y() < m_above)) return {};
+        const int row = at.x() < pane ? at.y() : at.y() - m_above + m_skipped, x = at.x() < pane ? at.x() : at.x() - left;
+        for (const Frame::Hit &hit : std::as_const(at.x() < pane ? m_paneHits : m_shown.hits)) {
+            if (hit.row != row || x < hit.from || x >= hit.to) continue;
+            if (!hit.middle) return {};
+            if (at.x() >= pane) return hit.middle;
+            return [this, run = hit.middle] {
+                m_choices.clear();
+                run();
+            };
+        }
+        return {};
     }
 
     // What a click there does.
@@ -1456,6 +1631,7 @@ private:
         m_bytes.append(chunk, n);
         parse();
         refresh();
+        syncKeyTap(); // refresh() does not paint while the mouse is down
     }
 
     void parse() {
@@ -1503,6 +1679,11 @@ private:
             m_bytes.remove(0, end + 1);
             if (code.startsWith('<')) {
                 mouse(code);
+                return true;
+            }
+            if (second == '[' && (code == "I" || code == "O")) { // focus came or went: not a key
+                m_focused = code == "I";
+                syncKeyTap();
                 return true;
             }
             endGlide();
@@ -1592,7 +1773,11 @@ private:
             return refresh();
         }
         const bool marked = std::exchange(m_kept, {}).some, working = busy && busy();
-        if (!m_choices.isEmpty()) m_choices.clear();
+        if (m_paneSearchActive) {
+            m_paneSearchActive = false;
+            m_paneFilter.clear();
+            m_paneTop[0] = m_paneTop[1] = 0;
+        } else if (!m_choices.isEmpty()) m_choices.clear();
         else if (!m_question.isEmpty()) answer(false);
         else if (!menu().isEmpty()) m_menuClosed = true;
         else if (marked && !working) {} // that was all
@@ -1602,6 +1787,11 @@ private:
     }
 
     void typed(char32_t c) {
+        if (m_paneSearchActive && m_choices.isEmpty()) {
+            m_paneFilter += QString::fromUcs4(&c, 1);
+            m_paneTop[0] = m_paneTop[1] = 0;
+            return;
+        }
         if (checklist() && c == U' ') return choose();
         if (!m_choices.isEmpty()) {
             m_filter += QString::fromUcs4(&c, 1);
@@ -1625,6 +1815,28 @@ private:
     }
 
     void control(uchar c) {
+        if (m_paneSearchActive && m_choices.isEmpty()) {
+            if (c == '\r' || c == '\n') {
+                m_paneSearchActive = false;
+            } else if (c == 0x7f || c == 0x08) {
+                m_paneFilter.chop(1);
+                m_paneTop[0] = m_paneTop[1] = 0;
+            } else if (c == 0x15) {
+                m_paneFilter.clear();
+                m_paneTop[0] = m_paneTop[1] = 0;
+            } else if (c == 0x17) {
+                while (!m_paneFilter.isEmpty() && m_paneFilter.back().isSpace()) m_paneFilter.chop(1);
+                while (!m_paneFilter.isEmpty() && !m_paneFilter.back().isSpace()) m_paneFilter.chop(1);
+                m_paneTop[0] = m_paneTop[1] = 0;
+            } else if (c == 0x03) {
+                if (!copySelected()) {
+                    m_paneSearchActive = false;
+                    m_paneFilter.clear();
+                    m_paneTop[0] = m_paneTop[1] = 0;
+                }
+            }
+            return;
+        }
         if (!m_choices.isEmpty()) {
             if (c == '\r') choose();
             else if (c == 0x10) move(-1);
@@ -1645,7 +1857,7 @@ private:
             break;
         case '\r':
             if (m_chunkSize == 1 && shiftHeld()) insert(U'\n');
-            else enter();
+            else if (!onEnter || !onEnter()) enter();
             break;
         case '\n': insert(U'\n'); break;
         case '\t': complete(); break;
@@ -1705,6 +1917,11 @@ private:
 
     void paste(const QString &pasted) {
         m_lastPasteAge.start();
+        if (m_paneSearchActive && m_choices.isEmpty()) {
+            m_paneFilter += sanitized(pasted).simplified();
+            m_paneTop[0] = m_paneTop[1] = 0;
+            return;
+        }
         if (!m_choices.isEmpty()) {
             m_filter += sanitized(pasted).simplified();
             m_at = 0;
@@ -1727,7 +1944,7 @@ private:
         const QList<Command> matches = menu();
         if (matches.isEmpty()) return;
         const Command &chosen = matches[qBound(0, m_selected, matches.size() - 1)];
-        setDraft(QLatin1Char('/') + QString::fromLatin1(chosen.name) + (*chosen.args ? QStringLiteral(" ") : QString()));
+        setDraft(QLatin1Char('/') + chosen.name + (!chosen.args.isEmpty() ? QStringLiteral(" ") : QString()));
     }
 
     void enter() {
@@ -1737,7 +1954,7 @@ private:
         }
         QString text = draft();
         if (const QList<Command> matches = menu(); !matches.isEmpty()) {
-            text = QLatin1Char('/') + QString::fromLatin1(matches[qBound(0, m_selected, matches.size() - 1)].name);
+            text = QLatin1Char('/') + matches[qBound(0, m_selected, matches.size() - 1)].name;
         }
         if (text.trimmed().isEmpty()) return;
         if (m_history.isEmpty() || m_history.last() != text) m_history << text;
@@ -1856,6 +2073,7 @@ private:
     static inline bool s_side = false;  // there is something for the right pane, and it was not closed
 
     bool m_active = false;
+    bool m_focused = true; // the terminal has the keyboard, in this tab
     bool m_pasting = false;
     bool m_menuClosed = false;
     QList<char32_t> m_text;
@@ -1881,6 +2099,11 @@ private:
     } m_mouse;
     int m_paneTop[2] = {}, m_paneMax[2] = {}; // the left pane's two lists: rows scrolled past, and how many can be
     int m_historyRow = 0;                     // where the second one's header is
+    int m_paneListBottom = 0;                 // the row after the lists: the footer's, if there is one
+    QString m_paneFilter;                     // search filter for the left pane's session lists
+    bool m_paneSearchActive = false;          // whether typing goes into the left pane's search filter
+    int m_paneSearchRow = -1;                 // row of the search filter in the left pane
+    QPoint m_paneSearchCursor{1, 1};          // 1-indexed cursor position when searching in the left pane
     struct Glide {
         bool on = false, natural = false;
         Zone zone = Zone::Side;
@@ -1932,6 +2155,10 @@ private:
     QTimer m_cmdVPaste;
     bool m_cmdVDown = false;
     bool m_cmdCDown = false;
+    bool m_cmdLeftDown = false;
+    bool m_cmdRightDown = false;
+    bool m_keyTap = false;        // takes Cmd-C and the Cmd arrows before the terminal can beep at them
+    QElapsedTimer m_tapNoticeAge; // since we said why it could not start
 #endif
     Frame m_shown;
     int m_frame = 0;

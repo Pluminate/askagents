@@ -106,6 +106,7 @@ private slots:
         qputenv("PATH", QFile::encodeName(at("bin")));
         qputenv("TMPDIR", QFile::encodeName(at("tmp"))); // where the recorder puts its WAV
         qunsetenv("PL_AI_WHISPER_MODEL");
+        qputenv("PL_AI_SPEECH_HELPER", "off"); // never the real microphone or a permission prompt
     }
 
     void cleanup() {
@@ -115,6 +116,38 @@ private slots:
         if (m_hadModel) qputenv("PL_AI_WHISPER_MODEL", m_model);
         else qunsetenv("PL_AI_WHISPER_MODEL");
         m_dir.reset();
+    }
+
+    void usesTheMacHelperWithNothingInstalled() {
+        NEEDS_SHELL();
+        writeTool("helper", "case $1 in\n"
+                            "check) exit 0 ;;\n"
+                            "record) printf 'abcd'; : > \"$DIR/ready\"; exec sleep 30 ;;\n"
+                            "transcribe) echo 'said on a mac' ;;\n"
+                            "esac");
+        qputenv("PL_AI_SPEECH_HELPER", QFile::encodeName(at("bin/helper")));
+        QCOMPARE(VoiceRecorder::findTool(), at("bin/helper"));
+        QCOMPARE(SpeechToText::setupProblem(), QString());
+
+        VoiceRecorder recorder;
+        const QString path = record(recorder);
+        QCOMPARE(readFile(path).mid(44), QByteArray("abcd"));
+
+        SpeechToText speech;
+        QSignalSpy done(&speech, &SpeechToText::done);
+        speech.transcribe(path);
+        QVERIFY(done.wait(10000));
+        QCOMPARE(done.first().first().toString(), QString("said on a mac"));
+        QVERIFY(!QFile::exists(path));
+    }
+
+    void saysWhyTheMacHelperCannotBeUsed() {
+        NEEDS_SHELL();
+        writeTool("helper", "echo 'Speech recognition is not allowed.' >&2\nexit 1");
+        qputenv("PL_AI_SPEECH_HELPER", QFile::encodeName(at("bin/helper")));
+        const QString problem = SpeechToText::setupProblem();
+        if (!SpeechToText::findTool().isEmpty()) QSKIP("A real whisper-cli is installed outside PATH.");
+        QVERIFY2(problem.contains("not allowed") && problem.contains("whisper"), qPrintable(problem));
     }
 
     void recordsAValidWav() {

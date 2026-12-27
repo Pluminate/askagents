@@ -6,6 +6,11 @@
 #include <libproc.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <functional>
+#include <future>
+#include <thread>
+
 QStringList imagesOnPasteboard(NSPasteboard *board, const QString &savePath) {
     @autoreleasepool {
         // Files first: Finder puts a file's icon beside it, which would pass for the image.
@@ -84,6 +89,135 @@ bool macSeesCmdC() {
 bool macCmdCPressed() {
     constexpr CGKeyCode kKeyC = 0x08; // kVK_ANSI_C
     return macSeesCmdC() && isTerminalFrontmost() && isCommandKeyDown(kKeyC);
+}
+
+// An arrow with Cmd alone. Arrows carry the Fn and numeric pad flags by themselves, so those pass.
+static bool isCommandArrowDown(CGKeyCode key) {
+    if ((::CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskShift) != 0) return false;
+    return macSeesCmdC() && isTerminalFrontmost() && isCommandKeyDown(key);
+}
+
+static constexpr CGKeyCode kKeyLeftArrow = 0x7B;  // kVK_LeftArrow
+static constexpr CGKeyCode kKeyRightArrow = 0x7C; // kVK_RightArrow
+
+bool macCmdLeftPressed() { return isCommandArrowDown(kKeyLeftArrow); }
+bool macCmdRightPressed() { return isCommandArrowDown(kKeyRightArrow); }
+
+// Polling sees these keys but the terminal gets them too, and beeps at the ones it has no use for. An
+// event tap takes them away before it does.
+namespace {
+
+enum TappedKey { TapCopy, TapLeft, TapRight, TappedKeys }; // the numbers onKey is given
+
+struct KeyTap {
+    std::atomic<bool> focused{false}, hasSelection{false}, boxActive{false};
+    std::function<void(int)> onKey;
+    CFMachPortRef port = nullptr;
+    CFRunLoopSourceRef source = nullptr;
+    CFRunLoopRef loop = nullptr;
+    std::thread thread;
+    bool swallowed[TappedKeys] = {}; // keys whose press was taken, so their repeats and release are too
+};
+
+// Never destroyed: an exit() with the tap still running must not meet a joinable thread's destructor.
+KeyTap &keyTap() {
+    static KeyTap *tap = new KeyTap;
+    return *tap;
+}
+
+// Runs on the tap's thread, and holds up the whole keyboard until it returns.
+CGEventRef onTappedEvent(CGEventTapProxy, CGEventType type, CGEventRef event, void *) {
+    KeyTap &tap = keyTap();
+    if (type == kCGEventTapDisabledByTimeout) {
+        ::CGEventTapEnable(tap.port, true);
+        return event;
+    }
+    if (type != kCGEventKeyDown && type != kCGEventKeyUp) return event;
+
+    int key;
+    switch (::CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode)) {
+    case 0x08: key = TapCopy; break; // kVK_ANSI_C
+    case kKeyLeftArrow: key = TapLeft; break;
+    case kKeyRightArrow: key = TapRight; break;
+    default: return event;
+    }
+
+    // The release goes the way of the press, even with Cmd let go first.
+    if (type == kCGEventKeyUp) return std::exchange(tap.swallowed[key], false) ? nullptr : event;
+    // So do repeats: copying clears the selection, and the rest of a held Cmd-C would beep.
+    if (::CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0) return tap.swallowed[key] ? nullptr : event;
+
+    tap.swallowed[key] = false;
+    const CGEventFlags flags = ::CGEventGetFlags(event);
+    if ((flags & kCGEventFlagMaskCommand) == 0) return event;
+    if ((flags & (kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift)) != 0) return event;
+    if (!tap.focused || !(key == TapCopy ? tap.hasSelection : tap.boxActive)) return event;
+    // The app the key is on its way to. NSWorkspace's frontmost app only follows along where the main run
+    // loop turns, and a stale one would take another app's keys.
+    const auto target = static_cast<pid_t>(::CGEventGetIntegerValueField(event, kCGEventTargetUnixProcessID));
+    if (target <= 0 || !isAncestorProcess(target)) return event;
+
+    tap.swallowed[key] = true;
+    if (tap.onKey) tap.onKey(key);
+    return nullptr;
+}
+
+} // namespace
+
+// What decides which keys the tap takes. It takes none until told.
+void macSetKeyTapState(bool focused, bool hasSelection, bool boxActive) {
+    KeyTap &tap = keyTap();
+    tap.focused = focused;
+    tap.hasSelection = hasSelection;
+    tap.boxActive = boxActive;
+}
+
+// onKey is called on the tap's thread: 0 for Cmd-C, 1 for Cmd-Left, 2 for Cmd-Right. False when there can
+// be no tap, most often for want of the Accessibility permission, which this does not prompt for.
+bool macStartKeyTap(std::function<void(int key)> onKey) {
+    KeyTap &tap = keyTap();
+    if (tap.thread.joinable()) return true;
+    if (!macSeesCmdC() || !::CGPreflightPostEventAccess()) return false;
+    // Annotated session events say which process they are for.
+    tap.port = ::CGEventTapCreate(kCGAnnotatedSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault,
+                                  CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp), onTappedEvent, nullptr);
+    if (!tap.port) return false;
+    tap.source = ::CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap.port, 0);
+    if (!tap.source) {
+        ::CFMachPortInvalidate(tap.port);
+        ::CFRelease(std::exchange(tap.port, nullptr));
+        return false;
+    }
+    tap.onKey = std::move(onKey);
+    std::promise<CFRunLoopRef> started;
+    std::future<CFRunLoopRef> loop = started.get_future();
+    tap.thread = std::thread([&tap, started = std::move(started)]() mutable {
+        @autoreleasepool {
+            CFRunLoopRef current = ::CFRunLoopGetCurrent();
+            ::CFRunLoopAddSource(current, tap.source, kCFRunLoopCommonModes);
+            started.set_value(static_cast<CFRunLoopRef>(const_cast<void *>(::CFRetain(current))));
+            ::CFRunLoopRun();
+        }
+    });
+    tap.loop = loop.get();
+    return true;
+}
+
+// Not to be called from onKey.
+void macStopKeyTap() {
+    KeyTap &tap = keyTap();
+    macSetKeyTapState(false, false, false);
+    if (!tap.thread.joinable()) return;
+    // Queued rather than called from here: a stop that comes before the loop runs would be lost.
+    ::CFRunLoopPerformBlock(tap.loop, kCFRunLoopCommonModes, ^{ ::CFRunLoopStop(::CFRunLoopGetCurrent()); });
+    ::CFRunLoopWakeUp(tap.loop);
+    tap.thread.join();
+    ::CFMachPortInvalidate(tap.port);
+    ::CFRelease(std::exchange(tap.source, nullptr));
+    ::CFRelease(std::exchange(tap.port, nullptr));
+    ::CFRelease(std::exchange(tap.loop, nullptr));
+    tap.onKey = nullptr;
+    for (bool &swallowed : tap.swallowed) swallowed = false;
 }
 
 // The system's "natural scrolling" switch, which is on until turned off. Over SSH the mouse is another

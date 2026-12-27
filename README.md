@@ -19,7 +19,7 @@ completes a command, and Esc or Ctrl-C stops a run. `/options` (or Ctrl-O) switc
 instruction presets for the session: click a box, or press Space on it. `/model`, `/cli`,
 `/effort`, `/resume` and `/options` open a list: ↑↓ to move, type to filter, Enter to select. The agents stay above the box: green `●` is on, `○` is off, `✗` is not installed,
 red is cooling down. Click one to switch it (the IDE shares this setting). Drag over any text on screen, double-click a word or triple-click a line, to select it, and press Cmd-C (macOS)
-or Ctrl-C to copy. Over SSH and inside tmux or screen it is Ctrl-C only. With nothing selected Ctrl-C stops a run, as ever.
+or Ctrl-C to copy. Cmd-C, and Cmd-Left/Right in the input box, work without a beep only once the terminal app has Accessibility permission (System Settings, Privacy & Security, Accessibility); restart the terminal after granting it. Over SSH, inside tmux or screen, these Cmd keys do not apply: it is Ctrl-C only there. With nothing selected Ctrl-C stops a run, as ever.
 The chat has the terminal to itself: scroll with the wheel or Shift-PgUp and Shift-PgDn, and Esc goes back to the latest. On the way
 out the conversation is left in the terminal. Without the box, `/options <id> on|off` does the same. Replies are formatted; piped output stays plain. `NO_COLOR` turns colours off.
 
@@ -30,6 +30,10 @@ new sessions; `/options <name> off` skips it for one, and `/options remove <name
 The pane on the left lists the open sessions of the project: click one to switch to it, `×` to close it, or `+ new`. A terminal
 under 72 columns has no room for it, and shows them as tabs above the agents. `/close` closes the current one from the keyboard. Closing only removes the tab (in the IDE too); `/resume`
 brings the session back. Each shows its own conversation, and only sessions of the folder you are in are listed.
+In a git repository, `Commit` and `Push` buttons sit at the bottom of the pane (if the terminal is tall enough) and run in the
+background without sending a prompt to the chat. `Commit` stages your changes, generates a commit message and commits; `Push`
+pushes the current branch, pulling first if the remote rejects it and using an agent to resolve any merge conflicts before
+pushing. If an agent is already working in the same folder, the click waits for it to finish.
 After a restart, earlier sessions are under History until you open them again.
 New sessions get a title of at most 20 characters; a longer one slides through its row. Each session keeps one context, whichever agents you switch between.
 
@@ -44,17 +48,28 @@ Attach images by dropping or pasting image files, with Ctrl-V for the one on the
 images goes to an agent whose model can see them. If you chose the agent yourself, or none that is on can see, the text in
 the images is read on this computer (macOS Vision, or `tesseract` elsewhere) and sent instead.
 
-Voice input is offered only once it is set up: until a recorder, `whisper-cli` and the speech model are all found, Ctrl-R
-does nothing and `/voice` is not listed. Type `/voice setup` to see what is missing. Once set up, press Ctrl-R in the input box (or type `/voice`) to start recording from your microphone, and again to stop: what you said
-is turned into text in the box, and is not sent until you press Enter. Esc or Ctrl-C cancels voice input; switching tabs
-or leaving cancels it too. `/voice setup` offers to download the base speech model (about
-148 MB) when only the model is absent. Transcription is local, through whisper.cpp: audio never leaves this computer,
-and the only network access is that model download. You need SoX (`brew install sox` on macOS; `sudo apt install sox
-libsox-fmt-all` on Linux, where `arecord` from `alsa-utils` works instead), whisper.cpp's `whisper-cli` on PATH (`brew
-install whisper.cpp` on macOS; a release binary or a build from whisper.cpp elsewhere), and the model, saved in the
-application data directory (`models/ggml-base.bin`) or pointed to by `PL_AI_WHISPER_MODEL`. On macOS the terminal app
-asks for microphone access; if it was denied, allow it in System Settings > Privacy & Security > Microphone and restart
-the terminal.
+Press Ctrl-R in the input box to start recording from your microphone. Then Enter ends the recording and sends what you
+said, after anything already typed in the box; Ctrl-R ends it and leaves the text in the box, to check before you send
+it. Esc or Ctrl-C cancels voice input; switching tabs or leaving cancels it too. `/voice` shows whether voice input can
+work, what is missing if not, and these keys.
+
+On macOS there is nothing to install: it records and transcribes with the system's own speech recognition, on this Mac
+only (`pluminate-voice`, built beside `pluminate-ai`). The first use asks to allow the microphone and speech recognition
+for your terminal app. It listens for one language, the system's; set `PL_AI_VOICE_LOCALE` for another,
+such as `ar-SA`.
+
+Elsewhere, and on macOS when its recognition cannot be used or `PL_AI_WHISPER_MODEL` is set, transcription is
+whisper.cpp's. You need whisper.cpp's `whisper-cli` on PATH (`brew install whisper.cpp` on macOS; a release binary or a
+build from whisper.cpp elsewhere) and the model, saved in the application data directory (`models/ggml-base.bin`) or
+pointed to by `PL_AI_WHISPER_MODEL`. Outside macOS you also need SoX (`sudo apt install sox libsox-fmt-all` on Linux,
+where `arecord` from `alsa-utils` works instead). `/voice` says what is missing, and offers to download the base
+model (about 148 MB) when only that is absent. Audio never leaves this computer.
+
+Speech recognition mishears technical words, so what was heard is then checked by the cheap model that also writes tab
+titles, which gets the text, what is typed in the box and the last few messages of the session, before it is written or sent.
+The audio is not sent. Set `PL_AI_VOICE_CORRECT=off` to keep the words as they were heard.
+
+Ctrl-R works only when voice input can: otherwise it does nothing.
 
 The chat currently runs on macOS and Linux only. The recorder and speech-to-text classes are portable and include
 Windows support, but Windows chat support needs a separate port (its signal handling is POSIX-only), so voice input is
@@ -62,7 +77,8 @@ not reachable from a Windows chat yet.
 
 The agents' thinking is shown as they work, where they report it (AGY does not); `/thinking off` hides it. This setting is
 shared with the IDE. Files an agent changed are listed after its reply, and `/diff` shows the changes: each file against the
-last commit, so edits of your own that are not committed are in there too. Every turn ends with a line saying how it went:
+last commit, so edits of your own that are not committed are in there too. While another tab, or another pluminate-ai, is working in the same folder,
+only what an agent wrote with its edit tools is listed, not what it changed through shell commands. Every turn ends with a line saying how it went:
 `✓ Done`, `▲` finished with something open, `■ Stopped` or `✗ Failed`.
 
 On a wide terminal (130 columns or more beside the session list) a pane opens on the right once there is something to
@@ -113,6 +129,17 @@ The engine can remember how you like to work and give it to every agent, on all 
 The entries are plain markdown files in the app data folder (`ai/memory`), outside the repository, limited to
 2000 characters for all projects and 2000 per project. They are sent with execute, fix, plan and review prompts.
 Suggestions use the summarizer; if you configured its HTTP endpoint, your messages are sent there.
+
+## Claude skills
+
+Skills and commands from `.claude/skills` and `.claude/commands` (in the project and in `~/.claude`), and from installed,
+enabled Claude Code plugins (as `/plugin:skill`), work with every agent. Run one with `/name args` or pick it with
+`/skills`. `$ARGUMENTS`, `$ARGUMENTS[N]`, `$N` (from 0), named arguments and `${CLAUDE_SKILL_DIR}` are filled in.
+
+Skills synced from claude.ai are found too, under their plain names (Claude Code prefixes them `anthropic-skills:`).
+
+Not covered: plugins synced from claude.ai, custom paths declared in a plugin's manifest, shell injection (`` !`command` ``), and the
+`allowed-tools`, `model` and `context` frontmatter.
 
 ## Build
 

@@ -1,6 +1,7 @@
 // HarnessOrchestrator, the part that splits a request into steps and runs them.
 
 #include "MemoryStore.h"
+#include "SkillStore.h"
 #include "HarnessOrchestrator.h"
 #include "Images.h"
 #include "ModelFacts.h"
@@ -97,11 +98,16 @@ void HarnessOrchestrator::planOrRun(const QString &sessionId, const QString &pro
     auto *s = mutableSession(sessionId);
     if (!s) return;
     const QList<CliAgent> installed = AiRunner::detectInstalledClis();
-    if (!m_planning || !m_config.planSteps || installed.isEmpty()) return scoutTargetFilesIfNeeded(sessionId, prompt, contextChars);
+    const QString request = s->pendingPrompt.isEmpty() ? prompt : s->pendingPrompt;
+    // These two keep the Git step with /steps off: it checks the outcome and lets the agent run git.
+    const bool bareGit = request == QLatin1String("commit") || request == QLatin1String("push");
+    if (!m_planning || (!m_config.planSteps && !bareGit) || installed.isEmpty()) {
+        return scoutTargetFilesIfNeeded(sessionId, prompt, contextChars);
+    }
 
     PlanRun run;
     run.prompt = prompt;
-    run.request = s->pendingPrompt.isEmpty() ? prompt : s->pendingPrompt;
+    run.request = request;
     if (const auto plan = TaskPlan::fromWords(run.request)) {
         run.plan = *plan;
         m_plans[sessionId] = run;
@@ -255,6 +261,7 @@ void HarnessOrchestrator::startPlan(const QString &sessionId) {
     turn.role = QStringLiteral("user");
     turn.text = run.prompt;
     s->turns.append(turn);
+    run.writing = beginWriting(sessionId);
     run.dirty = dirtyFiles(s->effectiveCwd());
     s->state = SessionRunState::Running;
     persistSession(*s);
@@ -397,7 +404,8 @@ void HarnessOrchestrator::startStep(const QString &sessionId, int index, const S
     if (!imagesIn(prompt).isEmpty() && !modelSeesImages(route->provider, route->model)) prompt = withImagesRead(prompt, nullptr);
     const QString packet = ContextPacketBuilder::buildForProvider(view, route->provider, QString());
     const QString preamble = InstructionComposer::composePreamble(m_config, s->activePresetIds, !s->worktreePath.isEmpty(),
-                                                                  MemoryStore(s->projectPath).promptText());
+                                                                  MemoryStore(s->projectPath).promptText(),
+                                                                  SkillStore(s->projectPath).promptText());
     opts.prompt = InstructionComposer::assemblePrompt(prompt, preamble, packet);
     opts.cwd = cwd;
     opts.model = route->model;
@@ -510,6 +518,7 @@ void HarnessOrchestrator::stepFinished(const QString &sessionId, int index, cons
     recordRun(*s, QStringLiteral("execute"), work.run, usage, isError);
     const QString text = !work.run.textAccum.trimmed().isEmpty() ? work.run.textAccum.trimmed() : resultText.trimmed();
     plan.tools << work.run.toolsUsed;
+    plan.edited << work.run.filesEdited;
     for (const QString &file : std::as_const(work.run.filesTouched)) {
         if (!plan.files.contains(file)) plan.files << file;
     }
@@ -585,9 +594,15 @@ void HarnessOrchestrator::stepFinished(const QString &sessionId, int index, cons
         all.toolsUsed = plan.tools;
         all.filesTouched = {}; // the snapshot tells; a file an agent only read must not count
         all.preRunDirtyStatus = plan.dirty;
+        all.filesEdited = std::exchange(plan.edited, {});
         for (const QString &file : recordChanges(*s, all)) {
             if (!plan.changed.contains(file)) plan.changed << file;
             plan.unchecked = true;
+        }
+        // The next changes start from here, but whoever is writing now is still at it.
+        if (plan.writing) {
+            QFile::remove(plan.writing->shared);
+            noteOtherWriters(*plan.writing);
         }
         plan.dirty = dirtyFiles(s->effectiveCwd());
     }

@@ -13,11 +13,12 @@ public:
     static QList<InstructionPreset> allPresets(const HarnessConfig &cfg);
 
     // Build the common instructions preamble block for the enabled preset IDs and custom text.
-    // Returns empty string if no instructions are active.
+    // It always holds the note that other AI sessions may be working in the folder.
     static QString composePreamble(const HarnessConfig &cfg,
                                    const QStringList &activePresetIds,
                                    bool worktreeActive = false,
-                                   const QString &memory = QString());
+                                   const QString &memory = QString(),
+                                   const QString &skills = QString());
 
     // Combine optional context packet, common instructions, and user prompt into the final CLI prompt.
     static QString assemblePrompt(const QString &userPrompt,

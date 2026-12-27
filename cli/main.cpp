@@ -2,10 +2,12 @@
 // shares its settings and sessions, which is why it takes the IDE's application names.
 
 #include "harness/AiDataPaths.h"
+#include "harness/GitActions.h"
 #include "harness/HarnessOrchestrator.h"
 #include "harness/HarnessSessionStore.h"
 #include "harness/Images.h"
 #include "harness/InstructionComposer.h"
+#include "harness/SkillStore.h"
 #include "harness/MemoryStore.h"
 #include "harness/SpeechToText.h"
 #include "harness/VoiceRecorder.h"
@@ -75,7 +77,7 @@ const QList<Term::Command> chatCommands = {
     {"model", "[id|auto]", "show or choose the model"},
     {"effort", "[level|auto]", "low, medium, high, xhigh or max"},
     {"image", "[file]", "attach an image, or the one on the clipboard (Ctrl-V)"},
-    {"voice", "[setup]", "record what you say into the box (Ctrl-R); setup checks what it needs"},
+    {"voice", "", "voice input: what it needs, and its keys (Ctrl-R records)"},
     {"media", "", "see the images and videos shared in this session"},
     {"diff", "[file|all]", "show what the agents changed in this session"},
     {"review", "[focus]", "review the current git changes"},
@@ -87,6 +89,7 @@ const QList<Term::Command> chatCommands = {
     {"budget", "[level]", "saver, balanced, quality or off: which agents and models are used first"},
     {"close", "", "close this session's tab (/resume reopens it)"},
     {"memory", "[add|update|…]", "what is remembered about how you work"},
+    {"skills", "[name]", "list or run Claude skills"},
     {"options", "[id on|off]", "turn review, verify and more on or off; add your own"},
     {"help", "", "commands and keys"},
     {"exit", "", "leave (also Ctrl-D)"},
@@ -277,6 +280,7 @@ public:
         // Blank sessions that exist already belong to whoever opened them (an IDE tab, say).
         for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) m_existing.insert(s.id);
         open();
+        initGitActions();
         for (const QString &id : m_orch->openTabIds()) {
             if (!m_existing.contains(id)) m_mine.insert(id);
         }
@@ -332,7 +336,14 @@ public:
 
 private:
     enum class State { Idle, Running, Asking };
-    enum class Voice { Off, Recording, Transcribing, Downloading };
+    enum class Voice { Off, Recording, Transcribing, Correcting, Downloading };
+    enum class GitKind { Commit, Push };
+
+    struct GitJob {
+        GitKind kind = GitKind::Commit;
+        QString cwd;
+        bool operator==(const GitJob &other) const { return kind == other.kind && cwd == other.cwd; }
+    };
 
     // What was printed last. A blank line goes between one kind and another.
     enum class Block { None, Prompt, Tools, Text, Thinking, Event };
@@ -384,6 +395,7 @@ private:
             if (m_state != State::Idle) interrupted(SIGINT);
         };
         m_box.onVoice = [this] { toggleVoice(); };
+        m_box.onEnter = [this] { return sendVoice(); };
         m_box.buttons = [this] { return strip(); };
         m_box.onEof = [this] { leave(m_lastCode); };
         m_box.onOptions = [this] {
@@ -418,6 +430,14 @@ private:
             f.openPluminate = [this] { openInPluminate(false); };
             return f;
         };
+        m_box.paneFooter = [this] {
+            Term::Composer::PaneFooter f;
+            if (!branch().isEmpty()) {
+                f.commit = [this] { triggerGitAction(GitKind::Commit); };
+                f.push = [this] { triggerGitAction(GitKind::Push); };
+            }
+            return f;
+        };
         m_box.side = [this] { return sideContent(); };
         m_box.onMore = [this] { pickSession(); };
         m_box.queued = [this] { return m_queue; };
@@ -434,6 +454,7 @@ private:
             if (m_exitConfirmAge.isValid() && m_exitConfirmAge.elapsed() < 3000)
                 return QStringLiteral("  Press Ctrl-C again to exit");
             if (m_copiedAge.isValid() && m_copiedAge.elapsed() < 2500) return m_copied;
+            if (const QString git = gitNotice(); !git.isEmpty()) return git;
             return voiceNotice(); // the box redraws on its own timer, with or without a run
         };
         m_box.footer = [this] {
@@ -551,16 +572,231 @@ private:
     }
 
     void received(const QString &text) {
+        const bool busy = m_state != State::Idle || gitBlocking(activeCwd());
         // Commands do not wait for the run: what they change holds from the next message (see Later).
-        if (m_state != State::Idle && composer && command().match(text.trimmed()).hasMatch()) handle(text);
+        // A skill is a prompt, not a command: it waits its turn like one.
+        const bool skill = busy && skillPrompt(text).has_value();
+        if (!skill && busy && composer && command().match(text.trimmed()).hasMatch()) handle(text);
+        else if (skill && m_state == State::Asking) m_queue << text;
         else if (m_state == State::Asking) answer(text);
         else if (m_state == State::Running) m_queue << text;
-        else handle(text);
+        else if (gitBlocking(activeCwd()) && !text.trimmed().isEmpty()) {
+            m_queue << text;
+            if (composer) m_box.refresh();
+        } else handle(text);
     }
 
-    // Only a bare word after the slash is a command, so a path can start a prompt.
+    static QString oneLine(const QString &text) {
+        QStringList parts;
+        for (const QString &raw : Term::sanitized(text).split(QLatin1Char('\n'))) {
+            const QString trimmed = raw.trimmed();
+            if (!trimmed.isEmpty()) parts << trimmed;
+        }
+        return parts.join(QStringLiteral(" · "));
+    }
+
+    QString sessionFolder(const QString &id) const {
+        if (m_orch && !id.isEmpty()) {
+            if (const HarnessSession *s = m_orch->session(id)) {
+                const QString cwd = s->effectiveCwd();
+                if (!cwd.isEmpty()) return canonical(cwd);
+            }
+        }
+        return m_req.dir;
+    }
+
+    QString activeCwd() const { return sessionFolder(m_sid); }
+
+    bool agentWorkingIn(const QString &folder) const {
+        if (m_state == State::Running && !m_deferredConfirms.contains(m_sid) && sessionFolder(m_sid) == folder)
+            return true;
+        for (auto it = m_parked.cbegin(); it != m_parked.cend(); ++it) {
+            if (it.value().state == State::Running && !m_deferredConfirms.contains(it.key())
+                && sessionFolder(it.key()) == folder) {
+                return true;
+            }
+        }
+        if (m_orch) {
+            for (const QString &id : m_orch->openTabIds()) {
+                if (m_orch->isSessionRunning(id) && sessionFolder(id) == folder) return true;
+            }
+        }
+        return false;
+    }
+
+    bool gitBusyFor(const QString &folder) const {
+        if (!m_git || !m_git->busy()) return false;
+        for (const GitJob &job : m_gitJobs) {
+            if (job.cwd == folder) return true;
+        }
+        return false;
+    }
+
+    bool hasHeldGitFor(const QString &folder) const {
+        for (const GitJob &job : m_heldGit) {
+            if (job.cwd == folder) return true;
+        }
+        return false;
+    }
+
+    bool gitBlocking(const QString &folder) const {
+        return gitBusyFor(folder) || hasHeldGitFor(folder);
+    }
+
+    void initGitActions() {
+        m_git = std::make_unique<GitActions>(
+            [this](const QString &cwd, const QString &diff, const QString &recentSubjects,
+                   std::function<void(const QString &)> done) {
+                if (!m_orch) return done({});
+                m_orch->writeCommitMessage(cwd, diff, recentSubjects, std::move(done));
+            },
+            [this](const QString &cwd, const QStringList &files,
+                   std::function<void(bool, const QString &)> done) {
+                if (!m_orch) return done(false, QStringLiteral("No orchestrator available."));
+                m_orch->resolveConflicts(cwd, files, std::move(done));
+            },
+            this);
+        connect(m_git.get(), &GitActions::progress, this, [this](const QString &text) {
+            m_gitProgress = oneLine(text);
+            if (composer) m_box.refresh();
+        });
+        connect(m_git.get(), &GitActions::finished, this, [this](bool ok, const QString &summary) {
+            onGitFinished(ok, summary);
+        });
+    }
+
+    void triggerGitAction(GitKind kind) {
+        if (!m_git || m_quitting) return;
+        const QString cwd = activeCwd();
+        if (agentWorkingIn(cwd)) {
+            for (qsizetype i = m_heldGit.size(); i-- > 0;) {
+                if (m_heldGit[i].cwd == cwd) {
+                    if (m_heldGit[i].kind == kind) return;
+                    break;
+                }
+            }
+            m_heldGit.append(GitJob{kind, cwd});
+            if (composer) m_box.refresh();
+            return;
+        }
+        enqueueGitAction(kind, cwd);
+    }
+
+    void enqueueGitAction(GitKind kind, const QString &cwd) {
+        if (!m_git) return;
+        const GitJob job{kind, cwd};
+        if (m_git->busy() && !m_gitJobs.isEmpty() && m_gitJobs.last() == job) return;
+        m_gitJobs.append(job);
+        if (m_gitProgress.isEmpty()) {
+            m_gitProgress = kind == GitKind::Commit ? QStringLiteral("Committing…") : QStringLiteral("Pushing…");
+        }
+        if (kind == GitKind::Commit) m_git->commit(cwd);
+        else m_git->push(cwd);
+        if (composer) m_box.refresh();
+    }
+
+    void startHeldGitActions() {
+        if (!m_git || m_quitting || m_heldGit.isEmpty()) return;
+        QList<GitJob> ready;
+        for (qsizetype i = 0; i < m_heldGit.size();) {
+            if (!agentWorkingIn(m_heldGit[i].cwd)) {
+                ready.append(m_heldGit.takeAt(i));
+            } else {
+                ++i;
+            }
+        }
+        for (const GitJob &job : std::as_const(ready)) {
+            enqueueGitAction(job.kind, job.cwd);
+        }
+    }
+
+    void onGitFinished(bool ok, const QString &summary) {
+        if (!m_gitJobs.isEmpty()) m_gitJobs.removeFirst();
+        if (!m_git || !m_git->busy()) {
+            m_gitJobs.clear();
+            m_gitProgress.clear();
+        }
+        if (m_quitting) {
+            if (!m_git || !m_git->busy()) m_app.quit();
+            return;
+        }
+        const QString text = oneLine(summary);
+        if (!text.isEmpty()) {
+            m_gitResult = text;
+            m_gitResultOk = ok;
+            m_gitResultAge.start();
+            const QString line = Term::paint(QStringLiteral("  %1 ").arg(ok ? QStringLiteral("✓") : QStringLiteral("✗")),
+                                             ok ? "32" : "31")
+                + Term::paint(text, ok ? "2" : "31");
+            if (composer) composer->print(line + QLatin1Char('\n'));
+            else if (!m_midLine) err(line);
+        }
+        m_branchAge.invalidate();
+        m_diffAge.invalidate();
+        refreshDiff(m_req.dir);
+        startHeldGitActions();
+        resumeAfterGit();
+        if (composer) m_box.refresh();
+    }
+
+    void confirmOrDefer(const QString &id, const RouteProposal &proposal) {
+        if (gitBlocking(sessionFolder(id))) {
+            m_deferredConfirms.insert(id, proposal);
+            return;
+        }
+        m_orch->confirmRoute(id, proposal);
+    }
+
+    void resumeAfterGit() {
+        if (m_quitting) return;
+        for (auto it = m_deferredConfirms.begin(); it != m_deferredConfirms.end();) {
+            if (!gitBlocking(sessionFolder(it.key()))) {
+                const QString id = it.key();
+                const RouteProposal proposal = it.value();
+                it = m_deferredConfirms.erase(it);
+                if (m_orch) m_orch->confirmRoute(id, proposal);
+            } else {
+                ++it;
+            }
+        }
+        if (m_state == State::Idle && !m_queue.isEmpty() && !gitBlocking(activeCwd())) {
+            next();
+        }
+        const QStringList parkedIds = m_parked.keys();
+        for (const QString &id : parkedIds) {
+            if (m_parked.contains(id) && m_parked[id].state == State::Idle
+                && !m_parked[id].queue.isEmpty() && !gitBlocking(sessionFolder(id))) {
+                dispatchParkedQueue(id);
+            }
+        }
+    }
+
+    QString gitNotice() const {
+        if (m_git && m_git->busy()) {
+            const QString text = m_gitProgress.isEmpty() ? QStringLiteral("Working with git…") : m_gitProgress;
+            return QStringLiteral("  ") + text;
+        }
+        if (!m_heldGit.isEmpty()) {
+            bool hasCommit = false, hasPush = false;
+            for (const GitJob &job : m_heldGit) {
+                if (job.kind == GitKind::Commit) hasCommit = true;
+                else hasPush = true;
+            }
+            const QString what = (hasCommit && hasPush) ? QStringLiteral("Commit and push")
+                : hasCommit                             ? QStringLiteral("Commit")
+                                                        : QStringLiteral("Push");
+            return QStringLiteral("  %1 waiting for the running agent…").arg(what);
+        }
+        if (m_gitResultAge.isValid() && m_gitResultAge.elapsed() < 5000 && !m_gitResult.isEmpty()) {
+            return QStringLiteral("  %1 %2").arg(m_gitResultOk ? QStringLiteral("✓") : QStringLiteral("✗"), m_gitResult);
+        }
+        return {};
+    }
+
+    // Only a bare command or skill name after the slash is a command, so a path can start a prompt.
     static const QRegularExpression &command() {
-        static const QRegularExpression pattern(QStringLiteral("^/([a-z]+)(?:\\s+(.*))?$"));
+        static const QRegularExpression pattern(QStringLiteral("^/([a-zA-Z0-9][a-zA-Z0-9_:-]*)(?:\\s+(.*))?$"),
+                                                QRegularExpression::DotMatchesEverythingOption);
         return pattern;
     }
 
@@ -582,7 +818,7 @@ private:
         const QStringList lines = Term::sanitized(message).split(QLatin1Char('\n'));
         QString shown = QStringLiteral("\n");
         for (int i = 0; i < lines.size(); ++i) {
-            shown += Term::paint(i == 0 ? QStringLiteral("> ") : QStringLiteral("  "), "1;36") + Term::paint(lines[i], "1") + QLatin1Char('\n');
+            shown += Term::paint(i == 0 ? QStringLiteral("> ") : QStringLiteral("  "), "1;36") + Term::paintQuoted(lines[i], "1") + QLatin1Char('\n');
         }
         out(shown);
     }
@@ -611,6 +847,8 @@ private:
             agentsCommand(arg);
         } else if (name == QLatin1String("memory")) {
             if (memoryCommand(arg)) return; // asks an agent
+        } else if (name == QLatin1String("skills")) {
+            if (skillsCommand(arg)) return; // runs a skill
         } else if (name == QLatin1String("options")) {
             optionsCommand(arg);
         } else if (name == QLatin1String("status")) {
@@ -639,6 +877,9 @@ private:
             if (modelCommand(arg)) return; // lists asynchronously
         } else if (name == QLatin1String("effort")) {
             effortCommand(arg);
+        } else if (const auto skill = SkillStore(m_req.dir).find(name); skill && skill->userInvocable) {
+            runSkill(*skill, arg);
+            return;
         } else {
             err(QStringLiteral("Unknown command /%1. /help lists them.").arg(name));
         }
@@ -648,9 +889,9 @@ private:
     void help() {
         refreshVoice();
         for (const Term::Command &command : chatCommands) {
-            if ((!composer || !m_voiceReady) && QLatin1String(command.name) == QLatin1String("voice")) continue;
-            const QString usage = QStringLiteral("/%1 %2").arg(QLatin1String(command.name), QLatin1String(command.args));
-            err(QStringLiteral("  ") + Term::paint(usage.leftJustified(22), "36") + QLatin1String(command.help));
+            if (!composer && command.name == QLatin1String("voice")) continue;
+            const QString usage = QStringLiteral("/%1 %2").arg(command.name, command.args);
+            err(QStringLiteral("  ") + Term::paint(usage.leftJustified(22), "36") + command.help);
         }
         if (composer) {
             err(Term::paint(QStringLiteral("  Enter sends · Shift-Enter, Alt-Enter or Ctrl-J new line · Cmd-←/→ line start/end · ↑↓ history · Tab completes\n"
@@ -660,7 +901,7 @@ private:
                                            "  Ctrl-O options, which you can click\n"
                                            "  The wheel or Shift-PgUp and Shift-PgDn scroll · dragging, a double or a triple click selects, and %1 copies that\n"
                                            "  Esc or Ctrl-C stops a run · Ctrl-C clears the box · Ctrl-D leaves").arg(Term::Composer::copyKey(),
-                     m_voiceReady ? QStringLiteral("  Ctrl-R records your voice, and again writes it into the box · Esc cancels\n")
+                     m_voiceReady ? QStringLiteral("  Ctrl-R records your voice · then Enter sends it, Ctrl-R puts it in the box, Esc cancels\n")
                                   : QString()), "2"));
         }
     }
@@ -777,22 +1018,21 @@ private:
     void recap(const HarnessSession &stored) {
         err(Term::paint(QStringLiteral("Resumed: ") + Term::sanitized(stored.title), "1"));
         err(Term::paint(QStringLiteral("  ") + setup(), "2"));
-        // Attachments come first in a turn's text, as blocks written for the agent.
-        static const QRegularExpression blocks(QStringLiteral(R"(^\s*(?:<(\w+)>.*?</\1>\s*)+)"),
-                                               QRegularExpression::DotMatchesEverythingOption);
-        for (const SessionTurn &turn : stored.turns.mid(qMax(0, stored.turns.size() - 2))) {
-            const bool user = turn.role == QLatin1String("user");
-            QString text = turn.text;
-            if (user) text.remove(blocks);
+        QString asked, answered;
+        for (const TimelineEvent &ev : stored.timeline) {
+            if (ev.kind == TimelineEventKind::UserMessage) asked = ev.body, answered.clear();
+            else if (ev.kind == TimelineEventKind::AssistantText) answered = ev.body;
+        }
+        for (const auto &[mark, text] : {std::pair{QStringLiteral("  > "), asked}, std::pair{QStringLiteral("  ⏺ "), answered}}) {
             const QString first = Term::sanitized(text.trimmed()).section(QLatin1Char('\n'), 0, 0).left(100);
-            err(Term::paint((user ? QStringLiteral("  > ") : QStringLiteral("  ⏺ ")) + first, "2"));
+            if (!first.isEmpty()) err(Term::paint(mark + first, "2"));
         }
     }
 
     // Each tab has the screen to itself. What was printed in the one being left is kept for coming back.
     void turnTo(const QString &id) {
         // What was being said belongs to the tab being left. A model download can go on.
-        if (m_voice == Voice::Recording || m_voice == Voice::Transcribing) cancelVoice();
+        if (m_voice != Voice::Off && m_voice != Voice::Downloading) cancelVoice();
         const QString from = std::exchange(m_sid, id); // first: turning the page paints what goes with the new one
         m_opened.insert(id);
         if (composer) {
@@ -1378,12 +1618,13 @@ private:
             } else if (state != State::Idle) {
                 mark = QStringLiteral("?");
                 if (!current) code = "1;33"; // it needs you
-            } else if (m_parked.contains(id)) {
+            } else if (m_parked.contains(id) && !m_parked.value(id).missed.isEmpty()) {
                 mark = QStringLiteral("●");
                 code = "32";
             }
             items << Term::Composer::Item{mark, code, tabTitle(s.title, width), current,
-                                          [this, id] { if (id != m_sid) resumeCommand(id); }, [this, id] { closeTab(id); }, running, markCode};
+                                          [this, id] { if (id != m_sid) resumeCommand(id); }, [this, id] { closeTab(id); }, running, markCode,
+                                          Term::sanitized(s.title).simplified()};
         }
         return items;
     }
@@ -1410,8 +1651,8 @@ private:
             const QString text = (item.current ? QStringLiteral("▸ ") : QString()) + (item.running ? m_box.spinner() + QLatin1Char(' ')
                     : item.mark.isEmpty() ? QString() : item.mark + QLatin1Char(' '))
                 + item.title;
-            buttons << Term::Button{item.current ? QLatin1Char(' ') + text + QLatin1Char(' ') : text, item.markCode ? item.markCode : item.code, item.open};
-            buttons << Term::Button{QStringLiteral("×"), "2", item.close, true};
+            buttons << Term::Button{item.current ? QLatin1Char(' ') + text + QLatin1Char(' ') : text, item.markCode ? item.markCode : item.code, item.open, false, false, item.close};
+            buttons << Term::Button{QStringLiteral("×"), "2", item.close, true, false, item.close};
         }
         if (items.size() > shown) {
             buttons << Term::Button{QStringLiteral("+%1 more").arg(items.size() - shown), "2", [this] { pickSession(); }};
@@ -1491,11 +1732,17 @@ private:
         connect(&m_recorder, &VoiceRecorder::failed, this, [this](const QString &message) { voiceFailed(message); });
         connect(&m_speech, &SpeechToText::failed, this, [this](const QString &message) { voiceFailed(message); });
         connect(&m_speech, &SpeechToText::done, this, [this](const QString &text) {
-            m_voice = Voice::Off;
-            // Into the box, never sent: it is for the user to read over first.
-            const QString draft = m_box.draft();
-            const bool apart = draft.isEmpty() || draft.back().isSpace();
-            m_box.type((apart ? QString() : QStringLiteral(" ")) + Term::sanitized(text));
+            if (qgetenv("PL_AI_VOICE_CORRECT") == "off") return writeDictation(text);
+            m_voice = Voice::Correcting;
+            const int run = ++m_voiceRun;
+            // Whichever comes first, the answer or the limit; neither after Esc.
+            const auto write = [this, run](const QString &result) {
+                if (run != m_voiceRun || m_voice != Voice::Correcting) return;
+                ++m_voiceRun;
+                writeDictation(result);
+            };
+            QTimer::singleShot(20000, this, [write, text] { write(text); });
+            m_orch->correctTranscript(m_sid, text, m_box.draft(), write);
         });
         connect(&m_speech, &SpeechToText::downloadProgress, this, [this](qint64 received, qint64 total) {
             m_received = received;
@@ -1505,20 +1752,123 @@ private:
             m_voice = Voice::Off;
             refreshVoice();
             err(m_voiceReady ? QStringLiteral("  The speech model is downloaded. Ctrl-R records.")
-                             : QStringLiteral("  The speech model is downloaded. /voice setup says what else is needed."));
+                             : QStringLiteral("  The speech model is downloaded. /voice says what else is needed."));
         });
     }
 
-    // Voice input is offered only once everything it needs is here.
+    // Ctrl-R works only once everything voice input needs is here; /voice says what is missing.
     void refreshVoice() {
         m_voiceReady = !VoiceRecorder::findTool().isEmpty() && SpeechToText::setupProblem().isEmpty();
         m_box.commands.clear();
+        QSet<QString> builtIns;
         for (const Term::Command &command : chatCommands) {
-            if (m_voiceReady || QLatin1String(command.name) != QLatin1String("voice")) m_box.commands << command;
+            builtIns.insert(command.name.toLower());
+            m_box.commands << command;
+        }
+        for (const ClaudeSkill &skill : SkillStore(m_req.dir).list()) {
+            if (!skill.userInvocable || builtIns.contains(skill.name.toLower())) continue;
+            m_box.commands << Term::Command{
+                skill.name,
+                skill.argumentHint,
+                skill.description.isEmpty() ? QStringLiteral("Claude skill (%1)").arg(skill.scope) : skill.description
+            };
         }
     }
 
-    // Ctrl-R and /voice: starts recording, or ends it to be written down.
+    void runSkill(const ClaudeSkill &skill, const QString &arg) {
+        // The line stands for the skill, on screen and in the queue; send() makes the prompt of it.
+        const QString line = (isBuiltIn(skill.name) ? QStringLiteral("/skills ") : QStringLiteral("/")) + skill.name
+            + (arg.isEmpty() ? QString() : QLatin1Char(' ') + arg);
+        if (m_state != State::Idle || gitBlocking(activeCwd())) {
+            m_queue << line;
+            err(Term::paint(QStringLiteral("  Queued skill /%1").arg(skill.name), "2"));
+            return;
+        }
+        submit(line);
+    }
+
+    static bool isBuiltIn(const QString &name) {
+        for (const Term::Command &command : chatCommands) {
+            if (name.compare(command.name, Qt::CaseInsensitive) == 0) return true;
+        }
+        return name == QLatin1String("exit") || name == QLatin1String("quit");
+    }
+
+    // The prompt for "/name args" or "/skills name args"; none for anything else.
+    std::optional<QString> skillPrompt(const QString &line) const {
+        auto m = command().match(line.trimmed());
+        if (m.hasMatch() && m.captured(1) == QLatin1String("skills")) {
+            m = command().match(QLatin1Char('/') + m.captured(2).trimmed());
+        } else if (m.hasMatch() && isBuiltIn(m.captured(1))) {
+            return std::nullopt;
+        }
+        if (!m.hasMatch()) return std::nullopt;
+        const auto skill = SkillStore(m_req.dir).find(m.captured(1));
+        if (!skill || !skill->userInvocable) return std::nullopt;
+        return SkillStore::expand(*skill, m.captured(2).trimmed());
+    }
+
+    bool skillsCommand(const QString &arg) {
+        const QList<ClaudeSkill> skills = SkillStore(m_req.dir).list();
+        if (!arg.isEmpty()) {
+            const int sp = arg.indexOf(QLatin1Char(' '));
+            const QString skillName = sp < 0 ? arg : arg.left(sp);
+            const QString skillArg = sp < 0 ? QString() : arg.mid(sp + 1).trimmed();
+            if (const auto skill = SkillStore(m_req.dir).find(skillName); skill && skill->userInvocable) {
+                runSkill(*skill, skillArg);
+                return true;
+            }
+            err(QStringLiteral("Unknown skill '%1'. /skills lists available skills.").arg(skillName));
+            return false;
+        }
+        if (skills.isEmpty()) {
+            err(QStringLiteral("No Claude skills found in .claude/skills, .claude/commands, ~/.claude/skills or ~/.claude/commands."));
+            return false;
+        }
+        if (composer) {
+            QList<Term::Choice> choices;
+            for (const ClaudeSkill &s : skills) {
+                if (!s.userInvocable) continue;
+                const QString hint = QStringLiteral("[%1]%2")
+                    .arg(s.scope, s.description.isEmpty() ? QString() : QStringLiteral(" ") + s.description);
+                choices << Term::Choice{QStringLiteral("/") + s.name, hint, [this, s] {
+                    if (m_state == State::Idle && !gitBlocking(activeCwd())) echo(QStringLiteral("/") + s.name); // a queued one is echoed in its turn
+                    runSkill(s, QString());
+                }};
+            }
+            if (!choices.isEmpty()) {
+                m_box.pick(QStringLiteral("Claude skills"), choices);
+                return false;
+            }
+        }
+        for (const ClaudeSkill &s : skills) {
+            const QString tag = QStringLiteral("[%1]").arg(s.scope);
+            err(QStringLiteral("  ") + Term::paint((QStringLiteral("/") + s.name).leftJustified(24) + QLatin1Char(' '), "36")
+                + Term::paint(tag.leftJustified(10), "2") + s.description);
+        }
+        return false;
+    }
+
+    // Into the box, for the user to read over, unless Enter asked for it to be sent.
+    void writeDictation(const QString &text) {
+        m_voice = Voice::Off;
+        const bool send = std::exchange(m_voiceSend, false);
+        const QString said = Term::sanitized(text);
+        const QString draft = m_box.draft();
+        const bool apart = draft.isEmpty() || draft.back().isSpace();
+        m_box.type((apart ? QString() : QStringLiteral(" ")) + said);
+        if (send && !said.trimmed().isEmpty()) m_box.submit();
+    }
+
+    // Enter while recording sends what was said, once it is written down. False if it is not voice input's.
+    bool sendVoice() {
+        if (m_voice == Voice::Off || m_voice == Voice::Downloading) return false;
+        m_voiceSend = true;
+        if (m_voice == Voice::Recording) finishRecording();
+        return true; // held until the words are there, so the box does not go without them
+    }
+
+    // Ctrl-R: starts recording, or ends it to be written down.
     void toggleVoice() {
         if (!composer) return err(QStringLiteral("Voice input needs the full-screen chat."));
         if (m_voice == Voice::Recording) return finishRecording();
@@ -1528,6 +1878,7 @@ private:
         if (!m_voiceReady) return;
         QString problem;
         if (!m_recorder.start(&problem)) return voiceFailed(problem);
+        m_voiceSend = false;
         m_voice = Voice::Recording;
     }
 
@@ -1538,6 +1889,7 @@ private:
 
     void voiceFailed(const QString &message) {
         m_voice = Voice::Off;
+        m_voiceSend = false;
         err(Term::sanitized(message));
     }
 
@@ -1545,6 +1897,8 @@ private:
     bool cancelVoice() {
         if (m_voice == Voice::Off) return false;
         m_voice = Voice::Off;
+        m_voiceSend = false;
+        ++m_voiceRun;
         m_recorder.cancel();
         m_speech.cancel();
         return true;
@@ -1561,22 +1915,20 @@ private:
     QString voiceNotice() const {
         // A question keeps its own hint: Esc declines it.
         if (m_voice == Voice::Off || m_state == State::Asking) return {};
-        if (m_voice == Voice::Recording) return QStringLiteral("  Recording… Ctrl-R to finish, Esc to cancel");
+        if (m_voice == Voice::Recording) return QStringLiteral("  Recording… Enter sends, Ctrl-R to review, Esc cancels");
         if (m_voice == Voice::Transcribing) return QStringLiteral("  Transcribing…");
+        if (m_voice == Voice::Correcting) return QStringLiteral("  Checking the words…");
         QString text = QStringLiteral("  Downloading the speech model…");
         if (m_total > 0) text += QStringLiteral(" %1% of %2 MB").arg(m_received * 100 / m_total).arg((m_total + 500000) / 1000000);
         if (m_state == State::Idle) text += QStringLiteral(" · Esc to cancel");
         return text;
     }
 
+    // /voice: whether voice input can work, what is missing if not, and the keys.
     void voiceCommand(const QString &arg) {
         refreshVoice();
-        if (arg.isEmpty()) {
-            if (composer && m_voice == Voice::Off && !m_voiceReady)
-                return err(QStringLiteral("  Voice input is not set up. /voice setup says what is needed."));
-            return toggleVoice();
-        }
-        if (arg != QLatin1String("setup")) return err(QStringLiteral("Use /voice to start and stop recording, or /voice setup."));
+        if (!arg.isEmpty() && arg != QLatin1String("setup")) return err(QStringLiteral("Use /voice on its own."));
+        if (!composer) return err(QStringLiteral("Voice input needs the full-screen chat."));
         if (m_voice == Voice::Downloading) return err(QStringLiteral("  The speech model is still downloading."));
         const bool recorder = !VoiceRecorder::findTool().isEmpty();
         if (!recorder) {
@@ -1586,9 +1938,11 @@ private:
         }
         const QString problem = SpeechToText::setupProblem();
         if (!problem.isEmpty()) err(Term::sanitized(problem));
-        else if (recorder) err(QStringLiteral("  Voice input is ready. Ctrl-R records."));
+        else if (recorder) err(QStringLiteral("  Voice input is ready.\n"
+                                              "  Ctrl-R starts recording. Then: Enter sends what you said, Ctrl-R puts it in the\n"
+                                              "  box to check first, Esc cancels."));
         // Offered only when the model is all that is missing, and is the one that can be fetched.
-        if (!composer || !recorder || problem.isEmpty() || SpeechToText::findTool().isEmpty()
+        if (!recorder || problem.isEmpty() || SpeechToText::findTool().isEmpty()
             || !qEnvironmentVariableIsEmpty("PL_AI_WHISPER_MODEL") || m_voice != Voice::Off) {
             return;
         }
@@ -1610,9 +1964,10 @@ private:
         // A command that answers late may find that a prompt has started a run meanwhile.
         if (m_state != State::Idle) return;
         if (!m_queue.isEmpty()) {
+            if (gitBlocking(activeCwd())) return askForPrompt();
             // From the event loop, so a long piped script does not recurse.
             QTimer::singleShot(0, this, [this] {
-                if (m_state == State::Idle && !m_queue.isEmpty()) handle(m_queue.takeFirst());
+                if (m_state == State::Idle && !m_queue.isEmpty() && !gitBlocking(activeCwd())) handle(m_queue.takeFirst());
             });
         } else if (m_closed) {
             quit(m_lastCode);
@@ -1631,8 +1986,10 @@ private:
     }
 
     bool reviewCommand(const QString &arg) {
-        if (m_state != State::Idle) {
-            err(QStringLiteral("Wait for the current run to finish before running /review."));
+        if (m_state != State::Idle || gitBlocking(activeCwd())) {
+            err(m_state != State::Idle
+                    ? QStringLiteral("Wait for the current run to finish before running /review.")
+                    : QStringLiteral("Wait for the git action to finish before running /review."));
             return false;
         }
         if (enabledClis().isEmpty() && !AiRunner::detectInstalledClis().isEmpty()) {
@@ -1688,8 +2045,20 @@ private:
     }
 
     bool send(const QString &id, const QString &prompt) {
+        const QStringList attached = std::exchange(m_attached, {});
+        QStringList files = attached;
+        const std::optional<QString> skill = skillPrompt(prompt);
+        const QString text = withImages(skill.value_or(prompt), files);
+        // For a skill the session records what was typed.
+        QStringList unused = attached;
+        const QString shown = skill ? withImages(prompt, unused) : QString();
+        m_budget.reset(); // read again now
+        return m_orch->submitPrompt(id, text, 0, files, {}, shown);
+    }
+
+    // Puts the names of the images where "[Image #1]" stands, and adds their files to the list.
+    QString withImages(const QString &prompt, QStringList &files) const {
         static const QRegularExpression placeholder(QStringLiteral("\\[Image #(\\d+)\\]"));
-        QStringList files = std::exchange(m_attached, {});
         QString text;
         for (const QString &file : std::as_const(files)) text += QStringLiteral("[Image: %1] ").arg(QFileInfo(file).fileName());
         qsizetype at = 0;
@@ -1707,8 +2076,7 @@ private:
             if (!files.contains(file)) files << file;
         }
         text += prompt.mid(at);
-        m_budget.reset(); // read again now
-        return m_orch->submitPrompt(id, text, 0, files);
+        return text;
     }
 
     // Where the IDE keeps its pasted images too.
@@ -2349,6 +2717,7 @@ private:
         applyLater(m_sid);
         m_state = State::Idle;
         m_lastCode = code;
+        startHeldGitActions();
         if (m_req.chat) next();
         else quit(code);
     }
@@ -2356,6 +2725,18 @@ private:
     void quit(int code) {
         cancelVoice(); // no recorder is left running
         m_code = code;
+        m_heldGit.clear();
+        m_deferredConfirms.clear();
+        if (m_git && m_git->busy()) {
+            if (m_quitting) return;
+            m_quitting = true;
+            m_git->cancel();
+            if (m_git->busy()) {
+                // Wait briefly for an in-flight `git merge --abort` to finish before leaving the loop.
+                QTimer::singleShot(5000, this, [this] { m_app.quit(); });
+                return;
+            }
+        }
         m_app.quit();
     }
 
@@ -2380,7 +2761,8 @@ private:
 
     // Sets the current tab aside, its run carrying on.
     void park() {
-        if (m_sid.isEmpty() || m_state == State::Idle) return;
+        if (m_sid.isEmpty() && !m_queue.isEmpty()) newSession();
+        if (m_sid.isEmpty() || (m_state == State::Idle && m_queue.isEmpty())) return;
         if (m_state == State::Asking) m_box.dismiss();
         Parked parked;
         parked.markdown = std::exchange(m_markdown, {});
@@ -2465,7 +2847,18 @@ private:
             m_markdown.reset();
             conclude(line);
         };
+        startHeldGitActions();
         if (parked.queue.isEmpty()) return notice(id, QStringLiteral("has finished"));
+        if (gitBlocking(sessionFolder(id))) return;
+        dispatchParkedQueue(id);
+    }
+
+    void dispatchParkedQueue(const QString &id) {
+        if (!m_parked.contains(id)) return;
+        Parked &parked = m_parked[id];
+        if (parked.state != State::Idle || parked.queue.isEmpty()) return;
+        if (gitBlocking(sessionFolder(id))) return;
+        const HarnessSession *s = m_orch->session(id);
         const QString text = parked.queue.takeFirst();
         parked.state = State::Running;
         parked.findings = 0;
@@ -2474,8 +2867,14 @@ private:
         parked.tally = tallyFrom(s);
         parked.missed << [this, text] { echo(text); };
         QTimer::singleShot(0, this, [this, id, text] {
-            if (m_parked.contains(id) && !send(id, text)) m_parked[id].state = State::Idle;
-            else if (!m_parked.contains(id) && id == m_sid) send(id, text);
+            if (m_parked.contains(id)) {
+                if (!send(id, text)) {
+                    m_parked[id].state = State::Idle;
+                    startHeldGitActions();
+                }
+            } else if (id == m_sid) {
+                if (!send(id, text)) finishTurn(Busy);
+            }
         });
     }
 
@@ -2485,7 +2884,7 @@ private:
         const QString reply = text.trimmed().toLower();
         m_state = State::Running;
         if (reply.isEmpty() || reply.startsWith(QLatin1Char('y'))) {
-            m_orch->confirmRoute(m_sid, m_proposal);
+            confirmOrDefer(m_sid, m_proposal);
         } else {
             m_declined = true;
             if (composer) err(Term::paint(QStringLiteral("  Not run."), "2"));
@@ -2494,6 +2893,7 @@ private:
     }
 
     void interrupted(int sig) {
+        if (m_quitting) return;
         if (composer && sig == SIGINT && m_box.copySelected()) return; // once: the next one stops or leaves
         if (composer && sig == SIGINT && m_box.closeList()) return;
         if (sig == SIGINT && dropVoice()) return;
@@ -2521,6 +2921,7 @@ private:
             return;
         }
         m_stopping = true;
+        m_deferredConfirms.remove(m_sid);
         m_spinner.stop();
         m_input.cancel();
         endLine();
@@ -2536,8 +2937,8 @@ private:
             return;
         }
         // Scouting and summaries have no run to stop: replacing the engine ends them too,
-        // unless other tabs need it.
-        if (!othersRunning()) {
+        // unless other tabs or a background git action need it.
+        if (!othersRunning() && (!m_git || !m_git->busy())) {
             m_orch.reset();
             open();
             m_orch->openSession(m_sid);
@@ -2727,7 +3128,7 @@ private:
             // Answered from the event loop, after the orchestrator has finished proposing.
             QTimer::singleShot(0, this, [this, id, proposal] {
                 if (m_req.yes) {
-                    m_orch->confirmRoute(id, proposal);
+                    confirmOrDefer(id, proposal);
                 } else if (id != m_sid) {
                     if (!m_parked.contains(id)) return;
                     m_parked[id].proposal = proposal;
@@ -2745,8 +3146,11 @@ private:
             if (id == m_sid && m_state != State::Idle) {
                 if (m_turn.elapsed() > 10000) alert(id, QStringLiteral("has finished")); // a quick reply is seen anyway
                 settled();
+            } else if (m_parked.value(id).state != State::Idle) {
+                settledElsewhere(id);
+            } else {
+                startHeldGitActions();
             }
-            else if (m_parked.value(id).state != State::Idle) settledElsewhere(id);
         });
     }
 
@@ -2891,6 +3295,12 @@ private:
 
     // Finished sessions should not pile up as tabs in the IDE, nor blank ones at all.
     void cleanUp() {
+        m_heldGit.clear();
+        m_deferredConfirms.clear();
+        if (m_git) {
+            m_git->cancel();
+            m_git.reset();
+        }
         if (!m_orch) return;
         for (const QString &id : m_later.keys()) applyLater(id);
         QStringList blank;
@@ -2908,6 +3318,15 @@ private:
     const Request m_req;
     const bool m_interactive;
     std::unique_ptr<HarnessOrchestrator> m_orch;
+    std::unique_ptr<GitActions> m_git;
+    QList<GitJob> m_gitJobs;
+    QList<GitJob> m_heldGit;
+    QMap<QString, RouteProposal> m_deferredConfirms;
+    QString m_gitProgress;
+    QString m_gitResult;
+    bool m_gitResultOk = true;
+    QElapsedTimer m_gitResultAge;
+    bool m_quitting = false;
     Input m_input;
     Term::Spinner m_spinner;
     Term::Composer m_box;
@@ -2915,6 +3334,8 @@ private:
     SpeechToText m_speech;
     Voice m_voice = Voice::Off;
     bool m_voiceReady = false;
+    bool m_voiceSend = false; // Enter ended the recording
+    int m_voiceRun = 0; // tells a late correction from the one awaited
     qint64 m_received = 0; // of the model download
     qint64 m_total = 0;
     QElapsedTimer m_turn;

@@ -11,6 +11,8 @@
 #include "../FastHttpClient.h"
 #include "../GoalWorkflow.h"
 
+#include <QFile>
+#include <QLockFile>
 #include <QMap>
 #include <QObject>
 #include <QSet>
@@ -110,7 +112,8 @@ public:
 
     // Task execution & orchestration. False when nothing was started.
     bool submitPrompt(const QString &sessionId, const QString &prompt, int contextChars = 0,
-                      const QStringList &attachedPaths = {}, const QString &scopedCommit = {});
+                      const QStringList &attachedPaths = {}, const QString &scopedCommit = {},
+                      const QString &shownAs = {}); // what the user typed, if the prompt was made from it
     void confirmRoute(const QString &sessionId, const RouteProposal &proposal);
     void cancelPendingRoute(const QString &sessionId);
     void stopSession(const QString &sessionId);
@@ -124,9 +127,18 @@ public:
     void runFixRemainingVerify(const QString &sessionId);
     void ignoreReviewFindings(const QString &sessionId);
     void compactNow(const QString &sessionId);
+    // Has a cheap model put right the words that speech recognition misheard, going by the session's last
+    // turns and what is already typed. `done` gets what was heard when there is no model, or no usable answer.
+    void correctTranscript(const QString &sessionId, const QString &heard, const QString &draft,
+                           std::function<void(const QString &text)> done);
     // Queues changes to what is remembered, from the user's own messages, for them to accept.
     void suggestMemories(const QString &sessionId, const QString &projectPath, qint64 since,
                          std::function<void(int added, const QString &error)> done);
+    // Background git helpers: neither touches sessions, turns, timeline events, or chat output.
+    void writeCommitMessage(const QString &cwd, const QString &diff, const QString &recentSubjects,
+                            std::function<void(const QString &message)> done);
+    void resolveConflicts(const QString &cwd, const QStringList &files,
+                          std::function<void(bool ok, const QString &error)> done);
     void reinjectFullHistory(const QString &sessionId);
     bool revertFile(const QString &sessionId, const QString &relPath, QString *errorOut = nullptr);
     bool mergeWorktree(const QString &sessionId, QString *errorOut = nullptr);
@@ -160,6 +172,14 @@ private:
         Plan
     };
 
+    // A session's claim to be writing in a checkout, for as long as anything holds it.
+    struct WritingMark {
+        QLockFile lock;
+        QString shared; // exists once another session has written there too
+        WritingMark(const QString &base) : lock(base + QStringLiteral(".writing")), shared(base + QStringLiteral(".shared")) {}
+        ~WritingMark() { QFile::remove(shared); }
+    };
+
     struct ActiveRun {
         AiProcess *process = nullptr;
         RunPhase phase = RunPhase::Execute;
@@ -169,6 +189,8 @@ private:
         QString reasoningAccum;
         QStringList toolsUsed;
         QStringList filesTouched;
+        QStringList filesEdited;   // absolute paths its edit tools wrote to
+        std::shared_ptr<WritingMark> writing; // held by a run that may write
         QMap<QString, QString> preRunDirtyStatus; // path -> porcelain+diff fingerprint before run
         QString verifyScreenshotPath;
         QString verifyTargetLabel;
@@ -206,6 +228,8 @@ private:
         QStringList changed;
         QStringList tools;
         QStringList files;
+        QStringList edited;        // as ActiveRun::filesEdited, since the last changes shown
+        std::shared_ptr<WritingMark> writing; // from the start of the plan: its snapshot spans the steps
         QSet<QString> conversations; // native sessions this plan has used
         std::optional<CliAgent> main;
         bool started = false;
@@ -217,6 +241,11 @@ private:
 
     void ensureWorktree(HarnessSession &s);
     static QMap<QString, QString> dirtyFiles(const QString &cwd);
+    // Git cannot say who changed a file, so sessions writing in one checkout are noted on disk,
+    // where other processes see it too.
+    std::shared_ptr<WritingMark> beginWriting(const QString &sessionId);
+    // Notes on both sides who else is writing in this checkout right now.
+    void noteOtherWriters(const WritingMark &mine) const;
     void noteTool(HarnessSession &s, ActiveRun &r, const QString &tool, const QString &detail, const QString &display,
                   int step = -1, bool quiet = false);
     void noteRateLimit(HarnessSession &s, ActiveRun &r, const QString &detail, qint64 resetsAt);
@@ -276,6 +305,7 @@ private:
     // Shared with the hold tokens, which can outlive this object's members.
     std::shared_ptr<QMap<QString, int>> m_holds = std::make_shared<QMap<QString, int>>();
     std::map<QString, std::unique_ptr<QLockFile>> m_locks;
+    std::map<QString, std::weak_ptr<WritingMark>> m_writing; // by session
     QMap<QString, ActiveRun> m_activeRuns;
     std::map<QString, PlanRun> m_plans;
     bool m_planning = false;

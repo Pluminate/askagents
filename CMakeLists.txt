@@ -27,6 +27,7 @@ qt_add_library(pluminate_harness STATIC
   harness/ComplexityClassifier.cpp
   harness/InstructionComposer.cpp
   harness/MemoryStore.cpp
+  harness/SkillStore.cpp
   harness/ContextPacketBuilder.cpp
   harness/ScopeContext.cpp
   harness/ScreenshotCodeLocator.cpp
@@ -34,7 +35,8 @@ qt_add_library(pluminate_harness STATIC
   harness/WorktreeManager.cpp
   harness/HarnessOrchestrator.cpp
   harness/VoiceRecorder.cpp
-  harness/SpeechToText.cpp)
+  harness/SpeechToText.cpp
+  harness/GitActions.cpp)
 target_include_directories(pluminate_harness PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/harness)
@@ -42,6 +44,18 @@ target_link_libraries(pluminate_harness PUBLIC Qt6::Core Qt6::Network)
 if(APPLE)
   target_sources(pluminate_harness PRIVATE harness/ScreenshotOcr_mac.mm)
   target_link_libraries(pluminate_harness PUBLIC "-framework Vision" "-framework AppKit")
+  # Voice input with macOS's own recognition, looked up beside the executables.
+  add_executable(pluminate-voice harness/SpeechHelper_mac.mm)
+  target_compile_options(pluminate-voice PRIVATE -fobjc-arc)
+  target_link_libraries(pluminate-voice PRIVATE
+    "-framework Foundation" "-framework Speech" "-framework AVFoundation" "-framework AudioToolbox")
+  # macOS asks for the usage descriptions, and a bare program carries them inside itself.
+  target_link_options(pluminate-voice PRIVATE
+    "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/harness/SpeechHelper.plist")
+  set_target_properties(pluminate-voice PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+    LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/harness/SpeechHelper.plist)
+  add_dependencies(pluminate_harness pluminate-voice)
 endif()
 
 # Universal UI verification script, looked up beside the executables.
@@ -74,9 +88,12 @@ if(PROJECT_IS_TOP_LEVEL AND NOT WIN32) # signal handling is POSIX
   endif()
 endif()
 
-foreach(name aiadapters goalworkflow aimodelrouter harness voice)
+foreach(name aiadapters goalworkflow aimodelrouter harness voice gitactions)
   qt_add_executable(${name}_test tests/${name}_test.cpp)
   target_link_libraries(${name}_test PRIVATE pluminate_harness Qt6::Test)
   set_target_properties(${name}_test PROPERTIES MACOSX_BUNDLE FALSE)
   add_test(NAME ${name} COMMAND ${name}_test)
 endforeach()
+# No test may reach the real microphone or bring up a permission prompt.
+get_property(PL_TESTS DIRECTORY PROPERTY TESTS)
+set_property(TEST ${PL_TESTS} APPEND PROPERTY ENVIRONMENT PL_AI_SPEECH_HELPER=off)

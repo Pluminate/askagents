@@ -11,8 +11,8 @@ class QSaveFile;
 
 namespace AiAgent {
 
-// Local speech to text with whisper.cpp's whisper-cli. Audio never leaves the
-// machine; the only network access is downloadModel(), when it is called.
+// Local speech to text: macOS's own recognition through pluminate-voice, else
+// whisper.cpp's whisper-cli. Audio never leaves the machine; its only network access is downloadModel(), when it is called.
 //
 // One job (transcription or download) runs at a time. Failures found before a
 // job starts are emitted synchronously, so connect before calling.
@@ -22,6 +22,8 @@ public:
     explicit SpeechToText(QObject *parent = nullptr);
     ~SpeechToText() override;
 
+    // The macOS helper, empty where there is none. PL_AI_SPEECH_HELPER names another, or "off".
+    static QString nativeHelper();
     // Full path of whisper-cli, empty when it is not installed.
     static QString findTool();
     // PL_AI_WHISPER_MODEL, else models/ggml-base.bin in the AI data directory.

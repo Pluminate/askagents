@@ -19,6 +19,7 @@
 #include "harness/HarnessTypes.h"
 #include "harness/Images.h"
 #include "harness/InstructionComposer.h"
+#include "harness/SkillStore.h"
 #include "harness/MemoryStore.h"
 #include "harness/ModelFacts.h"
 #include "harness/TaskPlan.h"
@@ -152,6 +153,12 @@ private slots:
         QCOMPARE(plan->steps[1].title, QString("Commit and push"));
         QVERIFY(plan->steps[1].simple && plan->sequential());
         QCOMPARE(kinds("commit and push"), QList<Kind>{Kind::Git});
+        for (const auto &[words, title] : {std::pair{"commit", "Commit"}, std::pair{"push", "Push"}}) {
+            const auto one = TaskPlan::fromWords(words);
+            QVERIFY2(one && one->steps.size() == 1, words);
+            QCOMPARE(one->steps[0].kind, Kind::Git);
+            QCOMPARE(one->steps[0].title, QString::fromLatin1(title));
+        }
         QCOMPARE(kinds("can you please commit this"), QList<Kind>{Kind::Git});
         QCOMPARE(kinds("fix the login crash and commit it"), (QList<Kind>{Kind::Edit, Kind::Git}));
         QCOMPARE(kinds("review and fix the issues, then commit, then push"), (QList<Kind>{Kind::Edit, Kind::Git}));
@@ -189,6 +196,55 @@ private slots:
         QVERIFY(!TaskPlan::asksToPush("commit but don't push"));
         QVERIFY(TaskPlan::asksToCommit("commit but don't push"));
         QVERIFY(!TaskPlan::asksToCommit("clean up, without commit or push"));
+    }
+
+    void testCommitAndPushKeepTheirStepWithStepsOff() {
+        QTemporaryDir bin, proj;
+        QVERIFY(bin.isValid() && proj.isValid());
+        QFile script(bin.filePath(QStringLiteral("agy")));
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        script.write("#!/bin/sh\n");
+        script.close();
+        QVERIFY(script.setPermissions(script.permissions() | QFileDevice::ExeUser));
+        const auto restoreClis = useFakeClis(bin.path());
+        QVERIFY(AiRunner::detectInstalledClis(true).contains(CliAgent::Agy));
+
+        const QString stepsKey = QStringLiteral("ai/harness/planSteps"), modeKey = QStringLiteral("ai/harness/orchestratorMode");
+        const QVariant steps = QSettings().value(stepsKey), mode = QSettings().value(modeKey);
+        const auto restoreSettings = qScopeGuard([&] {
+            const auto put = [](const QString &key, const QVariant &old) {
+                if (old.isValid()) QSettings().setValue(key, old);
+                else QSettings().remove(key);
+            };
+            put(stepsKey, steps);
+            put(modeKey, mode);
+        });
+        QSettings().setValue(modeKey, QStringLiteral("suggest")); // nothing runs without an answer
+
+        HarnessOrchestrator orch;
+        orch.setPlanningSupported(true);
+        orch.setProjectPath(proj.path());
+        orch.setPlanSteps(false);
+        const QString sid = orch.createSession(QStringLiteral("Git")); // named, so no agent is asked for a title
+        QSignalSpy proposed(&orch, &HarnessOrchestrator::routeProposed);
+        for (const auto &[prompt, title] : {std::pair{"commit", "Commit"}, std::pair{"push", "Push"}}) {
+            proposed.clear();
+            QVERIFY(orch.submitPrompt(sid, QString::fromLatin1(prompt)));
+            QTRY_COMPARE(proposed.count(), 1);
+            const TaskPlan *plan = orch.plan(sid);
+            QVERIFY2(plan, prompt);
+            QCOMPARE(plan->steps.size(), 1);
+            QCOMPARE(plan->steps[0].kind, PlanStep::Kind::Git);
+            QCOMPARE(plan->steps[0].title, QString::fromLatin1(title));
+            orch.cancelPendingRoute(sid);
+        }
+        // Anything else stays in one piece.
+        proposed.clear();
+        QVERIFY(orch.submitPrompt(sid, QStringLiteral("commit and push")));
+        QTRY_COMPARE(proposed.count(), 1);
+        QVERIFY(!orch.plan(sid));
+        orch.cancelPendingRoute(sid);
+        orch.deleteSession(sid);
     }
 
     void testWorthPlanning() {
@@ -312,7 +368,8 @@ private slots:
         HarnessConfig cfg;
         const QString preamble = InstructionComposer::composePreamble(
             cfg, {QStringLiteral("review"), QStringLiteral("verify"), QStringLiteral("verify_ui")}, false);
-        QVERIFY(preamble.isEmpty());
+        QVERIFY(preamble.contains(QStringLiteral("another AI session may be working in this folder at the same time")));
+        QVERIFY2(!preamble.contains(QStringLiteral("- [")), qPrintable(preamble)); // how a preset line starts
     }
 
     void testWorkflowInstructionsSyncWithSessionFlags() {
@@ -399,6 +456,11 @@ private slots:
     }
 
     void testInstructionComposer() {
+        const QString bare = InstructionComposer::composePreamble(HarnessConfig(), {}, false);
+        QVERIFY(bare.startsWith(QStringLiteral("<common_instructions>")));
+        QVERIFY(bare.endsWith(QStringLiteral("</common_instructions>")));
+        QVERIFY(bare.contains(QStringLiteral("another AI session may be working in this folder at the same time")));
+
         HarnessConfig cfg;
         cfg.customGlobalInstructions = QStringLiteral("Always use C++20.");
         const QString preamble = InstructionComposer::composePreamble(
@@ -1273,6 +1335,88 @@ private slots:
         QVERIFY(c1.contains(QStringLiteral("Now double it.")));
     }
 
+    void testEveryPhaseIsToldOfOtherSessions() {
+        QTemporaryDir bin;
+        QTemporaryDir proj;
+        QTemporaryDir logs;
+        QVERIFY(bin.isValid() && proj.isValid() && logs.isValid());
+        auto git = [&proj](const QStringList &args) {
+            QProcess p;
+            p.setWorkingDirectory(proj.path());
+            p.start(QStringLiteral("git"), QStringList{QStringLiteral("-c"), QStringLiteral("user.name=Test"),
+                                                        QStringLiteral("-c"), QStringLiteral("user.email=test@example.com")} + args);
+            return p.waitForFinished() && p.exitCode() == 0;
+        };
+        QFile src(proj.filePath(QStringLiteral("a.txt")));
+        QVERIFY(src.open(QIODevice::WriteOnly));
+        src.write("one\n");
+        src.close();
+        QVERIFY(git({QStringLiteral("init"), QStringLiteral("-q")}));
+        QVERIFY(git({QStringLiteral("add"), QStringLiteral("a.txt")}));
+        QVERIFY(git({QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("-m"), QStringLiteral("base")}));
+        QVERIFY(src.open(QIODevice::WriteOnly)); // something to review
+        src.write("two\n");
+        src.close();
+
+        QFile script(bin.filePath(QStringLiteral("agy")));
+        QVERIFY(script.open(QIODevice::WriteOnly));
+        script.write(QStringLiteral(
+            "#!/bin/sh\n"
+            "out=$(mktemp \"%1/call.XXXXXX\")\n"
+            "printf '%s\\n' \"$@\" > \"$out\"\n"
+            "echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\"}}'\n"
+        ).arg(logs.path()).toUtf8());
+        script.close();
+        QVERIFY(script.setPermissions(script.permissions() | QFileDevice::ExeUser));
+        const auto restore = useFakeClis(bin.path());
+        QVERIFY(AiRunner::detectInstalledClis(true).contains(CliAgent::Agy));
+
+        auto sentWith = [&logs](const QString &marker) {
+            const QDir dir(logs.path());
+            for (const QString &name : dir.entryList(QDir::Files)) {
+                QFile f(dir.filePath(name));
+                if (!f.open(QIODevice::ReadOnly)) continue;
+                const QString call = QString::fromUtf8(f.readAll());
+                if (call.contains(marker)) return call;
+            }
+            return QString();
+        };
+        auto toldInPreamble = [](const QString &call) {
+            const qsizetype note = call.indexOf(QStringLiteral("another AI session may be working in this folder at the same time"));
+            return note > call.indexOf(QStringLiteral("<common_instructions>"))
+                && note < call.indexOf(QStringLiteral("</common_instructions>"));
+        };
+
+        HarnessOrchestrator orch;
+        orch.setProjectPath(proj.path());
+        const QString sid = orch.createSession(QStringLiteral("Note")); // named, so no agent is asked for a title
+        orch.setSessionReviewEnabled(sid, false);
+        QSignalSpy routeSpy(&orch, &HarnessOrchestrator::routeProposed);
+        orch.submitPrompt(sid, QStringLiteral("Change a.txt NOTE_EXECUTE"));
+        QTRY_COMPARE_WITH_TIMEOUT(routeSpy.count(), 1, 10000);
+        RouteProposal prop = routeSpy.takeFirst().at(1).value<RouteProposal>();
+        prop.provider = CliAgent::Agy;
+        prop.model.clear();
+        orch.confirmRoute(sid, prop);
+        QTRY_VERIFY_WITH_TIMEOUT(!orch.isSessionBusy(sid), 20000);
+        const QString execute = sentWith(QStringLiteral("NOTE_EXECUTE"));
+        QVERIFY2(toldInPreamble(execute), qPrintable(execute.left(1500)));
+
+        const QString reviewMarker = QStringLiteral("Review the following code changes made for this task");
+        orch.runReviewNow(sid);
+        QTRY_VERIFY_WITH_TIMEOUT(!sentWith(reviewMarker).isEmpty(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(!orch.isSessionBusy(sid), 20000);
+        const QString review = sentWith(reviewMarker);
+        QVERIFY2(toldInPreamble(review), qPrintable(review.left(1500)));
+
+        const QString verifyMarker = QStringLiteral("Verify that the completed work satisfies every requirement");
+        orch.runVerifyNow(sid);
+        QTRY_VERIFY_WITH_TIMEOUT(!sentWith(verifyMarker).isEmpty(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(!orch.isSessionBusy(sid), 20000);
+        const QString verify = sentWith(verifyMarker);
+        QVERIFY2(toldInPreamble(verify), qPrintable(verify.left(1500)));
+    }
+
     void testOpenCodeRunReceivesStdinEof() {
         QTemporaryDir bin;
         QTemporaryDir proj;
@@ -1470,6 +1614,210 @@ private slots:
         }
         orch.deleteSession(sid);
         QCOMPARE(sess->state, SessionRunState::Completed);
+    }
+
+    void testSkillStore() {
+        QTemporaryDir projDir;
+        QTemporaryDir userClaudeDir;
+        QVERIFY(projDir.isValid() && userClaudeDir.isValid());
+
+        // Project skill overrides user skill of the same name
+        QDir(projDir.path()).mkpath(QStringLiteral(".claude/skills/deploy"));
+        {
+            QFile f(projDir.filePath(QStringLiteral(".claude/skills/deploy/SKILL.md")));
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+            f.write("---\nname: deploy\ndescription: Project deploy skill\nargument-hint: <env>\n---\nDeploy to $0 from ${CLAUDE_SKILL_DIR}.\n");
+        }
+        QDir(userClaudeDir.path()).mkpath(QStringLiteral("skills/deploy"));
+        {
+            QFile f(userClaudeDir.filePath(QStringLiteral("skills/deploy/SKILL.md")));
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+            f.write("---\nname: deploy\ndescription: User deploy skill\n---\nUser body.\n");
+        }
+        // User legacy command with disable-model-invocation
+        QDir(userClaudeDir.path()).mkpath(QStringLiteral("commands"));
+        {
+            QFile f(userClaudeDir.filePath(QStringLiteral("commands/quick-check.md")));
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+            f.write("---\ndescription: Run quick check\ndisable-model-invocation: true\n---\nCheck $ARGUMENTS now.\n");
+        }
+
+        const SkillStore store(projDir.path(), userClaudeDir.path());
+        const QList<ClaudeSkill> skills = store.list();
+        QCOMPARE(skills.size(), 2);
+
+        const auto deploy = store.find(QStringLiteral("deploy"));
+        QVERIFY(deploy.has_value());
+        QCOMPARE(deploy->scope, QStringLiteral("project"));
+        QCOMPARE(deploy->description, QStringLiteral("Project deploy skill"));
+        QCOMPARE(deploy->argumentHint, QStringLiteral("<env>"));
+
+        const QString expanded = SkillStore::expand(*deploy, QStringLiteral("staging"));
+        QVERIFY(expanded.contains(QStringLiteral("Deploy to staging from ")));
+        QVERIFY(expanded.contains(deploy->dir));
+
+        const auto check = store.find(QStringLiteral("quick-check"));
+        QVERIFY(check.has_value());
+        QVERIFY(check->disableModelInvocation);
+        QVERIFY(SkillStore::expand(*check, QStringLiteral("src/")).contains(QStringLiteral("Check src/ now.")));
+
+        // Catalog includes deploy but omits disable-model-invocation skill
+        const QString catalog = store.promptText();
+        QVERIFY(catalog.contains(QStringLiteral("<available_skills>")));
+        QVERIFY(catalog.contains(QStringLiteral("deploy")));
+        QVERIFY(!catalog.contains(QStringLiteral("quick-check")));
+
+        // Arguments as Claude Code reads them: from 0, quoted, named, and in one pass
+        ClaudeSkill args;
+        args.dir = QStringLiteral("/d");
+        args.argumentNames = {QStringLiteral("issue"), QStringLiteral("branch")};
+        args.body = QStringLiteral("a=$0 b=$ARGUMENTS[1] c=$issue d=[$branch] e=$7 f=\\$0 g=$HOME");
+        QVERIFY(SkillStore::expand(args, QStringLiteral("\"two words\" '$0'"))
+                    .contains(QStringLiteral("a=two words b=$0 c=two words d=[$0] e=$7 f=$0 g=$HOME\n</skill>")));
+        QVERIFY(SkillStore::expand(args, QStringLiteral("x\\1")).contains(QStringLiteral("a=x\\1 b=$ARGUMENTS[1] c=x\\1 d=[]")));
+
+        // Plugins: only those installed and enabled, named after the plugin
+        const auto write = [](const QString &path, const QByteArray &text) {
+            QDir().mkpath(QFileInfo(path).path());
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(text);
+        };
+        write(userClaudeDir.filePath(QStringLiteral("cache/on/.claude-plugin/plugin.json")), "{\"name\":\"tools\"}");
+        write(userClaudeDir.filePath(QStringLiteral("commands/quoted.md")),
+              "---\ndescription: \"say \\\"hi\\\"\"\nargument-hint: 'it''s'\n---\nHi.\n");
+        QCOMPARE(store.find(QStringLiteral("quoted"))->description, QStringLiteral("say \"hi\""));
+        QCOMPARE(store.find(QStringLiteral("quoted"))->argumentHint, QStringLiteral("it's"));
+        QByteArray installed = "{\"plugins\":{";
+        for (const char *name : {"on", "off", "elsewhere"}) {
+            const QString root = userClaudeDir.filePath(QStringLiteral("cache/") + QLatin1String(name));
+            write(root + QStringLiteral("/skills/lint/SKILL.md"), "Lint with ${CLAUDE_PLUGIN_ROOT}/x.\n");
+            installed += QByteArray("\"") + name + "@m\":[{\"installPath\":\"" + root.toUtf8() + "\""
+                + (qstrcmp(name, "elsewhere") == 0 ? ",\"projectPath\":\"/nowhere\"" : "") + "}],";
+        }
+        installed.chop(1);
+        write(userClaudeDir.filePath(QStringLiteral("plugins/installed_plugins.json")), installed + "}}");
+        write(userClaudeDir.filePath(QStringLiteral("settings.json")),
+              "{\"enabledPlugins\":{\"on@m\":true,\"off@m\":true,\"elsewhere@m\":true}}");
+        write(projDir.filePath(QStringLiteral(".claude/settings.local.json")), "{\"enabledPlugins\":{\"off@m\":false}}");
+        const auto lint = store.find(QStringLiteral("tools:lint")); // the manifest's name, not the key's
+        QVERIFY(lint.has_value());
+        QVERIFY(!store.find(QStringLiteral("off:lint")));
+        QVERIFY(!store.find(QStringLiteral("elsewhere:lint")));
+        QVERIFY(SkillStore::expand(*lint).contains(lint->pluginRoot + QStringLiteral("/x.")));
+
+        // InstructionComposer includes skills in preamble
+        const QString preamble = InstructionComposer::composePreamble(HarnessConfig(), {}, false, QString(), catalog);
+        QVERIFY(preamble.contains(QStringLiteral("<available_skills>")));
+    }
+
+    void testChangesLeaveOutAnotherSessionsEdits() {
+        QTemporaryDir bin;
+        QTemporaryDir proj;
+        QTemporaryDir flags;
+        QVERIFY(bin.isValid() && proj.isValid() && flags.isValid());
+        QProcess git;
+        git.setWorkingDirectory(proj.path());
+        git.start(QStringLiteral("git"), {QStringLiteral("init"), QStringLiteral("-q")});
+        QVERIFY(git.waitForFinished() && git.exitCode() == 0);
+
+        // A writes one file with its edit tool and one through the shell, then waits.
+        // B only reads, and ends after A has written.
+        const QString script = QDir(bin.path()).filePath(QStringLiteral("agy"));
+        {
+            QFile f(script);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+            f.write(QStringLiteral(
+                "#!/bin/sh\n"
+                "d=\"%1\"\n"
+                "tool() { printf '{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"state\":\"DONE\",\"tool_name\":\"%s\",\"tool_info\":{\"parameters\":{\"path\":\"%s\"}}}}\\n' \"$1\" \"$2\"; }\n"
+                "case \"$*\" in\n"
+                "*'output ONLY the title'*) ;;\n"
+                "*WRITER*) while [ ! -f \"$d/reading\" ]; do sleep 0.05; done; echo x > tool.mm; echo x > shell.txt; tool write_to_file \"$PWD/tool.mm\"; tool run_command ls; touch \"$d/wrote\"\n"
+                "  while [ ! -f \"$d/go\" ]; do sleep 0.05; done ;;\n"
+                "*OTHER*) echo x > other.mm; echo x > other.txt; tool write_to_file \"$PWD/other.mm\" ;;\n"
+                "*READER*) touch \"$d/reading\"; while [ ! -f \"$d/wrote\" ]; do sleep 0.05; done; tool view_file shell.txt ;;\n"
+                "esac\n"
+                "echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\"}}'\n"
+            ).arg(flags.path()).toUtf8());
+            f.close();
+            QFile::setPermissions(script, QFile::permissions(script) | QFileDevice::ExeUser);
+        }
+        const auto restore = useFakeClis(bin.path());
+        QVERIFY(AiRunner::detectInstalledClis(true).contains(CliAgent::Agy));
+
+        HarnessOrchestrator orch;
+        orch.setProjectPath(proj.path());
+        const QString writer = orch.openTabIds().first();
+        const QString reader = orch.createSession();
+
+        auto start = [&](const QString &sid, const QString &prompt) {
+            orch.setSessionReviewEnabled(sid, false);
+            QSignalSpy routeSpy(&orch, &HarnessOrchestrator::routeProposed);
+            orch.submitPrompt(sid, prompt);
+            QTRY_COMPARE_WITH_TIMEOUT(routeSpy.count(), 1, 10000);
+            RouteProposal prop = routeSpy.takeFirst().at(1).value<RouteProposal>();
+            prop.provider = CliAgent::Agy;
+            prop.model.clear();
+            orch.confirmRoute(sid, prop);
+        };
+        auto changes = [&](const QString &sid) {
+            QString out;
+            for (const TimelineEvent &ev : orch.session(sid)->timeline) {
+                if (ev.kind == TimelineEventKind::ChangesDiff) out += ev.body + QLatin1Char('\n');
+            }
+            return out;
+        };
+
+        start(writer, QStringLiteral("Edit the files. WRITER"));
+        start(reader, QStringLiteral("What is in here? READER"));
+        QTRY_VERIFY_WITH_TIMEOUT(!orch.isSessionRunning(reader), 20000);
+        QVERIFY2(changes(reader).isEmpty(), qPrintable(changes(reader)));
+
+        QFile go(QDir(flags.path()).filePath(QStringLiteral("go")));
+        QVERIFY(go.open(QIODevice::WriteOnly));
+        go.close();
+        QTRY_VERIFY_WITH_TIMEOUT(!orch.isSessionRunning(writer), 20000);
+        QVERIFY2(changes(writer).contains(QStringLiteral("tool.mm")), qPrintable(changes(writer)));
+        QVERIFY(!changes(writer).contains(QStringLiteral("shell.txt")));
+
+        // Another process (here another orchestrator) comes and goes while the writer is at work.
+        for (const char *flag : {"wrote", "go"}) QVERIFY(QFile::remove(QDir(flags.path()).filePath(QLatin1String(flag))));
+        for (const char *file : {"tool.mm", "shell.txt"}) QVERIFY(QFile::remove(QDir(proj.path()).filePath(QLatin1String(file))));
+        QFile reading(QDir(flags.path()).filePath(QStringLiteral("reading")));
+        QVERIFY(reading.exists());
+        HarnessOrchestrator elsewhere;
+        elsewhere.setProjectPath(proj.path());
+        const QString other = elsewhere.createSession();
+        const QString third = orch.createSession();
+        start(third, QStringLiteral("Edit the files. WRITER"));
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(QDir(flags.path()).filePath(QStringLiteral("wrote"))), 20000);
+        elsewhere.setSessionReviewEnabled(other, false);
+        QSignalSpy otherRoute(&elsewhere, &HarnessOrchestrator::routeProposed);
+        elsewhere.submitPrompt(other, QStringLiteral("Edit the files. OTHER"));
+        QTRY_COMPARE_WITH_TIMEOUT(otherRoute.count(), 1, 10000);
+        RouteProposal otherProp = otherRoute.takeFirst().at(1).value<RouteProposal>();
+        otherProp.provider = CliAgent::Agy;
+        otherProp.model.clear();
+        elsewhere.confirmRoute(other, otherProp);
+        QTRY_VERIFY_WITH_TIMEOUT(!elsewhere.isSessionRunning(other), 20000);
+        QString theirs;
+        for (const TimelineEvent &ev : elsewhere.session(other)->timeline) {
+            if (ev.kind == TimelineEventKind::ChangesDiff) theirs += ev.body + QLatin1Char('\n');
+        }
+        QVERIFY2(theirs.contains(QStringLiteral("other.mm")), qPrintable(theirs));
+        QVERIFY2(!theirs.contains(QStringLiteral("other.txt")) && !theirs.contains(QStringLiteral("tool.mm")), qPrintable(theirs));
+        QVERIFY(go.open(QIODevice::WriteOnly));
+        go.close();
+        QTRY_VERIFY_WITH_TIMEOUT(!orch.isSessionRunning(third), 20000);
+        QVERIFY2(changes(third).contains(QStringLiteral("tool.mm")), qPrintable(changes(third)));
+        QVERIFY2(!changes(third).contains(QStringLiteral("other.")), qPrintable(changes(third)));
+
+        // Alone again, what the shell wrote is listed.
+        QVERIFY(QFile::remove(QDir(proj.path()).filePath(QStringLiteral("shell.txt"))));
+        start(writer, QStringLiteral("Once more. WRITER"));
+        QTRY_VERIFY_WITH_TIMEOUT(!orch.isSessionRunning(writer), 20000);
+        QVERIFY2(changes(writer).contains(QStringLiteral("shell.txt")), qPrintable(changes(writer)));
     }
 
 private:
