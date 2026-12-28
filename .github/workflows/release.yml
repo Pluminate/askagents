@@ -58,7 +58,10 @@ jobs:
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
+          repository: Pluminate/pluminate-cli
+          token: ${{ secrets.RELEASE_TOKEN }}
           tag_name: ${{ inputs.tag || github.ref_name }}
+          fail_on_unmatched_files: true
           files: |
             pluminate-ai-windows-x64.zip
             install.ps1

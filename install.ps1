@@ -1,9 +1,9 @@
 # Pluminate AI Windows installer
-# Usage: irm https://raw.githubusercontent.com/Pluminate/pluminate-ai/main/install.ps1 | iex
+# Usage: irm https://raw.githubusercontent.com/Pluminate/pluminate-cli/main/install.ps1 | iex
 
 $ErrorActionPreference = "Stop"
 
-$Repo = "Pluminate/pluminate-ai"
+$Repo = "Pluminate/pluminate-cli"
 $AssetName = "pluminate-ai-windows-x64.zip"
 $InstallDir = Join-Path $env:LOCALAPPDATA "pluminate-ai"
 
