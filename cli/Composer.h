@@ -217,6 +217,7 @@ public:
     std::function<void()> onVoice;         // Ctrl-R, to start recording and again to stop
     std::function<bool()> onEnter;         // true: Enter was taken, and nothing is sent yet
     std::function<QStringList()> queued;
+    std::function<void(int, const QString &)> onUnqueue; // the × on a queued row
     std::function<QList<Button>()> buttons; // an empty list hides the strip
     std::function<bool()> busy;
     // A session in the pane on the left.
@@ -396,11 +397,12 @@ public:
         });
         m_pastePoll.start();
         // Called on the tap's own thread, which must not wait for this one.
-        m_keyTap = macStartKeyTap([this](int key) {
+        const bool tap = qgetenv("PL_AI_KEY_TAP") != "off"; // tests leave the real keyboard alone
+        m_keyTap = tap && macStartKeyTap([this](int key) {
             QMetaObject::invokeMethod(this, [this, key] { tapped(key); }, Qt::QueuedConnection);
         });
         m_tapNoticeAge.invalidate();
-        if (!m_keyTap && macSeesCmdC()) m_tapNoticeAge.start(); // elsewhere no permission would help
+        if (tap && !m_keyTap && macSeesCmdC()) m_tapNoticeAge.start(); // elsewhere no permission would help
         syncKeyTap();
 #endif
     }
@@ -1018,32 +1020,39 @@ private:
         const PaneHeader head = paneHeader ? paneHeader() : PaneHeader();
         const bool hasStats = head.insertions > 0 || head.deletions > 0;
         const bool hasSubHeader = !head.branch.isEmpty() || hasStats;
-        const int headerRows = hasSubHeader ? 3 : 2;
+        const int headerRows = hasSubHeader ? 4 : 2; // a blank row above the branch
         const bool hasHeader = paneHeader && high >= headerRows + 4;
-        const int top = hasHeader ? headerRows : 0, searchY = top + 3, first = top + 6; // the search box is a row either side of searchY
+        const int top = hasHeader ? headerRows : 0, searchY = top + 2, first = top + 4; // the search box is a row either side of searchY
         const PaneFooter foot = paneFooter ? paneFooter() : PaneFooter();
         const bool hasFooter = foot.pull && foot.commit && foot.push && high - 2 >= first + 3; // not if too short to list above it
         const int listBottom = m_paneListBottom = hasFooter ? high - 2 : high;
         m_paneSearchRow = searchY;
         put(top, QStringLiteral(" Sessions"), "1", {});
-        put(top + 1, QStringLiteral(" + new"), "36", onNew);
-        // Framed like the input box: a column clear of the pane's edges.
+        // A filled button at the end of that line, and only it is clickable.
+        const QString newLabel = QStringLiteral(" New ");
+        const int newAt = width - 1 - widthOf(newLabel), titleEnd = widthOf(QStringLiteral(" Sessions"));
+        if (top < high && newAt > titleEnd) {
+            rows[top] = paint(QStringLiteral(" Sessions"), "1") + QString(newAt - titleEnd, QLatin1Char(' '))
+                + paint(newLabel, "1;38;5;16;46") + QLatin1Char(' ');
+            if (onNew) m_paneHits << Frame::Hit{top, newAt, width - 1, onNew};
+        }
+        // Framed like the input box, edge to edge, with no blank row around it.
         if (searchY + 1 < listBottom && width >= 12) {
-            const int inner = width - 6; // the margins, the frame and the space inside it
-            const QString rule(width - 4, QChar(0x2500));
-            rows[searchY - 1] = QLatin1Char(' ') + paint(QStringLiteral("╭") + rule + QStringLiteral("╮"), "2") + QLatin1Char(' ');
-            rows[searchY + 1] = QLatin1Char(' ') + paint(QStringLiteral("╰") + rule + QStringLiteral("╯"), "2") + QLatin1Char(' ');
+            const int inner = width - 4; // the frame and the space inside it
+            const QString rule(width - 2, QChar(0x2500));
+            rows[searchY - 1] = paint(QStringLiteral("╭") + rule + QStringLiteral("╮"), "2");
+            rows[searchY + 1] = paint(QStringLiteral("╰") + rule + QStringLiteral("╯"), "2");
             const bool hasClear = !m_paneFilter.isEmpty();
             const int room = inner - (hasClear ? 2 : 0); // before " ×"
             const bool empty = m_paneFilter.isEmpty(); // the placeholder stays until something is typed, as in the input box
             const QString body = empty ? fit(QStringLiteral("Search sessions"), room) : fit(m_paneFilter, room, true);
-            rows[searchY] = paint(QStringLiteral(" │ "), "2")
+            rows[searchY] = paint(QStringLiteral("│ "), "2")
                 + (empty ? paint(body, "2") : body) + QString(qMax(0, room - widthOf(body)), QLatin1Char(' '))
                 + (hasClear ? paint(QStringLiteral(" ×"), "2") : QString())
-                + paint(QStringLiteral(" │"), "2") + QLatin1Char(' ');
-            m_paneSearchCursor = QPoint(4 + (empty ? 0 : widthOf(body)), searchY + 1);
+                + paint(QStringLiteral(" │"), "2");
+            m_paneSearchCursor = QPoint(3 + (empty ? 0 : widthOf(body)), searchY + 1);
             if (hasClear) { // ahead of the box's own hits, which it sits inside
-                m_paneHits << Frame::Hit{searchY, width - 5, width - 2, [this] {
+                m_paneHits << Frame::Hit{searchY, width - 4, width - 1, [this] {
                     m_paneFilter.clear();
                     m_paneSearchActive = false;
                     m_paneTop[0] = m_paneTop[1] = 0;
@@ -1072,7 +1081,7 @@ private:
             }
             return out;
         };
-        const int avail = qMax(1, listBottom - first), title = width - 6, histTitle = qMax(1, width - 6);
+        const int avail = qMax(1, listBottom - first), title = width - 6, histTitle = qMax(1, width - 4);
         const QList<Item> hist = filterItems(history ? history(histTitle, avail) : QList<Item>());
         const bool showHist = m_historyOpen || !m_paneFilter.isEmpty();
         const int histReserve = hist.isEmpty() ? 0
@@ -1106,12 +1115,12 @@ private:
         if (skip + shown < all.size() && y < listBottom) put(y++, QStringLiteral("   +%1 more").arg(all.size() - skip - shown), "2", onMore);
         m_paneMax[1] = 0;
         m_historyRow = listBottom;
-        if (!hist.isEmpty() && y + 1 < listBottom) {
-            ++y; // blank separator under open sessions
+        if (!hist.isEmpty() && y < listBottom) {
             m_historyRow = y;
             const QString header = QStringLiteral(" %1 History (%2)")
                 .arg(showHist ? QStringLiteral("▾") : QStringLiteral("▸")).arg(hist.size());
-            put(y++, header, "2", [this] { m_historyOpen = !m_historyOpen; refresh(); });
+            put(y++, header, "36", [this] { m_historyOpen = !m_historyOpen; refresh(); });
+            ++y; // the blank row goes under the title, which also keeps a closed one off the footer
             if (showHist && y < listBottom) {
                 const int room = listBottom - y;
                 m_paneMax[1] = qMax(0, int(hist.size()) - room);
@@ -1121,17 +1130,17 @@ private:
                     const Item &item = hist[past + i];
                     const QString name = fit(item.title, histTitle);
                     if (item.close) {
-                        const QString body = QStringLiteral("   ") + name + QString(histTitle - widthOf(name), QLatin1Char(' '));
+                        const QString body = QStringLiteral(" ") + name + QString(histTitle - widthOf(name), QLatin1Char(' '));
                         rows[y] = paint(body + QStringLiteral(" × "), item.code);
                         m_paneHits << Frame::Hit{y, width - 3, width, item.close}
                                    << Frame::Hit{y, 0, width - 3, item.open};
                         ++y;
                     } else {
-                        put(y++, QStringLiteral("   ") + name, item.code, item.open);
+                        put(y++, QStringLiteral(" ") + name, item.code, item.open);
                     }
                 }
                 if (past + shownHist < hist.size() && y < listBottom) {
-                    put(y, QStringLiteral("   +%1 more").arg(hist.size() - past - shownHist), "2", onMore);
+                    put(y, QStringLiteral(" +%1 more").arg(hist.size() - past - shownHist), "2", onMore);
                 }
             }
         }
@@ -1159,7 +1168,7 @@ private:
             const int headY = 0;
             put(headY, QStringLiteral(" ✻ Open in Pluminate"), "1;36", head.openPluminate);
             if (hasSubHeader) {
-                const int subY = 1;
+                const int subY = 2;
                 if (hasStats) {
                     const QString ins = QStringLiteral("+%1").arg(head.insertions);
                     const QString del = QStringLiteral("-%1").arg(head.deletions);
@@ -1246,8 +1255,14 @@ private:
             add(paint(spinner, "36") + QLatin1Char(' ') + shown, widthOf(shown) + 2);
         }
         const QStringList waiting = queued ? queued() : QStringList();
-        for (const QString &message : waiting.mid(0, 3)) {
-            plain(QStringLiteral("  queued: ") + sanitized(message).replace(QLatin1Char('\n'), QLatin1Char(' ')), "2");
+        for (int i = 0; i < qMin<int>(waiting.size(), 3); ++i) {
+            const QString message = waiting.at(i);
+            // The text gives way, so the × is always there to click.
+            const QString shown = fit(QStringLiteral("  queued: ") + sanitized(message).replace(QLatin1Char('\n'), QLatin1Char(' ')),
+                                      width - 3);
+            const int at = widthOf(shown);
+            if (onUnqueue) frame.hits << Frame::Hit{int(frame.rows.size()), at, at + 3, [this, i, message] { onUnqueue(i, message); }};
+            add(paint(shown, "2") + paint(QStringLiteral(" × "), "31"), at + 3);
         }
         if (waiting.size() > 3) plain(QStringLiteral("  and %1 more").arg(waiting.size() - 3), "2");
 

@@ -490,6 +490,11 @@ private:
         m_box.side = [this] { return sideContent(); };
         m_box.onMore = [this] { pickSession(); };
         m_box.queued = [this] { return m_queue; };
+        m_box.onUnqueue = [this](int i, const QString &message) {
+            if (m_queue.value(i) != message) return; // it has moved on since it was drawn
+            m_queue.removeAt(i);
+            m_box.refresh();
+        };
         m_box.activity = [this] {
             const QString what = working();
             if (what.isEmpty()) return what;
@@ -1692,7 +1697,7 @@ private:
             const bool current = id == m_sid;
             // A spinner while working, ? waiting for an answer, ● finished while you were elsewhere (unread).
             QString mark;
-            const char *code = current ? "1;30;46" : "0"; // the one on screen is filled in
+            const char *code = current ? "1;38;5;16;46" : "0"; // the one on screen is filled in
             const State state = current ? m_state : m_parked.value(id).state;
             const char *markCode = nullptr;
             const bool running = state == State::Running;
@@ -1740,7 +1745,7 @@ private:
         if (items.size() > shown) {
             buttons << Term::Button{QStringLiteral("+%1 more").arg(items.size() - shown), "2", [this] { pickSession(); }};
         }
-        if (!buttons.isEmpty()) buttons << Term::Button{QStringLiteral("+ new"), "2", [this] { newTab(); }};
+        if (!buttons.isEmpty()) buttons << Term::Button{QStringLiteral(" New "), "1;38;5;16;46", [this] { newTab(); }};
         return buttons;
     }
 

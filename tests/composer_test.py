@@ -138,6 +138,7 @@ class Chat:
                "PL_AI_NATURAL_SCROLL": "0",
                "PL_AI_SPEECH_HELPER": "off",  # never the real microphone or a permission prompt
                "PL_AI_VOICE_CORRECT": "off",
+               "PL_AI_KEY_TAP": "off",  # nor the real keyboard, or a notice that it cannot be tapped
                "PL_SETTINGS_DIR": work + "/settings", **(more or {})}
         cols += 0 if not pane else 28 if cols >= 63 else 25  # cols are the conversation's
         self.screen, self.raw, self.stty = Screen(cols, high), b"", work + "/stty"
@@ -332,7 +333,7 @@ def open_tabs(chat, ids):
     chat.expect(r"│ > Ask anything")
     for sid in ids:
         chat.send(f"/resume {sid}\r", 0.3)
-    click_pane(chat, "+ new")
+    click_pane(chat, "New")
 
 
 def tabs(work):
@@ -340,17 +341,17 @@ def tabs(work):
     os.makedirs(work + "/sessions")
     chat = Chat(work)
     chat.expect(r"● AGY")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯$")
+    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯$")
     chat.send("hi\r")
     chat.expect(r"Run with AGY\?")
     chat.pump(0.8)
     chat.send("y")
     chat.expect(r"All done\.")
     chat.expect_pane(r"▸  \S[^\n]* ×$")
-    click_pane(chat, "+ new")
+    click_pane(chat, "New")
     chat.expect(r"next prompt starts a new session")
     if "▸" in chat.screen.pane():
-        fail("a session is current after + new")
+        fail("a session is current after New")
     click_pane(chat, "×")
     chat.expect(r"Closed: ")
     if "×" in chat.screen.pane():
@@ -360,7 +361,7 @@ def tabs(work):
     # A narrow terminal has no room for a pane, and gets a row of tabs.
     chat = Chat(work, cols=70, pane=False)
     chat.expect(r"● AGY")
-    if chat.screen.left() or "+ new" in chat.screen.text():
+    if chat.screen.left() or "New" in chat.screen.text():
         fail("a pane, or tabs without a session, in a narrow terminal")
     chat.send("hi\r")
     chat.expect(r"Run with AGY\?")
@@ -368,19 +369,19 @@ def tabs(work):
     chat.send("y")
     chat.expect(r"All done\.")
     chat.expect(r"✓ Done in")
-    chat.expect(r"▸ [^\n]*× +\+ new[^\n]*\n[^\n]*● AGY[^\n]*\n╭")
-    click_word(chat, "+ new")
+    chat.expect(r"▸ [^\n]*× +New[^\n]*\n[^\n]*● AGY[^\n]*\n╭")
+    click_word(chat, "New")
     chat.expect(r"next prompt starts a new session")
     chat.resize(100, 40)  # and it gets the pane when there is room
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯\n\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
+    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯\n   \S[^\n]* ×\n ▸ History \(1\)$")
     click_pane(chat, "History")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯\n\n   \S[^\n]* ×\n\n ▾ History \(1\)\n   \S")
+    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯\n   \S[^\n]* ×\n ▾ History \(1\)\n\n \S")
     click_pane(chat, "History")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯\n\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
-    if "+ new" in chat.screen.text():
+    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯\n   \S[^\n]* ×\n ▸ History \(1\)$")
+    if "New" in chat.screen.text():
         fail("tabs next to the pane")
     chat.resize(70, 40)
-    chat.expect(r"× +\+ new")
+    chat.expect(r"× +New")
     click_word(chat, "×")
     chat.expect(r"Closed: ")
     chat.leave()
@@ -401,7 +402,7 @@ def parallel(work):
 
     run("explain this")
     chat.expect_pane(r"▸" + SPINNER + " ")
-    click_pane(chat, "+ new")
+    click_pane(chat, "New")
     chat.expect(r"next prompt starts a new session")
     chat.expect_pane(SPINNER + r" [^\n]*×")
     chat.expect(r"has finished", 30)
@@ -458,7 +459,7 @@ def pages(work):
     click_pane(chat, "History")
     click_pane(chat, "A Title")
     chat.expect(r"old answer")
-    click_pane(chat, "+ new")
+    click_pane(chat, "New")
     chat.expect_pane(r"   A Title Much Too Lon ×")  # 20 characters
     chat.expect_pane(r"Long For Any Tab ×")  # it slid to its end
     if "Elsewhere" in chat.screen.pane():
@@ -574,7 +575,7 @@ def extras(work):
     chat.expect(r"Changes · 2 files [^\n]*\n(?:  [^\n]*\n)*  ▸ file\.txt  \+1 −0")
     chat.expect(r"● OpenCode ×1 1\.2k")
     chat.expect(r"╯\n  proj │ trunk │ OpenCode opencode/big-pickle │ auto-edit │ ↑1\.2k ↓34\n")
-    chat.expect(r"^ ✻ Open in Pluminate\n trunk +\+2 -0\n─", where="whole_pane")
+    chat.expect(r"^ ✻ Open in Pluminate\n\n trunk +\+2 -0\n─", where="whole_pane")
     chat.pump(1)
     # Clicking a changed file expands its diff in place; clicking it again collapses it.
     click_word(chat, "file.txt")
@@ -827,7 +828,13 @@ def basics(work):
     chat.expect(r"│ > half a thoughty")
     chat.expect(r"The answer has \*?\*?two")  # the unfinished line shows while it streams
 
-    chat.send("\x15and then this\r")
+    chat.send("\x15never mind\r")
+    chat.expect(r"queued: never mind × *\n")
+    click_word(chat, "×")  # the lowest is the queued row's
+    chat.pump(0.3)
+    if "queued:" in chat.screen.text():
+        fail("the × did not cancel the queued message")
+    chat.send("and then this\r")
     chat.expect(r"queued: and then this")
     os.kill(child_of_chat(chat), signal.SIGWINCH)  # a resize must not stop the run
     chat.expect(r"All done\.")
@@ -1027,9 +1034,9 @@ def copying(work):
         fail(f"CSI u Ctrl-C copied {text!r}")
 
     # Back to a session, by a hand that is not still.
-    click_pane(chat, "+ new")
+    click_pane(chat, "New")
     chat.expect(r"next prompt starts a new session")
-    click_pane(chat, "×", slip=1, on=chat.screen.pane().split("\n")[6][5:9])
+    click_pane(chat, "×", slip=1, on=chat.screen.pane().split("\n")[4][5:9])
     chat.expect(r"> tell me\n")
     chat.expect_pane(r"▸  ")
     chat.leave()
@@ -1345,18 +1352,18 @@ def switching(work):
         json.dump(index, f)
     chat = Chat(work, cols=60, high=24)
     open_tabs(chat, [f"s-{n}" for n in range(30)])
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯\n\n   Number 15 +×\n(?:   Number \d+ +×\n){14}   \+15 more$")
+    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯\n   Number 13 +×\n(?:   Number \d+ +×\n){16}   \+13 more$")
     click_pane(chat, "Search sessions")
     chat.send("Number 25")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Number 25 +× │\n ╰─+╯\n\n   Number 25 +×$")
+    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Number 25 +× │\n╰─+╯\n   Number 25 +×$")
     chat.send("\x1b")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯\n\n   Number 15 +×\n(?:   Number \d+ +×\n){14}   \+15 more$")
+    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯\n   Number 13 +×\n(?:   Number \d+ +×\n){16}   \+13 more$")
     click_pane(chat, "Search sessions")
     chat.send("Number 25")
     chat.expect_pane(r"│ Number 25 +× │")
     click_pane(chat, "│ Number 25", on="×")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯\n\n   Number 15 +×\n(?:   Number \d+ +×\n){14}   \+15 more$")
-    click_pane(chat, "+15 more")
+    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯\n   Number 13 +×\n(?:   Number \d+ +×\n){16}   \+13 more$")
+    click_pane(chat, "+13 more")
     chat.expect(r"Resume a session")
     click_pane(chat, "Number 16")  # closes the list
     chat.expect(r"> question 16\n")
@@ -1416,9 +1423,9 @@ def switching(work):
     chat.expect(r"Not run")
     click_pane(chat, "Number 17", on="×")
     chat.expect(r"Closed: Number 17")
-    row18 = chat.screen.pane_top() + chat.screen.pane().split("\n").index(next(l for l in chat.screen.pane().split("\n") if "Number 18" in l)) + 1
-    chat.send(f"\x1b[<1;5;{row18}M\x1b[<1;5;{row18}m", 0.5)
-    chat.expect(r"Closed: Number 18")
+    row19 = chat.screen.pane_top() + chat.screen.pane().split("\n").index(next(l for l in chat.screen.pane().split("\n") if "Number 19" in l)) + 1
+    chat.send(f"\x1b[<1;5;{row19}M\x1b[<1;5;{row19}m", 0.5)
+    chat.expect(r"Closed: Number 19")
     os.kill(child_of_chat(chat), signal.SIGTERM)
     chat.leave(data="")
     if chat.screen.normal is not None or "> explain this" not in chat.screen.text():
@@ -1906,7 +1913,7 @@ def history(work):
     open_tabs(chat, ["s-30", "s-31"])
     chat.expect_pane(r"History \(30\)")
     click_pane(chat, "History (30)")
-    resting = chat.expect(r"Number 29 +×\n(?:.*\n)*   \+\d+ more$", where="pane")
+    resting = chat.expect(r"Number 29 +×\n(?:.*\n)* \+\d+ more$", where="pane")
     above = resting.split("▾ History")[0]
     row = chat.screen.pane_top() + resting.split("\n").index(next(l for l in resting.split("\n") if "Number 29" in l)) + 1
     chat.send(f"\x1b[<65;5;{row}M" * 40)
@@ -1972,7 +1979,7 @@ def buttons(work):
     script(work, "agy", BUTTON_AGY)
     chat = Chat(work)
     chat.expect(r"│ > Ask anything")
-    chat.expect_pane(r"^ Sessions\n \+ new\n ╭─+╮\n │ Search sessions +│\n ╰─+╯$")  # not a repository: nothing below
+    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯$")  # not a repository: nothing below
     chat.leave()
 
     proj, remote, other = work + "/proj", work + "/remote.git", work + "/other"  # a remote on this disk, never a real one
