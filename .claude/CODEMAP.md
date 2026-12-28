@@ -3,7 +3,7 @@
 _Grep this to locate code — do NOT read it whole (4 files, 58 symbols):_
 _  `grep -n 'SymbolName' CODEMAP.md`  ·  `grep -nA20 '^### dir/path' CODEMAP.md`_
 _The '## Main flows' block below is short — read that directly for call paths._
-_Generated 2026-12-28T18:32:39+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
+_Generated 2026-12-28T20:17:18+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
 
 <!-- HAND-WRITTEN: edit freely — regeneration keeps this block -->
 ## Main flows (fill this in — a few lines, updated rarely)
@@ -79,5 +79,5 @@ _Generated 2026-12-28T18:32:39+04:00 by `gen_codemap.sh`. Regenerate: `gen_codem
   - def skills()  (1812)
   - def skill_menu()  (1843)
   - def history()  (1891)
-  - def buttons()  (1954)
-  - def main()  (2037)
+  - def buttons()  (1969)
+  - def main()  (2052)

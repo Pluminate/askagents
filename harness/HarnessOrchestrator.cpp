@@ -89,19 +89,55 @@ QString shortTitle(const QString &text) {
     return out.remove(dangling);
 }
 
+// Sent by continueInterrupted(); not something to name a session after.
+const QString kContinuePrompt = QStringLiteral("Continue from where you left off.");
+
+const QString kGreetingOpener = QStringLiteral(
+    R"((?:hi+|hey+|heya|hiya|hello+|yo+|howdy|greetings|sup|wassup|hola|bonjour|salam|marhaba|gm|morning|good\s+(?:morning|afternoon|evening|night|day))\b)");
+
+// One greeting phrase: "hello there", "how are you doing", "hi claude".
+QString greetingPhrase() {
+    const QString how = QStringLiteral(
+        R"((?:how\s+(?:are\s+you|r\s+u|is\s+it\s+going|are\s+things)(?:\s+(?:doing|going))?(?:\s+today)?|how'?s\s+it\s+going|what'?s\s+up|whats\s+up|(?:are\s+)?(?:you|u)\s+there)\b)");
+    return QStringLiteral(
+        R"((?:%1(?:[\s,]+(?:there|all|everyone|team|friend|buddy|mate|bro|ai|bot|assistant|claude|gemini|codex)\b)?|%2))")
+        .arg(kGreetingOpener, how);
+}
+
+bool isGreeting(const QString &text) {
+    static const QRegularExpression decoration(
+        QStringLiteral(R"([\p{So}\p{Sk}\x{FE0F}\x{200D}]|<3|(?<!\w)[:;]-?[()dp](?!\w))"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression edges(QStringLiteral(R"(^[\s"']+|[\s.,!?;:~"']+$)"));
+    const QString norm = QString(text).remove(decoration).simplified().remove(edges);
+    static const QRegularExpression greetingRe(
+        QStringLiteral(R"(^%1(?:[\s,.!?;:~\-]+%1)*$)").arg(greetingPhrase()),
+        QRegularExpression::CaseInsensitiveOption);
+    return greetingRe.match(norm).hasMatch();
+}
+
 QString makeAutoTitle(const QString &prompt) {
     static const QRegularExpression image(QStringLiteral("\\[Image: [^\\]]*\\]")); // how the command line names one
     const QString clean = QString(prompt).remove(image).simplified();
     if (clean.isEmpty()) return prompt.trimmed().isEmpty() ? QStringLiteral("New Session") : QStringLiteral("About an Image");
 
+    // A greeting in front of a request says nothing about it: "Hi. Can you fix the login?"
+    static const QRegularExpression greetingLead(
+        QStringLiteral(R"(^(?:%1(?:[\s,.!?;:~\-]+%1)*)(?:\s*[,!]\s*|\s*[.?;:]\s+|\s+[\-–—]\s+|\s+(?=(?:can|could|would)\s+you\b|please\b|pls\b|i\s+(?:need|want)\b|help\s+me\b)))")
+            .arg(greetingPhrase()),
+        QRegularExpression::CaseInsensitiveOption);
+    QString body = clean;
+    if (!isGreeting(clean)) body.remove(greetingLead);
+    if (body.isEmpty()) body = clean;
+
     // Strip common conversational prefixes so the tab starts with the core topic
     static const QRegularExpression leadRe(QStringLiteral(
         R"(^(?:please\s+|pls\s+|can you\s+|could you\s+|would you\s+|help me\s+|i want to\s+|i need to\s+|try to\s+|let's\s+|lets\s+|confirm\s+(?:that\s+)?(?:the\s+)?|make\s+(?:the\s+)?|check\s+(?:the\s+)?)+)"),
         QRegularExpression::CaseInsensitiveOption);
-    QString core = clean;
+    QString core = body;
     core.remove(leadRe);
     core = core.trimmed();
-    if (core.size() < 4) core = clean;
+    if (core.size() < 4) core = body;
 
     // Cut before trailing explanation clauses or sentence breaks
     static const QRegularExpression clauseRe(QStringLiteral(
@@ -115,7 +151,13 @@ QString makeAutoTitle(const QString &prompt) {
         core.chop(1);
     }
 
-    QString out = shortTitle(core.isEmpty() ? clean : core);
+    QString out = shortTitle(core.isEmpty() ? body : core);
+    // A greeting's title must still read as one, so that the first real request replaces it.
+    if (isGreeting(clean) && !isGreeting(out)) {
+        static const QRegularExpression opener(kGreetingOpener, QRegularExpression::CaseInsensitiveOption);
+        const auto match = opener.match(clean);
+        out = match.hasMatch() ? match.captured() : QStringLiteral("Greetings");
+    }
     if (!out.isEmpty()) out[0] = out[0].toUpper();
     return out;
 }
@@ -517,7 +559,7 @@ void HarnessOrchestrator::setProjectPath(const QString &projectPath) {
     QList<SessionSummary> all = m_store.listSessions();
     bool hasOtherOpenTab = false;
     for (const SessionSummary &sum : all) {
-        if (sum.isOpenTab && !sum.archived && !blankStartupIds.contains(sum.id)) {
+        if (sum.isOpenTab && !sum.archived && sum.deletedAtMs == 0 && !blankStartupIds.contains(sum.id)) {
             hasOtherOpenTab = true;
             break;
         }
@@ -536,7 +578,7 @@ void HarnessOrchestrator::setProjectPath(const QString &projectPath) {
     m_sessions.clear();
     m_openTabs.clear();
     for (const SessionSummary &sum : all) {
-        if (sum.isOpenTab && !sum.archived) {
+        if (sum.isOpenTab && !sum.archived && sum.deletedAtMs == 0) {
             if (auto loaded = m_store.loadSession(sum.id)) {
                 m_sessions.insert(loaded->id, *loaded);
                 m_openTabs.append(loaded->id);
@@ -643,6 +685,7 @@ bool HarnessOrchestrator::openSession(const QString &sessionId) {
     if (m_sessions.contains(sessionId)) {
         m_sessions[sessionId].isOpenTab = true;
         m_sessions[sessionId].archived = false;
+        m_sessions[sessionId].deletedAtMs = 0;
         if (!m_openTabs.contains(sessionId)) m_openTabs.append(sessionId);
         persistSession(m_sessions[sessionId]);
         emit sessionsListChanged();
@@ -652,6 +695,7 @@ bool HarnessOrchestrator::openSession(const QString &sessionId) {
     if (!loaded.has_value()) return false;
     loaded->isOpenTab = true;
     loaded->archived = false;
+    loaded->deletedAtMs = 0;
     m_sessions.insert(loaded->id, *loaded);
     if (!m_openTabs.contains(loaded->id)) m_openTabs.append(loaded->id);
     persistSession(*loaded);
@@ -689,11 +733,22 @@ void HarnessOrchestrator::deleteSession(const QString &sessionId) {
     }
 }
 
+bool HarnessOrchestrator::softDeleteSession(const QString &sessionId) {
+    if (!m_locks.count(sessionId) && m_store.isSessionLocked(sessionId)) return false;
+    stopSession(sessionId);
+    m_openTabs.removeAll(sessionId);
+    m_sessions.remove(sessionId);
+    if (!m_store.softDeleteSession(sessionId)) return false;
+    emit sessionsListChanged();
+    return true;
+}
+
 void HarnessOrchestrator::renameSession(const QString &sessionId, const QString &newTitle) {
     refreshFromDisk(sessionId);
     if (newTitle.trimmed().isEmpty()) return;
     if (m_sessions.contains(sessionId)) {
         m_sessions[sessionId].title = newTitle.trimmed();
+        m_sessions[sessionId].titleIsManual = true;
         persistSession(m_sessions[sessionId]);
     } else {
         m_store.renameSession(sessionId, newTitle.trimmed());
@@ -877,11 +932,17 @@ bool HarnessOrchestrator::submitPrompt(const QString &sessionId,
     reloadConfig();
     const QString trimmed = prompt.trimmed();
 
-    if (s->turns.isEmpty() && (s->title == QLatin1String("New Session") || s->title.isEmpty())) {
+    const bool needsInitialTitle = s->turns.isEmpty()
+        && (s->title == QLatin1String("New Session") || s->title.isEmpty());
+    const bool replaceGreetingTitle = !s->titleIsManual && isGreeting(s->title)
+        && !isGreeting(shown) && shown != kContinuePrompt;
+    if (needsInitialTitle || replaceGreetingTitle) {
         const QString autoTitle = makeAutoTitle(shown);
-        s->title = autoTitle;
-        emit sessionsListChanged();
-        summarizeSessionTitleAsync(sessionId, shown, autoTitle);
+        if (!autoTitle.isEmpty() && autoTitle != s->title) {
+            s->title = autoTitle;
+            emit sessionsListChanged();
+            summarizeSessionTitleAsync(sessionId, shown, autoTitle);
+        }
     }
 
     s->updatedMs = QDateTime::currentMSecsSinceEpoch();
@@ -923,7 +984,7 @@ bool HarnessOrchestrator::submitPrompt(const QString &sessionId,
 void HarnessOrchestrator::summarizeSessionTitleAsync(const QString &sessionId,
                                                      const QString &prompt,
                                                      const QString &initialTitle) {
-    if (prompt.simplified().size() <= kSessionTitleMax) return; // already short enough
+    if (prompt.simplified().size() <= kSessionTitleMax || isGreeting(prompt)) return; // already short enough or just a greeting
     const auto *s = session(sessionId);
     if (!s) return;
     const QString cwd = s->effectiveCwd().isEmpty() ? QDir::currentPath() : s->effectiveCwd();
@@ -2725,7 +2786,7 @@ void HarnessOrchestrator::stopSession(const QString &sessionId) {
 }
 
 void HarnessOrchestrator::continueInterrupted(const QString &sessionId) {
-    submitPrompt(sessionId, QStringLiteral("Continue from where you left off."));
+    submitPrompt(sessionId, kContinuePrompt);
 }
 
 void HarnessOrchestrator::runReviewNow(const QString &sessionId, const QString &focus) {

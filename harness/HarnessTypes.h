@@ -15,6 +15,9 @@ namespace AiAgent {
 // The longest title given to a session automatically; tabs are made to fit it.
 inline constexpr int kSessionTitleMax = 20;
 
+// How long a session removed from history stays resumable before permanent deletion.
+inline constexpr qint64 kDeletedSessionRetentionMs = 10LL * 24 * 60 * 60 * 1000;
+
 enum class OrchestratorMode {
     Manual,
     Suggest,
@@ -213,11 +216,13 @@ enum class SessionRunState {
 struct HarnessSession {
     QString id;
     QString title;
+    bool titleIsManual = false; // renamed by the user: never replaced automatically
     qint64 createdMs = 0;
     qint64 updatedMs = 0;
     bool pinned = false;
     bool archived = false;
     bool isOpenTab = true;
+    qint64 deletedAtMs = 0;
 
     QString projectPath;
     QString worktreePath;
@@ -281,6 +286,7 @@ struct SessionSummary {
     bool pinned = false;
     bool archived = false;
     bool isOpenTab = false;
+    qint64 deletedAtMs = 0;
     std::optional<CliAgent> lastProvider;
     int turnCount = 0;
     QString worktreeBranch;

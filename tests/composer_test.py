@@ -1906,11 +1906,11 @@ def history(work):
     open_tabs(chat, ["s-30", "s-31"])
     chat.expect_pane(r"History \(30\)")
     click_pane(chat, "History (30)")
-    resting = chat.expect(r"Number 29\n(?:.*\n)*   \+\d+ more$", where="pane")
+    resting = chat.expect(r"Number 29 +×\n(?:.*\n)*   \+\d+ more$", where="pane")
     above = resting.split("▾ History")[0]
-    row = chat.screen.pane_top() + resting.split("\n").index(next(l for l in resting.split("\n") if "Number 29" in l and "×" not in l)) + 1
+    row = chat.screen.pane_top() + resting.split("\n").index(next(l for l in resting.split("\n") if "Number 29" in l)) + 1
     chat.send(f"\x1b[<65;5;{row}M" * 40)
-    end = chat.expect(r"Number 00$", where="pane")
+    end = chat.expect(r"Number 00 +×$", where="pane")
     if end.split("▾ History")[0] != above or "more" in end:
         fail(f"the wrong list moved:\n{end}")
     chat.send(f"\x1b[<64;5;{row}M" * 40)
@@ -1921,10 +1921,25 @@ def history(work):
     if "◆" not in chat.screen.pane() or "◆" in chat.screen.text():
         fail(f"no marker in the history:\n{chat.screen.pane()}")
     chat.send("\x1b[<35;5;24M", 2.5)
-    chat.expect_pane(r"Number 00$")
+    chat.expect_pane(r"Number 00 +×$")
     chat.send(middle, 0.5)
     click_pane(chat, "Number 00")
     chat.expect(r"> question 0\n")
+
+    # Deleting from history removes it from the left pane, keeps it in /resume for 10 days,
+    # and resuming restores it.
+    chat.send(f"\x1b[<64;5;{row}M" * 40)
+    chat.expect_pane(r"Number 29 +×")
+    click_pane(chat, "Number 29", on="×")
+    chat.expect(r"Removed from history: Number 29")
+    chat.expect_pane(r"History \(28\)")
+    if "Number 29" in chat.screen.pane():
+        fail(f"deleted history session stayed in pane:\n{chat.screen.pane()}")
+    chat.send("/resume\r")
+    chat.expect(r"Number 29[^\n]*deleted \(10d left\)")
+    click_word(chat, "Number 29")
+    chat.expect(r"> question 29\n")
+    chat.expect_pane(r"▸  Number 29 +×")
     chat.leave()
 
 

@@ -595,11 +595,13 @@ QJsonObject HarnessSession::toJson() const {
     QJsonObject o;
     o["id"] = id;
     o["title"] = title;
+    if (titleIsManual) o["titleIsManual"] = true;
     o["createdMs"] = createdMs;
     o["updatedMs"] = updatedMs;
     o["pinned"] = pinned;
     o["archived"] = archived;
     o["isOpenTab"] = isOpenTab;
+    if (deletedAtMs > 0) o["deletedAtMs"] = deletedAtMs;
     o["projectPath"] = projectPath;
     if (!worktreePath.isEmpty()) o["worktreePath"] = worktreePath;
     if (!worktreeBranch.isEmpty()) o["worktreeBranch"] = worktreeBranch;
@@ -673,11 +675,13 @@ HarnessSession HarnessSession::fromJson(const QJsonObject &obj) {
     HarnessSession s;
     s.id = obj.value("id").toString();
     s.title = obj.value("title").toString();
+    s.titleIsManual = obj.value("titleIsManual").toBool(false);
     s.createdMs = obj.value("createdMs").toInteger();
     s.updatedMs = obj.value("updatedMs").toInteger();
     s.pinned = obj.value("pinned").toBool(false);
     s.archived = obj.value("archived").toBool(false);
     s.isOpenTab = obj.value("isOpenTab").toBool(false);
+    s.deletedAtMs = obj.value("deletedAtMs").toInteger(0);
     s.projectPath = obj.value("projectPath").toString();
     s.worktreePath = obj.value("worktreePath").toString();
     s.worktreeBranch = obj.value("worktreeBranch").toString();
@@ -757,6 +761,7 @@ QJsonObject SessionSummary::toJson() const {
     o["pinned"] = pinned;
     o["archived"] = archived;
     o["isOpenTab"] = isOpenTab;
+    if (deletedAtMs > 0) o["deletedAtMs"] = deletedAtMs;
     if (lastProvider.has_value()) o["lastProvider"] = cliId(*lastProvider);
     o["turnCount"] = turnCount;
     if (!worktreeBranch.isEmpty()) o["worktreeBranch"] = worktreeBranch;
@@ -774,6 +779,7 @@ SessionSummary SessionSummary::fromJson(const QJsonObject &obj) {
     s.pinned = obj.value("pinned").toBool(false);
     s.archived = obj.value("archived").toBool(false);
     s.isOpenTab = obj.value("isOpenTab").toBool(false);
+    s.deletedAtMs = obj.value("deletedAtMs").toInteger(0);
     if (obj.contains("lastProvider") && !obj.value("lastProvider").toString().isEmpty()) {
         s.lastProvider = cliFromId(obj.value("lastProvider").toString());
     }

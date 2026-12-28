@@ -731,6 +731,63 @@ private slots:
         QVERIFY(store.listAllSessions().isEmpty());
     }
 
+    void testSoftDeleteAndRetentionPruning() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QString project = tmp.filePath(QStringLiteral("project"));
+        QVERIFY(QDir().mkpath(project));
+
+        const QString storeDir = tmp.filePath(QStringLiteral("store"));
+        HarnessSessionStore store(storeDir);
+        store.setProjectPath(project);
+
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        auto makeSession = [&](const QString &id, const QString &title) {
+            HarnessSession s;
+            s.id = id;
+            s.title = title;
+            s.projectPath = project;
+            s.createdMs = s.updatedMs = now - kDeletedSessionRetentionMs - 5000;
+            s.isOpenTab = false;
+            SessionTurn turn;
+            turn.id = QStringLiteral("t1");
+            turn.role = QStringLiteral("user");
+            turn.text = QStringLiteral("hello");
+            s.turns.append(turn);
+            QVERIFY(store.saveSession(s));
+        };
+
+        makeSession(QStringLiteral("s-keep"), QStringLiteral("Active"));
+        makeSession(QStringLiteral("s-recent"), QStringLiteral("Recent deleted"));
+        makeSession(QStringLiteral("s-expired"), QStringLiteral("Expired deleted"));
+
+        QVERIFY(store.softDeleteSession(QStringLiteral("s-recent"), now - 1000));
+        QVERIFY(store.softDeleteSession(QStringLiteral("s-expired"), now - kDeletedSessionRetentionMs));
+
+        // 1ms before 10 days from s-expired's deletion: both deleted sessions remain accessible.
+        QCOMPARE(store.pruneExpiredDeleted(now - 1), 0);
+        QCOMPARE(store.listSessions().size(), 3);
+
+        // At 10 days from s-expired's deletion: s-expired is permanently removed, s-recent stays.
+        QCOMPARE(store.pruneExpiredDeleted(now), 1);
+        const auto remaining = store.listSessions();
+        QCOMPARE(remaining.size(), 2);
+        QVERIFY(!store.loadSession(QStringLiteral("s-expired")).has_value());
+        QVERIFY(!QFile::exists(QDir(storeDir).filePath(QStringLiteral("s-expired.json"))));
+        QVERIFY(store.loadSession(QStringLiteral("s-recent")).has_value());
+        QCOMPARE(store.loadSession(QStringLiteral("s-recent"))->deletedAtMs, now - 1000);
+
+        // Reopening a soft-deleted session via orchestrator clears deletedAtMs.
+        qputenv("PL_AI_SESSION_DIR", storeDir.toUtf8());
+        HarnessOrchestrator orch;
+        orch.setProjectPath(project);
+        QVERIFY(orch.openSession(QStringLiteral("s-recent")));
+        const auto restored = store.loadSession(QStringLiteral("s-recent"));
+        QVERIFY(restored.has_value());
+        QCOMPARE(restored->deletedAtMs, qint64(0));
+        qunsetenv("PL_AI_SESSION_DIR");
+    }
+
     void testLegacyProjectSessionsMigrateToSystemStore() {
         QTemporaryDir tmp;
         QVERIFY(tmp.isValid());
@@ -1869,6 +1926,77 @@ private slots:
         start(writer, QStringLiteral("Once more. WRITER"));
         QTRY_VERIFY_WITH_TIMEOUT(!orch.isSessionRunning(writer), 20000);
         QVERIFY2(changes(writer).contains(QStringLiteral("shell.txt")), qPrintable(changes(writer)));
+    }
+
+    void testGreetingTitleRenamedOnMeaningfulPrompt() {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        HarnessOrchestrator orch;
+        orch.setProjectPath(tmp.path());
+
+        const QString sid = orch.createSession();
+        QCOMPARE(orch.session(sid)->title, QStringLiteral("New Session"));
+
+        // First prompt is a greeting -> titled "Hi"
+        orch.submitPrompt(sid, QStringLiteral("Hi"));
+        QCOMPARE(orch.session(sid)->title, QStringLiteral("Hi"));
+
+        // Another greeting keeps the greeting title
+        orch.submitPrompt(sid, QStringLiteral("Hey, how are you?"));
+        QCOMPARE(orch.session(sid)->title, QStringLiteral("Hi"));
+
+        // A meaningful task replaces the greeting title
+        QSignalSpy listSpy(&orch, &HarnessOrchestrator::sessionsListChanged);
+        orch.submitPrompt(sid, QStringLiteral("Fix the login bug"));
+        QCOMPARE(orch.session(sid)->title, QStringLiteral("Fix the login bug"));
+        QVERIFY(listSpy.count() >= 1);
+
+        // Subsequent prompts do not overwrite a non-greeting title
+        orch.submitPrompt(sid, QStringLiteral("Add dark mode"));
+        QCOMPARE(orch.session(sid)->title, QStringLiteral("Fix the login bug"));
+
+        // A non-greeting starting with "hi" is not treated as a greeting
+        const QString sid2 = orch.createSession();
+        orch.submitPrompt(sid2, QStringLiteral("Highlight active tab"));
+        QCOMPARE(orch.session(sid2)->title, QStringLiteral("Highlight active tab"));
+        orch.submitPrompt(sid2, QStringLiteral("Refactor parser"));
+        QCOMPARE(orch.session(sid2)->title, QStringLiteral("Highlight active tab"));
+
+        // Punctuated, decorated and long greetings still make a replaceable title
+        for (const QString &greeting : {QStringLiteral("Hi! How are you?"), QStringLiteral("Hi 👋"),
+                                        QStringLiteral("Hi :)"), QStringLiteral("Hi, how are you doing?"),
+                                        QStringLiteral("hello there how are you"),
+                                        QStringLiteral("Hi claude how are you")}) {
+            const QString id = orch.createSession();
+            orch.submitPrompt(id, greeting);
+            orch.submitPrompt(id, QStringLiteral("Fix the login bug"));
+            QVERIFY2(orch.session(id)->title == QStringLiteral("Fix the login bug"), qPrintable(greeting));
+            orch.deleteSession(id);
+        }
+
+        // A greeting in front of the request is left out of the title
+        for (const QString &prompt : {QStringLiteral("Hi. Can you fix the login bug?"),
+                                      QStringLiteral("Hi, can you fix the login bug?"),
+                                      QStringLiteral("hey can you fix the login bug")}) {
+            const QString id = orch.createSession();
+            orch.submitPrompt(id, QStringLiteral("Hi"));
+            orch.submitPrompt(id, prompt);
+            QVERIFY2(orch.session(id)->title == QStringLiteral("Fix the login bug"), qPrintable(prompt));
+            orch.deleteSession(id);
+        }
+
+        // A name the user chose, or the internal resume prompt, changes nothing
+        const QString sid3 = orch.createSession();
+        orch.submitPrompt(sid3, QStringLiteral("Hi"));
+        orch.continueInterrupted(sid3);
+        QCOMPARE(orch.session(sid3)->title, QStringLiteral("Hi"));
+        orch.renameSession(sid3, QStringLiteral("Morning"));
+        orch.submitPrompt(sid3, QStringLiteral("Fix the login bug"));
+        QCOMPARE(orch.session(sid3)->title, QStringLiteral("Morning"));
+
+        orch.deleteSession(sid);
+        orch.deleteSession(sid2);
+        orch.deleteSession(sid3);
     }
 
 private:

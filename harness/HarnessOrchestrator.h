@@ -66,6 +66,7 @@ public:
     // With replaceLast, closing the only tab opens a blank session in its place.
     void closeSessionTab(const QString &sessionId, bool replaceLast = true, bool suggest = true);
     void deleteSession(const QString &sessionId);
+    bool softDeleteSession(const QString &sessionId);
     void renameSession(const QString &sessionId, const QString &newTitle);
     void setSessionPinned(const QString &sessionId, bool pinned);
     void setSessionArchived(const QString &sessionId, bool archived);

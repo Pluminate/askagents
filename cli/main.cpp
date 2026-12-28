@@ -139,6 +139,7 @@ QString canonical(const QString &path) {
 int listSessions(const QString &dir, bool all, bool asJson) {
     // Straight from the store: opening a project would migrate and tidy its sessions.
     const HarnessSessionStore store;
+    store.pruneExpiredDeleted();
     for (const SessionSummary &s : store.listAllSessions()) {
         if (!all && canonical(s.projectPath) != dir) continue;
         const QString state = store.isSessionLocked(s.id) ? QStringLiteral("running") : sessionRunStateId(s.state);
@@ -1015,20 +1016,30 @@ private:
         return QStringLiteral("%1d ago").arg(minutes / (60 * 24));
     }
 
+    static QString deletedNote(qint64 deletedAtMs, qint64 now) {
+        if (deletedAtMs <= 0) return QString();
+        const qint64 leftMs = qMax<qint64>(0, kDeletedSessionRetentionMs - (now - deletedAtMs));
+        const int daysLeft = qMax(1, int((leftMs + 86400000LL - 1) / 86400000LL));
+        return QStringLiteral(" · deleted (%1d left)").arg(daysLeft);
+    }
+
     void pickSession() {
+        const HarnessSessionStore store;
+        store.pruneExpiredDeleted();
         QList<SessionSummary> mine;
-        for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) {
+        for (const SessionSummary &s : store.listAllSessions()) {
             if (s.turnCount > 0 && canonical(s.projectPath) == m_req.dir) mine << s;
         }
         std::sort(mine.begin(), mine.end(),
                   [](const SessionSummary &a, const SessionSummary &b) { return a.updatedMs > b.updatedMs; });
         if (mine.isEmpty()) return err(QStringLiteral("No earlier sessions in this project."));
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
         QList<Term::Choice> choices;
         for (const SessionSummary &s : mine) {
             const QString id = s.id;
+            const QString note = s.id == m_sid ? QStringLiteral(" · current") : deletedNote(s.deletedAtMs, now);
             choices << Term::Choice{s.title.left(50),
-                QStringLiteral("%1 turns · %2%3").arg(s.turnCount).arg(age(s.updatedMs),
-                    s.id == m_sid ? QStringLiteral(" · current") : QString()),
+                QStringLiteral("%1 turns · %2%3").arg(s.turnCount).arg(age(s.updatedMs), note),
                 [this, id] { resumeCommand(id); }};
         }
         m_box.pick(QStringLiteral("Resume a session"), choices);
@@ -1036,19 +1047,22 @@ private:
 
     void resumeCommand(const QString &arg) {
         if (arg.isEmpty() && composer) return pickSession();
+        const HarnessSessionStore store;
+        store.pruneExpiredDeleted();
         if (arg.isEmpty()) {
             QList<SessionSummary> mine;
-            for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) {
+            for (const SessionSummary &s : store.listAllSessions()) {
                 if (s.turnCount > 0 && canonical(s.projectPath) == m_req.dir) mine << s;
             }
             std::sort(mine.begin(), mine.end(),
                       [](const SessionSummary &a, const SessionSummary &b) { return a.updatedMs > b.updatedMs; });
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
             m_listed.clear();
             for (const SessionSummary &s : mine.mid(0, 10)) {
                 m_listed << s.id;
+                const QString note = s.id == m_sid ? QStringLiteral(" · current") : deletedNote(s.deletedAtMs, now);
                 err(QStringLiteral("  %1  %2 %3").arg(m_listed.size(), 2).arg(Term::sanitized(s.title).leftJustified(40, QLatin1Char(' '), true),
-                        Term::paint(QStringLiteral("%1 turns · %2%3").arg(s.turnCount).arg(age(s.updatedMs),
-                            s.id == m_sid ? QStringLiteral(" · current") : QString()), "2")));
+                        Term::paint(QStringLiteral("%1 turns · %2%3").arg(s.turnCount).arg(age(s.updatedMs), note), "2")));
             }
             err(m_listed.isEmpty() ? QStringLiteral("No earlier sessions in this project.")
                                    : QStringLiteral("/resume <number> reopens one."));
@@ -1057,7 +1071,7 @@ private:
         bool number = false;
         const int n = arg.toInt(&number);
         const QString id = number ? m_listed.value(n - 1) : arg;
-        const auto stored = HarnessSessionStore().loadSession(id);
+        const auto stored = store.loadSession(id);
         if (!stored || canonical(stored->projectPath) != m_req.dir) {
             err(QStringLiteral("No such session here. /resume lists them."));
         } else if (id != m_sid && !m_parked.contains(id) && HarnessSessionStore().isSessionLocked(id)) {
@@ -1616,7 +1630,7 @@ private:
     // The stored flag outlives a run, so it alone would bring every old session back as a tab: here
     // only the ones opened since starting have one, and the rest are in the history.
     bool isTab(const SessionSummary &s) const {
-        return s.id == m_sid || (m_opened.contains(s.id) && s.isOpenTab && !s.archived && s.turnCount > 0);
+        return s.id == m_sid || (m_opened.contains(s.id) && s.isOpenTab && !s.archived && s.deletedAtMs == 0 && s.turnCount > 0);
     }
 
     // This project's sessions that are open as tabs, the current one first, then the latest.
@@ -1652,7 +1666,7 @@ private:
         for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) {
             if (canonical(s.projectPath) != m_req.dir) continue;
             if (isTab(s)) m_tabs << s;
-            else if (s.turnCount > 0) m_history << s;
+            else if (s.turnCount > 0 && s.deletedAtMs == 0) m_history << s;
         }
         std::sort(m_tabs.begin(), m_tabs.end(), [this](const SessionSummary &a, const SessionSummary &b) {
             if ((a.id == m_sid) != (b.id == m_sid)) return a.id == m_sid;
@@ -1705,7 +1719,7 @@ private:
         for (const SessionSummary &s : std::as_const(m_history)) {
             const QString id = s.id;
             items << Term::Composer::Item{QString(), "2", Term::sanitized(s.title).simplified(), false,
-                                          [this, id] { resumeCommand(id); }, {}};
+                                          [this, id] { resumeCommand(id); }, [this, id] { deleteFromHistory(id); }};
         }
         return items;
     }
@@ -1764,6 +1778,20 @@ private:
         }
         passing(closed);
         err(QStringLiteral("The next prompt starts a new session."));
+    }
+
+    // Hide a session from the left pane's history while keeping it resumable for 10 days.
+    void deleteFromHistory(const QString &id) {
+        if (id == m_sid || m_parked.contains(id)) return;
+        if (HarnessSessionStore().isSessionLocked(id)) {
+            err(QStringLiteral("That session is running in another process."));
+            return;
+        }
+        const auto stored = HarnessSessionStore().loadSession(id);
+        if (!m_orch->softDeleteSession(id)) return;
+        m_tabsAge.invalidate();
+        passing(Term::paint(QStringLiteral("Removed from history: %1 · /resume keeps it for 10 days")
+                                .arg(stored ? Term::sanitized(stored->title) : id), "2"));
     }
 
     // The same setting as the IDE's, so it holds for every session.
@@ -3555,7 +3583,7 @@ int main(int argc, char **argv) {
     if (parser.isSet(continueOpt) && req.sessionId.isEmpty()) {
         qint64 latest = 0;
         for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) {
-            if (s.turnCount > 0 && s.updatedMs > latest && canonical(s.projectPath) == req.dir) {
+            if (s.turnCount > 0 && s.deletedAtMs == 0 && s.updatedMs > latest && canonical(s.projectPath) == req.dir) {
                 latest = s.updatedMs;
                 req.sessionId = s.id;
             }

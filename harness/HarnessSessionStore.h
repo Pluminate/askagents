@@ -36,6 +36,9 @@ public:
     // project was known (they accumulate on every projectless launch).
     void pruneBlankOrphans();
 
+    // Permanently remove soft-deleted sessions whose retention period has elapsed.
+    int pruneExpiredDeleted(qint64 nowMs = 0) const;
+
     // Load full session from <id>.json
     std::optional<HarnessSession> loadSession(const QString &sessionId) const;
 
@@ -47,6 +50,9 @@ public:
 
     // Delete session files and remove from index
     bool deleteSession(const QString &sessionId) const;
+
+    // Hide a session from history while keeping it resumable for kDeletedSessionRetentionMs.
+    bool softDeleteSession(const QString &sessionId, qint64 deletedAtMs = 0) const;
 
     // Ownership of a session while it runs, across processes (IDE, pluminate-ai).
     // Null when someone else holds it. A crashed holder's lock is taken over.

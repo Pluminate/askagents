@@ -2,6 +2,7 @@
 #include "HarnessSessionStore.h"
 #include "AiDataPaths.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -32,6 +33,7 @@ void HarnessSessionStore::setProjectPath(const QString &projectPath) {
     if (!projectPath.isEmpty()) {
         migrateLegacyProjectSessions(projectPath);
         pruneBlankOrphans();
+        pruneExpiredDeleted();
     }
 }
 
@@ -87,6 +89,7 @@ SessionSummary HarnessSessionStore::summarize(const HarnessSession &s) {
     sum.pinned = s.pinned;
     sum.archived = s.archived;
     sum.isOpenTab = s.isOpenTab;
+    sum.deletedAtMs = s.deletedAtMs;
     sum.lastProvider = s.lastProvider;
     sum.turnCount = s.turns.size();
     sum.worktreeBranch = s.worktreeBranch;
@@ -238,6 +241,31 @@ void HarnessSessionStore::pruneBlankOrphans() {
     writeIndex(keep);
 }
 
+int HarnessSessionStore::pruneExpiredDeleted(qint64 nowMs) const {
+    const qint64 now = nowMs > 0 ? nowMs : QDateTime::currentMSecsSinceEpoch();
+    const auto indexLock = lockIndex();
+    const QList<SessionSummary> all = listAllSessions();
+    QStringList expired;
+    for (const SessionSummary &sum : all) {
+        if (sum.deletedAtMs <= 0) continue;
+        if (now - sum.deletedAtMs < kDeletedSessionRetentionMs) continue;
+        if (isSessionLocked(sum.id)) continue;
+        expired.append(sum.id);
+    }
+    if (expired.isEmpty()) return 0;
+
+    for (const QString &id : expired) {
+        QFile::remove(sessionFilePath(id));
+        QFile::remove(eventsFilePath(id));
+    }
+    QList<SessionSummary> keep;
+    for (const SessionSummary &sum : all) {
+        if (!expired.contains(sum.id)) keep.append(sum);
+    }
+    writeIndex(keep);
+    return expired.size();
+}
+
 bool HarnessSessionStore::writeIndex(const QList<SessionSummary> &summaries) const {
     QDir dir(storageDir());
     if (!dir.exists() && !dir.mkpath(QStringLiteral("."))) return false;
@@ -315,10 +343,19 @@ bool HarnessSessionStore::deleteSession(const QString &sessionId) const {
     return writeIndex(list);
 }
 
+bool HarnessSessionStore::softDeleteSession(const QString &sessionId, qint64 deletedAtMs) const {
+    auto loaded = loadSession(sessionId);
+    if (!loaded.has_value()) return false;
+    loaded->deletedAtMs = deletedAtMs > 0 ? deletedAtMs : QDateTime::currentMSecsSinceEpoch();
+    loaded->isOpenTab = false;
+    return saveSession(*loaded);
+}
+
 bool HarnessSessionStore::renameSession(const QString &sessionId, const QString &newTitle) const {
     auto loaded = loadSession(sessionId);
     if (!loaded.has_value()) return false;
     loaded->title = newTitle.trimmed();
+    loaded->titleIsManual = true;
     return saveSession(*loaded);
 }
 

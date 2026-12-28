@@ -1072,7 +1072,7 @@ private:
             }
             return out;
         };
-        const int avail = qMax(1, listBottom - first), title = width - 6, histTitle = qMax(1, width - 4);
+        const int avail = qMax(1, listBottom - first), title = width - 6, histTitle = qMax(1, width - 6);
         const QList<Item> hist = filterItems(history ? history(histTitle, avail) : QList<Item>());
         const bool showHist = m_historyOpen || !m_paneFilter.isEmpty();
         const int histReserve = hist.isEmpty() ? 0
@@ -1120,7 +1120,15 @@ private:
                 for (int i = 0; i < shownHist; ++i) {
                     const Item &item = hist[past + i];
                     const QString name = fit(item.title, histTitle);
-                    put(y++, QStringLiteral("   ") + name, item.code, item.open);
+                    if (item.close) {
+                        const QString body = QStringLiteral("   ") + name + QString(histTitle - widthOf(name), QLatin1Char(' '));
+                        rows[y] = paint(body + QStringLiteral(" × "), item.code);
+                        m_paneHits << Frame::Hit{y, width - 3, width, item.close}
+                                   << Frame::Hit{y, 0, width - 3, item.open};
+                        ++y;
+                    } else {
+                        put(y++, QStringLiteral("   ") + name, item.code, item.open);
+                    }
                 }
                 if (past + shownHist < hist.size() && y < listBottom) {
                     put(y, QStringLiteral("   +%1 more").arg(hist.size() - past - shownHist), "2", onMore);
