@@ -41,11 +41,13 @@
 #include <csignal>
 #include <memory>
 #include <optional>
+#ifndef _WIN32
 #include <poll.h>
+#include <unistd.h>
+#endif
 #include <cstdio>
 #include <iostream>
 #include <string>
-#include <unistd.h>
 
 #ifdef PL_HAVE_LIBEDIT
 #include <cstdlib>
@@ -59,12 +61,28 @@ namespace {
 // Exit codes, part of the command's interface.
 enum Exit { Ok = 0, Failed = 1, Usage = 2, Busy = 3, Unresolved = 4, Interrupted = 130 };
 
+#ifdef _WIN32
+std::function<void(int)> winSignalSink;
+
+BOOL WINAPI onWinCtrl(DWORD type) {
+    int sig = SIGINT;
+    if (type == CTRL_CLOSE_EVENT || type == CTRL_SHUTDOWN_EVENT) sig = SIGTERM;
+    if (winSignalSink) {
+        QMetaObject::invokeMethod(qApp, [sig] {
+            if (winSignalSink) winSignalSink(sig);
+        }, Qt::QueuedConnection);
+        return TRUE;
+    }
+    return FALSE;
+}
+#else
 int signalPipe[2] = {-1, -1};
 
 void onSignal(int sig) {
     const char byte = static_cast<char>(sig);
     [[maybe_unused]] const auto n = ::write(signalPipe[1], &byte, 1);
 }
+#endif
 
 // Set while the chat's input box is on screen; everything printed goes above it.
 Term::Composer *composer = nullptr;
@@ -195,12 +213,25 @@ public:
 
 private:
     static bool readable(int waitMs) {
+#ifdef _WIN32
+        HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+        if (hIn == INVALID_HANDLE_VALUE) return false;
+        const DWORD type = GetFileType(hIn);
+        if (type == FILE_TYPE_PIPE) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(hIn, nullptr, 0, nullptr, &avail, nullptr)) return true; // EOF/broken pipe
+            return avail > 0;
+        }
+        if (type == FILE_TYPE_DISK) return true;
+        return WaitForSingleObject(hIn, static_cast<DWORD>(waitMs)) == WAIT_OBJECT_0;
+#else
         pollfd fd{STDIN_FILENO, POLLIN, 0};
         return ::poll(&fd, 1, waitMs) > 0;
+#endif
     }
 
     void poll() {
-        const bool tty = ::isatty(STDIN_FILENO);
+        const bool tty = Term::isTty(STDIN_FILENO);
 #ifdef PL_HAVE_LIBEDIT
         if (tty) {
             edit();
@@ -211,7 +242,11 @@ private:
         bool closed = false;
         do {
             char chunk[4096];
+#ifdef _WIN32
+            const auto n = ::_read(STDIN_FILENO, chunk, sizeof chunk);
+#else
             const auto n = ::read(STDIN_FILENO, chunk, sizeof chunk);
+#endif
             if (n <= 0) {
                 closed = n == 0 || errno != EINTR;
                 break;
@@ -273,7 +308,7 @@ private:
 class Terminal : public QObject {
 public:
     Terminal(QCoreApplication &app, const Request &req)
-        : m_app(app), m_req(req), m_interactive(::isatty(STDIN_FILENO) && ::isatty(STDERR_FILENO)),
+        : m_app(app), m_req(req), m_interactive(Term::isTty(STDIN_FILENO) && Term::isTty(STDERR_FILENO)),
           m_cli(req.cli), m_model(req.model), m_effort(req.effort) {}
 
     int run() {
@@ -296,6 +331,9 @@ public:
         }
 
         // Agents run in their own process group, so Ctrl-C reaches only us: stop them ourselves.
+#ifdef _WIN32
+        winSignalSink = [this](int sig) { interrupted(sig); };
+#else
         QSocketNotifier signals_(signalPipe[0], QSocketNotifier::Read);
         connect(&signals_, &QSocketNotifier::activated, this, [this] {
             char sig = 0;
@@ -303,6 +341,7 @@ public:
             if (sig == SIGWINCH) m_box.refresh();
             else interrupted(sig);
         });
+#endif
 
         m_input.onText = [this](const QString &text) { received(text); };
         m_input.onClosed = [this] {
@@ -311,7 +350,7 @@ public:
             else if (m_state == State::Idle && m_queue.isEmpty()) quit(m_lastCode);
         };
         // The input box needs a terminal it can redraw; everything else reads plain lines.
-        const bool boxed = m_req.chat && !m_req.json && m_interactive && ::isatty(STDOUT_FILENO) && qgetenv("TERM") != "dumb";
+        const bool boxed = m_req.chat && !m_req.json && m_interactive && Term::isTty(STDOUT_FILENO) && qgetenv("TERM") != "dumb";
         if (!boxed && (m_req.chat || (m_interactive && !m_req.yes))) m_input.start();
 
         QTimer::singleShot(0, this, [this, boxed] {
@@ -421,7 +460,9 @@ private:
         m_box.onNew = [this] { newTab(); };
         m_box.paneHeader = [this] {
             Term::Composer::PaneHeader f;
-            if (!branch().isEmpty()) {
+            const QString br = branch();
+            if (!br.isEmpty()) {
+                f.branch = br;
                 refreshDiff(m_req.dir);
                 f.insertions = m_diffIns;
                 f.deletions = m_diffDel;
@@ -3527,7 +3568,7 @@ int main(int argc, char **argv) {
 
     req.prompt = args.join(QLatin1Char(' '));
     // One-shot: "-", or nothing to say with a pipe on stdin, reads the prompt from there.
-    if (req.prompt == QLatin1String("-") || (!req.chat && req.prompt.isEmpty() && !::isatty(STDIN_FILENO) && req.sessionId.isEmpty())) {
+    if (req.prompt == QLatin1String("-") || (!req.chat && req.prompt.isEmpty() && !Term::isTty(STDIN_FILENO) && req.sessionId.isEmpty())) {
         std::string all, line;
         while (std::getline(std::cin, line)) all += line + '\n';
         req.prompt = QString::fromStdString(all);
@@ -3564,12 +3605,17 @@ int main(int argc, char **argv) {
         }
     }
 
+    Term::initConsole();
+#ifdef _WIN32
+    SetConsoleCtrlHandler(onWinCtrl, TRUE);
+#else
     if (::pipe(signalPipe) != 0) return Failed;
     struct sigaction action {};
     action.sa_handler = onSignal; // no SA_RESTART, so Ctrl-C also ends a pending [Y/n] read
     for (int sig : {SIGINT, SIGTERM, SIGHUP}) ::sigaction(sig, &action, nullptr);
     action.sa_flags = SA_RESTART; // a resize should interrupt nothing
     ::sigaction(SIGWINCH, &action, nullptr);
+#endif
 
     return Terminal(app, req).run();
 }

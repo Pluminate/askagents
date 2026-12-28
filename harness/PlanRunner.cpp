@@ -248,7 +248,10 @@ void HarnessOrchestrator::startPlan(const QString &sessionId) {
     if (!s || run.started) return;
     run.started = true;
     run.hold = holdSession(sessionId);
-    ensureWorktree(*s);
+    if (!ensureWorktree(*s)) {
+        m_plans.erase(sessionId);
+        return;
+    }
     if (m_config.freshHandoffContextTokens > 0 && s->lastContextTokens > m_config.freshHandoffContextTokens) {
         // As for a single run: starting over with a summary is cheaper than dragging this along.
         s->cliSessionIds.clear();

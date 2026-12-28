@@ -39,6 +39,17 @@ CmdResult runGit(const QString &cwd, const QStringList &args, int timeoutMs = 15
     return res;
 }
 
+// Whether `wtPath` is the top of a checkout that shares the repository of `projectPath`.
+bool isWorktreeOf(const QString &projectPath, const QString &wtPath) {
+    const auto dir = [](const QString &cwd, const QString &what) {
+        const CmdResult r = runGit(cwd, {QStringLiteral("rev-parse"), what}, 4000);
+        return r.exitCode != 0 ? QString() : QFileInfo(QDir(cwd), r.stdoutText.trimmed()).canonicalFilePath();
+    };
+    const QString common = dir(projectPath, QStringLiteral("--git-common-dir"));
+    return !common.isEmpty() && dir(wtPath, QStringLiteral("--git-common-dir")) == common
+        && dir(wtPath, QStringLiteral("--show-toplevel")) == QFileInfo(wtPath).canonicalFilePath();
+}
+
 } // namespace
 
 bool WorktreeManager::isGitRepository(const QString &dir) {
@@ -75,6 +86,10 @@ WorktreeCreateResult WorktreeManager::createWorktree(const QString &projectPath,
     const QString branch = QStringLiteral("pluminate/%1").arg(safeId);
 
     if (QDir(wtPath).exists()) {
+        if (!isWorktreeOf(projectPath, wtPath)) {
+            res.error = QStringLiteral("%1 exists but is not a worktree of this project. Move it away and try again.").arg(wtPath);
+            return res;
+        }
         res.ok = true;
         res.worktreePath = wtPath;
         res.branchName = branch;
@@ -92,6 +107,12 @@ WorktreeCreateResult WorktreeManager::createWorktree(const QString &projectPath,
                                     20000);
         if (r2.exitCode != 0) {
             res.error = !r2.stderrText.trimmed().isEmpty() ? r2.stderrText.trimmed() : r.stderrText.trimmed();
+            // A killed or failed checkout must not pass for a finished one next time. The folder
+            // was not there before; the branch may have been, so it stays.
+            runGit(projectPath, {QStringLiteral("worktree"), QStringLiteral("remove"), QStringLiteral("--force"),
+                                 QStringLiteral("--force"), wtPath}, 20000);
+            QDir(wtPath).removeRecursively();
+            runGit(projectPath, {QStringLiteral("worktree"), QStringLiteral("prune")}, 20000);
             return res;
         }
     }

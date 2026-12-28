@@ -119,7 +119,12 @@ class Screen:
     def pane_top(self):
         """How many rows the header takes."""
         rows = self.whole_pane().split("\n")
-        return 2 if len(rows) > 1 and "✻" in rows[0] and rows[1].startswith("─") else 0
+        if len(rows) > 2 and "✻" in rows[0]:
+            if rows[1].startswith("─"):
+                return 2
+            if rows[2].startswith("─"):
+                return 3
+        return 0
 
     def whole_pane(self):
         return "\n".join("".join(row[:max(0, self.left() - 2)]).rstrip() for row in self.rows).rstrip()
@@ -569,7 +574,7 @@ def extras(work):
     chat.expect(r"Changes · 2 files [^\n]*\n(?:  [^\n]*\n)*  ▸ file\.txt  \+1 −0")
     chat.expect(r"● OpenCode ×1 1\.2k")
     chat.expect(r"╯\n  proj │ trunk │ OpenCode opencode/big-pickle │ auto-edit │ ↑1\.2k ↓34\n")
-    chat.expect(r"^ \+2 -0 +✻ Pluminate\n─", where="whole_pane")
+    chat.expect(r"^ ✻ Open in Pluminate\n trunk +\+2 -0\n─", where="whole_pane")
     chat.pump(1)
     # Clicking a changed file expands its diff in place; clicking it again collapses it.
     click_word(chat, "file.txt")

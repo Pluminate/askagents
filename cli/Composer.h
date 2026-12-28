@@ -14,8 +14,18 @@
 #include <csignal>
 #include <cstdlib>
 #include <functional>
+#ifdef _WIN32
+#include <io.h>
+struct winsize {
+    unsigned short ws_row;
+    unsigned short ws_col;
+    unsigned short ws_xpixel;
+    unsigned short ws_ypixel;
+};
+#else
 #include <poll.h>
 #include <termios.h>
+#endif
 #include <tuple>
 #include <utility>
 #include <wchar.h>
@@ -64,8 +74,20 @@ struct Button {
 // Terminal cells a character takes.
 inline int cells(char32_t c) {
     if (c >= 0x1F300 && c <= 0x1FAFF) return 2; // emoji, which older width tables miss
+#ifdef _WIN32
+    if (c == 0) return 0;
+    if (c < 0x20 || (c >= 0x7F && c < 0xA0)) return 0;
+    if (QChar::isMark(c) || c == 0x200D || c == 0xFE0F) return 0;
+    if ((c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0xA4CF) || (c >= 0xAC00 && c <= 0xD7A3)
+        || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE10 && c <= 0xFE19) || (c >= 0xFE30 && c <= 0xFE6F)
+        || (c >= 0xFF00 && c <= 0xFF60) || (c >= 0xFFE0 && c <= 0xFFE6) || (c >= 0x20000 && c <= 0x3FFFD)) {
+        return 2;
+    }
+    return 1;
+#else
     const int width = ::wcwidth(static_cast<wchar_t>(c));
     return width < 0 ? 1 : width;
+#endif
 }
 
 // The start of a plain text, cut to fit; with fromEnd, its end.
@@ -217,8 +239,9 @@ public:
     std::function<QList<Item>(int width, int most)> history; // previous sessions in this folder, newest first
     std::function<void()> onNew;
     std::function<void()> onMore;
-    // Header at the top of the left pane: git +M -M count and an icon button to open in Pluminate.
+    // Header at the top of the left pane: Open in Pluminate button, git branch and +M -M diff count.
     struct PaneHeader {
+        QString branch;
         int insertions = 0;
         int deletions = 0;
         std::function<void()> openChanges;
@@ -298,6 +321,13 @@ public:
     }
 
     void start() {
+#ifdef _WIN32
+        HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+        if (m_active || hIn == INVALID_HANDLE_VALUE || !GetConsoleMode(hIn, &s_savedMode)) return;
+        DWORD raw = (s_savedMode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT))
+            | ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT;
+        SetConsoleMode(hIn, raw);
+#else
         if (m_active || ::tcgetattr(STDIN_FILENO, &s_saved) != 0) return;
         termios raw = s_saved;
         raw.c_lflag &= ~(ICANON | ECHO | IEXTEN); // ISIG stays, so Ctrl-C is still a signal
@@ -307,6 +337,7 @@ public:
         raw.c_cc[VMIN] = 1;
         raw.c_cc[VTIME] = 0;
         ::tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+#endif
         s_raw = true;
         std::atexit(&Composer::restore);
         // A screen of its own, the mouse, marked pastes, focus reports, and modifyOtherKeys (for Shift-Enter).
@@ -314,8 +345,14 @@ public:
         write(QStringLiteral("\x1b[?1049h\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b[>4;1m"));
         s_alone = true;
         m_active = true;
+#ifdef _WIN32
+        m_winInput.setInterval(15);
+        connect(&m_winInput, &QTimer::timeout, this, [this] { read(); });
+        m_winInput.start();
+#else
         m_input = std::make_unique<QSocketNotifier>(STDIN_FILENO, QSocketNotifier::Read);
         connect(m_input.get(), &QSocketNotifier::activated, this, [this] { read(); });
+#endif
         m_escape.setSingleShot(true);
         m_escape.setInterval(60);
         connect(&m_escape, &QTimer::timeout, this, [this] { loneEscape(); });
@@ -378,7 +415,11 @@ public:
         m_cmdVPaste.stop();
         m_keyTap = false; // restore() ends it
 #endif
+#ifdef _WIN32
+        m_winInput.stop();
+#else
         m_input.reset();
+#endif
         restore();
         // Gone with its screen otherwise.
         const int width = qMax<int>(size().ws_col, 20) - 1;
@@ -585,7 +626,11 @@ private:
 #endif
         std::fputs("\x1b[>4;0m\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049l", stderr);
         std::fflush(stderr);
+#ifdef _WIN32
+        SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), s_savedMode);
+#else
         ::tcsetattr(STDIN_FILENO, TCSANOW, &s_saved);
+#endif
     }
 
     static void write(const QString &text) {
@@ -596,7 +641,16 @@ private:
 
     static winsize size() {
         winsize s{};
+#ifdef _WIN32
+        CONSOLE_SCREEN_BUFFER_INFO csbi{};
+        if (GetConsoleScreenBufferInfo(GetStdHandle(STD_ERROR_HANDLE), &csbi)) {
+            s.ws_col = static_cast<unsigned short>(qMax(1, csbi.srWindow.Right - csbi.srWindow.Left + 1));
+            s.ws_row = static_cast<unsigned short>(qMax(1, csbi.srWindow.Bottom - csbi.srWindow.Top + 1));
+        }
+        if (!s.ws_col) s = {24, 80, 0, 0};
+#else
         if (::ioctl(STDERR_FILENO, TIOCGWINSZ, &s) != 0 || !s.ws_col) s = {24, 80, 0, 0};
+#endif
         return s;
     }
 
@@ -961,8 +1015,12 @@ private:
             rows[y] = paint(shown + QString(width - widthOf(shown), QLatin1Char(' ')), code);
             if (run) m_paneHits << Frame::Hit{y, 0, width, run};
         };
-        const bool hasHeader = paneHeader && high >= 6;
-        const int top = hasHeader ? 2 : 0, searchY = top + 3, first = top + 6; // the search box is a row either side of searchY
+        const PaneHeader head = paneHeader ? paneHeader() : PaneHeader();
+        const bool hasStats = head.insertions > 0 || head.deletions > 0;
+        const bool hasSubHeader = !head.branch.isEmpty() || hasStats;
+        const int headerRows = hasSubHeader ? 3 : 2;
+        const bool hasHeader = paneHeader && high >= headerRows + 4;
+        const int top = hasHeader ? headerRows : 0, searchY = top + 3, first = top + 6; // the search box is a row either side of searchY
         const PaneFooter foot = paneFooter ? paneFooter() : PaneFooter();
         const bool hasFooter = foot.pull && foot.commit && foot.push && high - 2 >= first + 3; // not if too short to list above it
         const int listBottom = m_paneListBottom = hasFooter ? high - 2 : high;
@@ -1090,44 +1148,47 @@ private:
                        << Frame::Hit{listBottom + 1, split2, width, foot.push};
         }
         if (hasHeader) {
-            const int headY = 0, sepY = 1;
-            rows[sepY] = paint(QString(width, QChar(0x2500)), "2");
-            const PaneHeader head = paneHeader();
-            const bool hasStats = head.insertions > 0 || head.deletions > 0;
-            if (hasStats) {
-                const QString ins = QStringLiteral("+%1").arg(head.insertions);
-                const QString del = QStringLiteral("-%1").arg(head.deletions);
-                const QString statsPlain = ins + QLatin1Char(' ') + del;
-                const int statsW = widthOf(statsPlain);
-                const QString fullBtn = QStringLiteral("✻ Pluminate");
-                const QString shortBtn = QStringLiteral("✻");
-                const int fullW = widthOf(fullBtn);
-                const int shortW = widthOf(shortBtn);
-                const bool useFull = (1 + statsW + 2 + fullW + 1 <= width);
-                const QString btnText = useFull ? fullBtn : shortBtn;
-                const int btnW = useFull ? fullW : shortW;
-                const int maxStats = qMax(0, width - btnW - 3);
-                QString leftPainted;
-                int leftUsed = 1;
-                if (statsW <= maxStats) {
-                    leftPainted = QStringLiteral(" ") + paint(ins, "32") + QLatin1Char(' ') + paint(del, "31");
-                    leftUsed = 1 + statsW;
+            const int headY = 0;
+            put(headY, QStringLiteral(" ✻ Open in Pluminate"), "1;36", head.openPluminate);
+            if (hasSubHeader) {
+                const int subY = 1;
+                if (hasStats) {
+                    const QString ins = QStringLiteral("+%1").arg(head.insertions);
+                    const QString del = QStringLiteral("-%1").arg(head.deletions);
+                    const QString statsPlain = ins + QLatin1Char(' ') + del;
+                    const int statsW = widthOf(statsPlain);
+                    const int maxStats = qMax(0, width - 2);
+                    QString statsPainted;
+                    int rightW = 0;
+                    if (statsW <= maxStats) {
+                        statsPainted = paint(ins, "32") + QLatin1Char(' ') + paint(del, "31");
+                        rightW = statsW;
+                    } else {
+                        const QString clipped = fit(statsPlain, maxStats);
+                        statsPainted = paint(clipped, "32");
+                        rightW = widthOf(clipped);
+                    }
+                    const int maxBranch = qMax(0, width - rightW - 3);
+                    const QString branchShown = head.branch.isEmpty() ? QString() : fit(head.branch, maxBranch);
+                    const int branchW = widthOf(branchShown);
+                    const int leftUsed = 1 + branchW;
+                    const int statsStart = qMax(leftUsed, width - rightW - 1);
+                    const int gap = statsStart - leftUsed;
+                    const int trail = qMax(0, width - statsStart - rightW);
+                    const QString leftPainted = branchShown.isEmpty()
+                        ? QStringLiteral(" ")
+                        : QStringLiteral(" ") + paint(branchShown, "2");
+                    rows[subY] = leftPainted + QString(gap, QLatin1Char(' ')) + statsPainted
+                        + QString(trail, QLatin1Char(' '));
+                    if (head.openChanges) m_paneHits << Frame::Hit{subY, statsStart, width, head.openChanges};
                 } else {
-                    const QString clipped = fit(statsPlain, maxStats);
-                    leftPainted = QStringLiteral(" ") + paint(clipped, "32");
-                    leftUsed = 1 + widthOf(clipped);
+                    const QString branchShown = fit(head.branch, qMax(0, width - 2));
+                    const int trail = qMax(0, width - 1 - widthOf(branchShown));
+                    rows[subY] = QStringLiteral(" ") + paint(branchShown, "2") + QString(trail, QLatin1Char(' '));
                 }
-                const int gap = qMax(1, width - leftUsed - btnW - 1);
-                const int btnStart = leftUsed + gap;
-                rows[headY] = leftPainted + QString(gap, QLatin1Char(' ')) + paint(btnText, "1;36")
-                    + QString(qMax(0, width - btnStart - btnW), QLatin1Char(' '));
-                if (head.openChanges) m_paneHits << Frame::Hit{headY, 0, btnStart, head.openChanges};
-                if (head.openPluminate) m_paneHits << Frame::Hit{headY, btnStart, width, head.openPluminate};
-            } else {
-                const QString label = fit(QStringLiteral(" ✻ Pluminate"), width);
-                rows[headY] = paint(label + QString(width - widthOf(label), QLatin1Char(' ')), "36");
-                if (head.openPluminate) m_paneHits << Frame::Hit{headY, 0, width, head.openPluminate};
             }
+            const int sepY = headerRows - 1;
+            rows[sepY] = paint(QString(width, QChar(0x2500)), "2");
         }
         if (m_glide.on && (m_glide.zone == Zone::Sessions || m_glide.zone == Zone::History)) {
             const int at = qBound(first, m_glide.anchor.y(), listBottom - 1);
@@ -1649,6 +1710,36 @@ private:
 
     void read() {
         char chunk[4096];
+#ifdef _WIN32
+        HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+        DWORD avail = 0;
+        if (!GetNumberOfConsoleInputEvents(hIn, &avail) || avail == 0) return;
+        INPUT_RECORD recs[64];
+        DWORD peeked = 0;
+        if (!PeekConsoleInputW(hIn, recs, qMin<DWORD>(avail, 64), &peeked) || peeked == 0) return;
+        bool hasKey = false;
+        bool resized = false;
+        for (DWORD i = 0; i < peeked; ++i) {
+            if (recs[i].EventType == KEY_EVENT && recs[i].Event.KeyEvent.bKeyDown) {
+                hasKey = true;
+                break;
+            }
+            if (recs[i].EventType == WINDOW_BUFFER_SIZE_EVENT) resized = true;
+        }
+        if (!hasKey) {
+            DWORD drained = 0;
+            ReadConsoleInputW(hIn, recs, peeked, &drained);
+            if (resized) refresh();
+            return;
+        }
+        DWORD n = 0;
+        if (!ReadFile(hIn, chunk, sizeof chunk, &n, nullptr)) {
+            m_winInput.stop();
+            if (onEof) onEof();
+            return;
+        }
+        if (n == 0) return;
+#else
         const auto n = ::read(STDIN_FILENO, chunk, sizeof chunk);
         if (n == 0) {
             m_input->setEnabled(false);
@@ -1656,9 +1747,10 @@ private:
             return;
         }
         if (n < 0) return;
+#endif
         m_escape.stop();
         m_chunkSize = static_cast<int>(n);
-        m_bytes.append(chunk, n);
+        m_bytes.append(chunk, static_cast<qsizetype>(n));
         parse();
         refresh();
         syncKeyTap(); // refresh() does not paint while the mouse is down
@@ -2108,7 +2200,11 @@ private:
         m_cursor = start;
     }
 
+#ifdef _WIN32
+    static inline DWORD s_savedMode = 0;
+#else
     static inline termios s_saved{};
+#endif
     static inline bool s_raw = false;
     static inline bool s_alone = false; // the terminal is showing this and nothing else
     static inline bool s_side = false;  // there is something for the right pane, and it was not closed
@@ -2187,7 +2283,11 @@ private:
     QElapsedTimer m_quiet;
     QByteArray m_bytes;
     int m_chunkSize = 0;
+#ifdef _WIN32
+    QTimer m_winInput;
+#else
     std::unique_ptr<QSocketNotifier> m_input;
+#endif
     QTimer m_tick;
     QTimer m_escape;
     QElapsedTimer m_lastPasteAge;

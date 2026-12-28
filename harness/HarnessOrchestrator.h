@@ -241,7 +241,7 @@ private:
         bool unverified = false; // the verification ran, and did not confirm everything
     };
 
-    void ensureWorktree(HarnessSession &s);
+    bool ensureWorktree(HarnessSession &s); // false: the run must not start
     static QMap<QString, QString> dirtyFiles(const QString &cwd);
     // Git cannot say who changed a file, so sessions writing in one checkout are noted on disk,
     // where other processes see it too.

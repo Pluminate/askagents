@@ -11,14 +11,63 @@
 
 #include <cstdio>
 #include <functional>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <io.h>
+#include <windows.h>
+#ifndef STDIN_FILENO
+#define STDIN_FILENO 0
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+#endif
+#else
 #include <sys/ioctl.h>
 #include <unistd.h>
+#endif
 
 namespace Term {
 
+inline bool isTty(int fd) {
+#ifdef _WIN32
+    return ::_isatty(fd) != 0;
+#else
+    return ::isatty(fd) != 0;
+#endif
+}
+
+inline void initConsole() {
+#ifdef _WIN32
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+    for (DWORD handleId : {STD_OUTPUT_HANDLE, STD_ERROR_HANDLE}) {
+        HANDLE h = GetStdHandle(handleId);
+        DWORD mode = 0;
+        if (h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode)) {
+            SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+    }
+#endif
+}
+
+inline int terminalColumns() {
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO csbi{};
+    if (GetConsoleScreenBufferInfo(GetStdHandle(STD_ERROR_HANDLE), &csbi)) {
+        const int cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+        if (cols > 0) return cols;
+    }
+    return 80;
+#else
+    struct winsize size {};
+    return ::ioctl(STDERR_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col ? size.ws_col : 80;
+#endif
+}
+
 inline bool styled(int fd) {
     static const bool plain = qEnvironmentVariableIsSet("NO_COLOR") || qgetenv("TERM") == "dumb";
-    return !plain && ::isatty(fd);
+    return !plain && isTty(fd);
 }
 
 // Wraps text in an SGR code ("1" bold, "2" dim, "31" red, ...) for that stream.
@@ -80,7 +129,7 @@ public:
 
     // label() says what is going on; an empty answer hides the line for now.
     void start(std::function<QString()> label) {
-        if (!::isatty(STDERR_FILENO)) return;
+        if (!isTty(STDERR_FILENO)) return;
         m_label = std::move(label);
         m_elapsed.start();
         m_timer.start();
@@ -108,8 +157,7 @@ private:
         }
         static const char *frames[] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
         // A line that wraps cannot be cleared again, so it is cut to the terminal's width.
-        struct winsize size {};
-        const int columns = ::ioctl(STDERR_FILENO, TIOCGWINSZ, &size) == 0 && size.ws_col ? size.ws_col : 80;
+        const int columns = terminalColumns();
         const QString tail = QStringLiteral("  %1s · Ctrl-C to stop").arg(m_elapsed.elapsed() / 1000);
         const QString shown = label.left(qMax(0, columns - 3));
         const QString line = paint(QString::fromUtf8(frames[m_frame++ % 10]), "36") + QLatin1Char(' ') + shown

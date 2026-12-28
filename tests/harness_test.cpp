@@ -797,6 +797,15 @@ private slots:
         QVERIFY(QDir(wt.worktreePath).exists());
         QString err;
         QVERIFY2(WorktreeManager::removeWorktree(repo, wt.worktreePath, &err), qPrintable(err));
+
+        // A leftover folder that is no worktree is neither used nor touched.
+        QVERIFY(QDir().mkpath(wt.worktreePath));
+        const QString kept = QDir(wt.worktreePath).filePath(QStringLiteral("kept.txt"));
+        QFile left(kept);
+        QVERIFY(left.open(QIODevice::WriteOnly));
+        left.close();
+        QVERIFY(!WorktreeManager::createWorktree(repo, QStringLiteral("s-worktree-test")).ok);
+        QVERIFY(QFile::exists(kept));
     }
 
     void testMergeWorktreeReportsCommitFailure() {
@@ -1212,6 +1221,48 @@ private slots:
         orch.deleteSession(s2);
         QCOMPARE(orch.openTabIds().size(), 1);
         Q_UNUSED(s1);
+    }
+
+    // Asked for a worktree and unable to make one: nothing may run in the project folder.
+    void testNoRunWithoutTheRequestedWorktree() {
+        QTemporaryDir bin, proj;
+        QVERIFY(bin.isValid() && proj.isValid()); // proj is not a git repository
+        const QString marker = bin.filePath(QStringLiteral("ran"));
+        QFile f(bin.filePath(QStringLiteral("agy")));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write(QStringLiteral("#!/bin/sh\ncase \"$*\" in *'output ONLY the title'*) ;; *) touch \"%1\" ;; esac\n").arg(marker).toUtf8());
+        f.close();
+        QVERIFY(f.setPermissions(QFile::ReadOwner | QFile::ExeOwner));
+        const auto restore = useFakeClis(bin.path());
+        QVERIFY(AiRunner::detectInstalledClis(true).contains(CliAgent::Agy));
+
+        HarnessOrchestrator orch;
+        orch.setPlanningSupported(true);
+        orch.setProjectPath(proj.path());
+        // A single run, and a plan.
+        for (const QString &prompt : {QStringLiteral("Add a helper"), QStringLiteral("commit")}) {
+            const QString sid = orch.createSession(prompt);
+            orch.setSessionWorktreeEnabled(sid, true);
+            QSignalSpy routeSpy(&orch, &HarnessOrchestrator::routeProposed);
+            QSignalSpy settled(&orch, &HarnessOrchestrator::sessionSettled);
+            QStringList errors;
+            const auto seen = connect(&orch, &HarnessOrchestrator::timelineEventAdded, this,
+                                      [&errors](const QString &, const TimelineEvent &ev) {
+                                          if (ev.kind == TimelineEventKind::Error) errors << ev.title;
+                                      });
+            QVERIFY(orch.submitPrompt(sid, prompt));
+            QTRY_COMPARE_WITH_TIMEOUT(routeSpy.count(), 1, 10000);
+            QCOMPARE(orch.plan(sid) != nullptr, prompt == QLatin1String("commit"));
+            orch.confirmRoute(sid, routeSpy.takeFirst().at(1).value<RouteProposal>());
+            QTRY_VERIFY_WITH_TIMEOUT(!settled.isEmpty(), 10000);
+            disconnect(seen);
+
+            QCOMPARE(errors, QStringList{QStringLiteral("Could not create the worktree")});
+            QCOMPARE(orch.session(sid)->state, SessionRunState::Error);
+            QVERIFY(orch.session(sid)->worktreePath.isEmpty());
+            QVERIFY(!orch.isSessionRunning(sid));
+            QVERIFY(!QFile::exists(marker));
+        }
     }
 
     // Drives the real orchestrator against a fake `agy` executable that records the prompt/args it

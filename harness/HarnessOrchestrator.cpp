@@ -1881,7 +1881,7 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
         }
     }
 
-    if (phase == RunPhase::Execute) ensureWorktree(*s);
+    if (phase == RunPhase::Execute && !ensureWorktree(*s)) return;
 
     // Record the user turn in provider-neutral log for Execute phase
     if (phase == RunPhase::Execute && !prompt.isEmpty()) {
@@ -2079,31 +2079,34 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
     proc->start(route.provider, opts);
 }
 
-void HarnessOrchestrator::ensureWorktree(HarnessSession &s) {
+bool HarnessOrchestrator::ensureWorktree(HarnessSession &s) {
     // Create isolated worktree on first execution if enabled
-    if (s.worktreeEnabled && s.worktreePath.isEmpty()
-        && !s.projectPath.isEmpty() && WorktreeManager::isGitRepository(s.projectPath)) {
-        const WorktreeCreateResult wt = WorktreeManager::createWorktree(s.projectPath, s.id);
-        if (wt.ok) {
-            s.worktreePath = wt.worktreePath;
-            s.worktreeBranch = wt.branchName;
-            TimelineEvent wtEv;
-            wtEv.id = generateShortId(QStringLiteral("wt"));
-            wtEv.timestampMs = QDateTime::currentMSecsSinceEpoch();
-            wtEv.kind = TimelineEventKind::SystemNotice;
-            wtEv.title = QStringLiteral("Worktree ready · %1").arg(wt.branchName);
-            wtEv.body = wt.worktreePath;
-            appendEvent(s, wtEv);
-        } else {
-            TimelineEvent wtErr;
-            wtErr.id = generateShortId(QStringLiteral("wt"));
-            wtErr.timestampMs = QDateTime::currentMSecsSinceEpoch();
-            wtErr.kind = TimelineEventKind::SystemNotice;
-            wtErr.title = QStringLiteral("Worktree skipped");
-            wtErr.body = wt.error;
-            appendEvent(s, wtErr);
-        }
+    if (!s.worktreeEnabled || !s.worktreePath.isEmpty()) return true;
+    const WorktreeCreateResult wt = WorktreeManager::createWorktree(s.projectPath, s.id);
+    TimelineEvent ev;
+    ev.id = generateShortId(QStringLiteral("wt"));
+    ev.timestampMs = QDateTime::currentMSecsSinceEpoch();
+    if (wt.ok) {
+        s.worktreePath = wt.worktreePath;
+        s.worktreeBranch = wt.branchName;
+        ev.kind = TimelineEventKind::SystemNotice;
+        ev.title = QStringLiteral("Worktree ready · %1").arg(wt.branchName);
+        ev.body = wt.worktreePath;
+        appendEvent(s, ev);
+        return true;
     }
+    // Running in the project folder instead would edit the very files that were to be left alone.
+    ev.kind = TimelineEventKind::Error;
+    ev.title = QStringLiteral("Could not create the worktree");
+    ev.body = QStringLiteral("%1\n\nNo changes were made. Turn the worktree option off to work in the project folder.").arg(wt.error);
+    s.state = SessionRunState::Error;
+    s.hasUnread = true;
+    s.pendingProposal.reset();
+    s.pendingPrompt.clear();
+    appendEvent(s, ev);
+    persistSession(s);
+    emit sessionUpdated(s.id);
+    return false;
 }
 
 // Path to a fingerprint of its uncommitted change.

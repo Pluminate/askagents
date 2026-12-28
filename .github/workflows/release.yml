@@ -1,0 +1,65 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.2'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2022_64'
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Configure
+        run: >
+          cmake -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_PREFIX_PATH="${{ env.Qt6_DIR }}"
+
+      - name: Build
+        run: cmake --build build --target pluminate-ai
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $dist = "dist\pluminate-ai"
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          Copy-Item "build\pluminate-ai.exe" -Destination $dist
+          if (Test-Path "build\scripts") {
+            Copy-Item "build\scripts" -Destination $dist -Recurse
+          }
+          & "${{ env.Qt6_DIR }}\bin\windeployqt.exe" --release --no-translations --no-system-d3d-compiler --no-opengl-sw "$dist\pluminate-ai.exe"
+          Compress-Archive -Path "$dist\*" -DestinationPath "pluminate-ai-windows-x64.zip" -Force
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          files: |
+            pluminate-ai-windows-x64.zip
+            install.ps1
+          generate_release_notes: true
