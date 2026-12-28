@@ -1086,7 +1086,7 @@ private:
         const bool showHist = m_historyOpen || !m_paneFilter.isEmpty();
         const int histReserve = hist.isEmpty() ? 0
             : showHist ? qMin(int(hist.size()) + 2, qMax(2, avail / 2))
-                       : (avail > 3 ? 2 : 0);
+                       : (avail > 4 ? 3 : 0);
         const int fits = qMax(1, avail - histReserve);
         const QList<Item> all = filterItems(items ? items(title, fits) : QList<Item>());
         // Scrolled short of its end, a list gives up a row to say how many are still below.
@@ -1115,7 +1115,8 @@ private:
         if (skip + shown < all.size() && y < listBottom) put(y++, QStringLiteral("   +%1 more").arg(all.size() - skip - shown), "2", onMore);
         m_paneMax[1] = 0;
         m_historyRow = listBottom;
-        if (!hist.isEmpty() && y < listBottom) {
+        if (!hist.isEmpty() && y + 1 < listBottom) {
+            ++y; // blank separator under open sessions
             m_historyRow = y;
             const QString header = QStringLiteral(" %1 History (%2)")
                 .arg(showHist ? QStringLiteral("▾") : QStringLiteral("▸")).arg(hist.size());

@@ -3,7 +3,7 @@
 _Grep this to locate code — do NOT read it whole (4 files, 58 symbols):_
 _  `grep -n 'SymbolName' CODEMAP.md`  ·  `grep -nA20 '^### dir/path' CODEMAP.md`_
 _The '## Main flows' block below is short — read that directly for call paths._
-_Generated 2026-12-28T21:27:55+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
+_Generated 2026-12-28T21:44:20+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
 
 <!-- HAND-WRITTEN: edit freely — regeneration keeps this block -->
 ## Main flows (fill this in — a few lines, updated rarely)
@@ -70,14 +70,14 @@ _Generated 2026-12-28T21:27:55+04:00 by `gen_codemap.sh`. Regenerate: `gen_codem
   - def quietly()  (907)
   - def script()  (914)
   - def copying()  (922)
-  - def commits()  (1080)
-  - def splits()  (1204)
-  - def scrolling()  (1272)
-  - def switching()  (1339)
-  - def beside()  (1435)
-  - def voice()  (1608)
-  - def skills()  (1819)
-  - def skill_menu()  (1850)
-  - def history()  (1898)
-  - def buttons()  (1976)
-  - def main()  (2059)
+  - def commits()  (1107)
+  - def splits()  (1231)
+  - def scrolling()  (1299)
+  - def switching()  (1366)
+  - def beside()  (1462)
+  - def voice()  (1635)
+  - def skills()  (1846)
+  - def skill_menu()  (1877)
+  - def history()  (1925)
+  - def buttons()  (2003)
+  - def main()  (2086)

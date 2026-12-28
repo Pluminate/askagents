@@ -214,12 +214,12 @@ def child_of_chat(chat):
     fail("the chat process was not found")
 
 
-def copied_text(chat, work):
-    """Ctrl-C copies what is selected; selecting alone must not."""
+def copied_text(chat, work, key="\x03"):
+    """Ctrl-C (or the given key) copies what is selected; selecting alone must not."""
     chat.expect(r"characters? selected · (?:Cmd|Ctrl)-C copies")
     if os.path.exists(work + "/copied"):
         fail("selecting copied by itself")
-    chat.send("\x03", 0.1)
+    chat.send(key, 0.1)
     chat.expect(r"  Copied \d+ character")
     if chat.screen.marked():
         fail("it stayed marked after copying")
@@ -373,11 +373,11 @@ def tabs(work):
     click_word(chat, "New")
     chat.expect(r"next prompt starts a new session")
     chat.resize(100, 40)  # and it gets the pane when there is room
-    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯\n   \S[^\n]* ×\n ▸ History \(1\)$")
+    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
     click_pane(chat, "History")
-    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯\n   \S[^\n]* ×\n ▾ History \(1\)\n\n \S")
+    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯\n   \S[^\n]* ×\n\n ▾ History \(1\)\n\n \S")
     click_pane(chat, "History")
-    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯\n   \S[^\n]* ×\n ▸ History \(1\)$")
+    chat.expect_pane(r"^ Sessions +New\n╭─+╮\n│ Search sessions +│\n╰─+╯\n   \S[^\n]* ×\n\n ▸ History \(1\)$")
     if "New" in chat.screen.text():
         fail("tabs next to the pane")
     chat.resize(70, 40)
@@ -1006,6 +1006,21 @@ def copying(work):
     if chat.screen.marked():
         fail(f"{chat.screen.marked()!r} is still marked after a click")
 
+    # Cmd-C sent as CSI u with nothing selected leaves a run alone.
+    chat.send("again\r")
+    chat.expect(r"Working with")
+    chat.send("\x1b[99;9u", 0.3)
+    for _ in range(100):
+        if "Stopping" in chat.screen.text():
+            fail("Cmd-C with nothing selected stopped the run")
+        if "Working with" not in chat.screen.text():
+            break
+        chat.pump(0.1)
+    else:
+        fail(f"the run did not finish after Cmd-C:\n{chat.screen.text()}")
+    chat.expect(r"│ > (?:Ask anything|Run the tests)")  # idle again, maybe with a suggestion
+    chat.pump(1)
+
     # During a run the first Ctrl-C copies and the next one stops it.
     chat.send("again\r")
     chat.expect(r"Working with")
@@ -1032,6 +1047,18 @@ def copying(work):
         fail("CSI u Ctrl-C did not copy")
     if text != "wrapped":
         fail(f"CSI u Ctrl-C copied {text!r}")
+
+    # Cmd-C sent as CSI u copies the selection too, and without one does not arm exit.
+    double("wrapped")
+    text = copied_text(chat, work, "\x1b[99;9u")
+    if text != "wrapped":
+        fail(f"CSI u Cmd-C copied {text!r}")
+    for _ in range(2):  # a second one would leave if the first had armed it
+        chat.send("\x1b[99;9u", 0.5)
+        if "again to exit" in chat.screen.text():
+            fail("Cmd-C with nothing selected armed exit")
+    if os.path.exists(work + "/copied"):
+        fail("Cmd-C with nothing selected copied something")
 
     # Back to a session, by a hand that is not still.
     click_pane(chat, "New")
