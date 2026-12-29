@@ -51,6 +51,9 @@ static bool isAncestorProcess(pid_t ancestor) {
 static bool isTerminalFrontmost() {
     if (qEnvironmentVariableIsSet("SSH_TTY") || qEnvironmentVariableIsSet("SSH_CONNECTION")) return false;
     @autoreleasepool {
+        // Qt's loop here is not Cocoa's, and without a turn of the latter the answer stays what it was first:
+        // Cmd-C would be dead if another app was in front then, or be taken from other apps if this one was.
+        ::CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false);
         NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
         if (!front) return false;
         return isAncestorProcess(front.processIdentifier)
@@ -84,6 +87,13 @@ bool macCmdVPressed() {
 bool macSeesCmdC() {
     return !qEnvironmentVariableIsSet("SSH_TTY") && !qEnvironmentVariableIsSet("SSH_CONNECTION")
         && !qEnvironmentVariableIsSet("TMUX") && !qEnvironmentVariableIsSet("STY");
+}
+
+// Whether a Cmd+C can be seen at all. The tap needs a permission, and so does reading a letter key: without one
+// only the modifiers are told. A grant takes a restart of the terminal, so asking once is enough.
+bool macCanReadCmdC() {
+    static const bool can = macSeesCmdC() && (::CGPreflightPostEventAccess() || ::CGPreflightListenEventAccess());
+    return can;
 }
 
 bool macCmdCPressed() {
@@ -128,7 +138,7 @@ KeyTap &keyTap() {
 // Runs on the tap's thread, and holds up the whole keyboard until it returns.
 CGEventRef onTappedEvent(CGEventTapProxy, CGEventType type, CGEventRef event, void *) {
     KeyTap &tap = keyTap();
-    if (type == kCGEventTapDisabledByTimeout) {
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         ::CGEventTapEnable(tap.port, true);
         return event;
     }

@@ -36,6 +36,7 @@ uint64_t macKeyModifiers(); // Clipboard_mac.mm
 bool macCmdVPressed();      // Clipboard_mac.mm
 bool macCmdCPressed();
 bool macSeesCmdC();
+bool macCanReadCmdC();
 bool macNaturalScrolling(); // Clipboard_mac.mm
 bool hasClipboardImage();   // Clipboard_mac.mm
 bool macCmdLeftPressed();   // Clipboard_mac.mm
@@ -506,7 +507,7 @@ public:
     // The key that copies a selection, as the user presses it.
     static QString copyKey() {
 #ifdef __APPLE__
-        if (macSeesCmdC()) return QStringLiteral("Cmd-C");
+        if (macCanReadCmdC()) return QStringLiteral("Cmd-C");
 #endif
         return QStringLiteral("Ctrl-C");
     }
@@ -1680,6 +1681,10 @@ private:
         if (!text.trimmed().isEmpty()) { // stays marked
             m_kept = was.selected;
             m_keptText = text;
+#ifdef __APPLE__
+            // Without a permission a Cmd-C is never seen here, so selecting is what copies.
+            if (macSeesCmdC() && !macCanReadCmdC() && onCopy) onCopy(text);
+#endif
         }
         for (const Entry &entry : std::exchange(m_waiting, {})) append(entry);
         const QPoint slip = was.released - was.pressed;

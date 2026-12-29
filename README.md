@@ -19,7 +19,7 @@ completes a command, and Esc or Ctrl-C stops a run. `/options` (or Ctrl-O) switc
 instruction presets for the session: click a box, or press Space on it. `/model`, `/cli`,
 `/effort`, `/resume` and `/options` open a list: ↑↓ to move, type to filter, Enter to select. The agents stay above the box: green `●` is on, `○` is off, `✗` is not installed,
 red is cooling down. Click one to switch it (the IDE shares this setting). Drag over any text on screen, double-click a word or triple-click a line, to select it, and press Cmd-C (macOS)
-or Ctrl-C to copy. Cmd-C, and Cmd-Left/Right in the input box, work without a beep only once the terminal app has Accessibility permission (System Settings, Privacy & Security, Accessibility); restart the terminal after granting it. Over SSH, inside tmux or screen, these Cmd keys do not apply: it is Ctrl-C only there. With nothing selected Ctrl-C stops a run, as ever.
+or Ctrl-C to copy. Seeing Cmd-C needs the terminal app to have Accessibility permission (System Settings, Privacy & Security, Accessibility); restart the terminal after granting it. Until then selecting copies by itself, so Cmd-V pastes it straight away. The same permission lets Cmd-Left/Right in the input box work without a beep. Over SSH, inside tmux or screen, these Cmd keys do not apply: it is Ctrl-C only there. With nothing selected Ctrl-C stops a run, as ever.
 The chat has the terminal to itself: scroll with the wheel or Shift-PgUp and Shift-PgDn, and Esc goes back to the latest. On the way
 out the conversation is left in the terminal. Without the box, `/options <id> on|off` does the same. Replies are formatted; piped output stays plain. `NO_COLOR` turns colours off.
 

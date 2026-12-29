@@ -139,6 +139,7 @@ class Chat:
                "PL_AI_SPEECH_HELPER": "off",  # never the real microphone or a permission prompt
                "PL_AI_VOICE_CORRECT": "off",
                "PL_AI_KEY_TAP": "off",  # nor the real keyboard, or a notice that it cannot be tapped
+               "STY": "test",  # as in screen: no Cmd keys, so selecting does not copy whatever this machine permits
                "PL_SETTINGS_DIR": work + "/settings", **(more or {})}
         cols += 0 if not pane else 28 if cols >= 63 else 25  # cols are the conversation's
         self.screen, self.raw, self.stty = Screen(cols, high), b"", work + "/stty"
