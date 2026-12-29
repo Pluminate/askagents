@@ -75,6 +75,12 @@ BOOL WINAPI onWinCtrl(DWORD type) {
     }
     return FALSE;
 }
+
+// The input box raises SIGINT itself for Ctrl-C, which the console handler above does not see.
+void onWinRaise(int) {
+    std::signal(SIGINT, onWinRaise); // the CRT goes back to the default after each one
+    onWinCtrl(CTRL_C_EVENT);
+}
 #else
 int signalPipe[2] = {-1, -1};
 
@@ -3641,6 +3647,7 @@ int main(int argc, char **argv) {
     Term::initConsole();
 #ifdef _WIN32
     SetConsoleCtrlHandler(onWinCtrl, TRUE);
+    std::signal(SIGINT, onWinRaise);
 #else
     if (::pipe(signalPipe) != 0) return Failed;
     struct sigaction action {};

@@ -71,9 +71,8 @@ The audio is not sent. Set `PL_AI_VOICE_CORRECT=off` to keep the words as they w
 
 Ctrl-R works only when voice input can: otherwise it does nothing.
 
-The chat currently runs on macOS and Linux only. The recorder and speech-to-text classes are portable and include
-Windows support, but Windows chat support needs a separate port (its signal handling is POSIX-only), so voice input is
-not reachable from a Windows chat yet.
+The chat is used on macOS and Linux. It has Windows code too, but the interactive chat and voice input have not been
+tried on Windows yet.
 
 The agents' thinking is shown as they work, where they report it (AGY does not); `/thinking off` hides it. This setting is
 shared with the IDE. Files an agent changed are listed after its reply, and `/diff` shows the changes: each file against the

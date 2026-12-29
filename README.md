@@ -1,7 +1,6 @@
 # pluminate-ai
 
-One terminal chat for the AI CLIs you already have: `claude`, `codex`, `agy` and `opencode`. Chat and voice input run
-on macOS and Linux only.
+One terminal chat for the AI CLIs you already have: `claude`, `codex`, `agy` and `opencode`.
 
 ![A chat: the agent edits a file, the change is listed and verified](docs/screenshots/chat.png)
 
@@ -26,7 +25,7 @@ Ubuntu (22.04 or later):
 wget -qO- https://raw.githubusercontent.com/Pluminate/pluminate-ai/main/install-ubuntu.sh | bash
 ```
 
-Windows x64, in PowerShell (the chat does not run on Windows yet):
+Windows x64, in PowerShell (the interactive chat has not been tried on Windows yet):
 
 ```powershell
 irm https://raw.githubusercontent.com/Pluminate/pluminate-ai/main/install.ps1 | iex

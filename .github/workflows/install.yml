@@ -37,4 +37,19 @@ jobs:
       - shell: powershell
         run: .\install.ps1 -Yes
       - shell: powershell
-        run: '& "$env:LOCALAPPDATA\Programs\pluminate-ai\pluminate-ai.exe" --help'
+        timeout-minutes: 2
+        run: |
+          & "$env:LOCALAPPDATA\Programs\pluminate-ai\pluminate-ai.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw "--help failed" }
+      # One prompt end to end, against the built-in mock instead of a real agent.
+      - shell: powershell
+        timeout-minutes: 2
+        run: |
+          New-Item -ItemType Directory -Force mock, fakebin | Out-Null
+          Set-Content fakebin\claude.cmd "@exit /b 0"
+          Set-Content mock\hello.json '{"fixtures":[{"steps":[{"text":"MOCK-REPLY"}]}]}'
+          $env:PL_AI_MOCK = "$PWD\mock"
+          $env:Path = "$PWD\fakebin;$env:Path"
+          $out = & "$env:LOCALAPPDATA\Programs\pluminate-ai\pluminate-ai.exe" --yes -p "hello" 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch "MOCK-REPLY") { throw "no reply (exit code $LASTEXITCODE)" }

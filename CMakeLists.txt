@@ -82,6 +82,7 @@ if(PROJECT_IS_TOP_LEVEL)
   endif()
   set_target_properties(pluminate-ai PROPERTIES
     MACOSX_BUNDLE FALSE
+    WIN32_EXECUTABLE FALSE # a console program: a GUI one gets no terminal on Windows
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
   if(NOT WIN32)
     add_test(NAME harness_cli COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_test.sh $<TARGET_FILE:pluminate-ai>)
