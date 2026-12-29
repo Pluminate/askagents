@@ -306,6 +306,8 @@ private:
     QMap<QString, HarnessSession> m_sessions;
     QStringList m_openTabs;
     // Shared with the hold tokens, which can outlive this object's members.
+    // Counts the stops per session, so that work still under way for an earlier request starts nothing.
+    QMap<QString, int> m_stops;
     std::shared_ptr<QMap<QString, int>> m_holds = std::make_shared<QMap<QString, int>>();
     std::map<QString, std::unique_ptr<QLockFile>> m_locks;
     std::map<QString, std::weak_ptr<WritingMark>> m_writing; // by session

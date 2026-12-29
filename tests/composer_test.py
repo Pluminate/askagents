@@ -136,6 +136,7 @@ class Chat:
                "PATH": work + "/bin:/usr/bin:/bin", "TERM": "xterm-256color", "LANG": "en_US.UTF-8",
                "PL_AI_SESSION_DIR": work + "/sessions", "PL_AI_MEMORY_DIR": work + "/memory",
                "PL_AI_NATURAL_SCROLL": "0",
+               "PL_AI_PLUMTERM_TIP": "off",
                "PL_AI_SPEECH_HELPER": "off",  # never the real microphone or a permission prompt
                "PL_AI_VOICE_CORRECT": "off",
                "PL_AI_KEY_TAP": "off",  # nor the real keyboard, or a notice that it cannot be tapped
@@ -786,7 +787,7 @@ def folder():
     with open(work + "/home/.profile", "w") as f:
         f.write(f'PATH="{work}/bin:$PATH"\n')
     with open(work + "/settings/Pluminate/Pluminate.ini", "w") as f:
-        f.write("[ai]\nharness\\orchestratorMode=suggest\n")
+        f.write("[ai]\nharness\\orchestratorMode=suggest\nharness\\autoRunOptIn=true\n")
     open(work + "/proj/file.txt", "w").write("one\n")
     return work
 
@@ -881,8 +882,9 @@ def basics(work):
     chat.send("\r")
     chat.expect(r"> run `ls -la` now")
     chat.expect(r"│ Run with AGY\?")
-    if gray not in chat.raw[sent:]:
-        fail("quoted text in the sent message is not gray")
+    # The sent message sits on its own background, where a lighter gray reads better.
+    if b"\x1b[37;48;5;24m`ls -la`\x1b[0m" not in chat.raw[sent:]:
+        fail("quoted text in the sent message is not set apart on the message's background")
     chat.pump(0.8)
     chat.send("n")
     chat.expect(r"│ > Ask anything")

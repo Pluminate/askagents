@@ -12,6 +12,10 @@ any file your user can, including when a file or web page it reads tells it to.
 
 ![The options list: review, verify, worktree and instruction presets](docs/screenshots/options.png)
 
+In [PlumTerm](https://github.com/Pluminate/plumterm) the chat is drawn with real widgets: a session list, messages,
+diffs you can unfold, agent and model menus and a text box. This needs a PlumTerm build newer than 1.1.2. Other
+terminals get the view above, and `/plumterm` opens the chat in PlumTerm when it is installed.
+
 Commands, keys and features are in [docs/USAGE.md](docs/USAGE.md).
 
 ## Install

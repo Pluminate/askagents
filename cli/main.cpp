@@ -14,6 +14,8 @@
 #include "AiModelRouter.h"
 #include "Clipboard.h"
 #include "Composer.h"
+#include "NativeChat.h"
+#include "PlumTerm.h"
 #include "Term.h"
 #include "ToolLine.h"
 
@@ -116,6 +118,7 @@ const QList<Term::Command> chatCommands = {
     {"skills", "[name]", "list or run Claude skills"},
     {"options", "[id on|off]", "turn review, verify and more on or off; add your own"},
     {"help", "", "commands and keys"},
+    {"plumterm", "", "open this chat in PlumTerm"},
     {"exit", "", "leave (also Ctrl-D)"},
 };
 
@@ -369,6 +372,7 @@ public:
             } else {
                 m_attached = m_req.images;
             }
+            if (m_req.chat && !m_req.prompt.isEmpty()) echo(m_req.prompt); // as if it had been typed
             if (!m_req.chat || !m_req.prompt.isEmpty()) submit(m_req.prompt);
             else askForPrompt();
         });
@@ -896,10 +900,27 @@ private:
     void echo(const QString &message) {
         // A command given during a run leaves the reply being written in one piece.
         if (m_state != State::Running) m_tally.block = Block::Prompt;
-        const QStringList lines = Term::sanitized(message).split(QLatin1Char('\n'));
+        QStringList lines = Term::sanitized(message).split(QLatin1Char('\n'));
+        // What the person wrote sits on its own background, as one block, so it stands out from the replies.
+        static constexpr const char *mine = "1;97;48;5;24", *quotedMine = "37;48;5;24";
+        if (Term::styled(STDERR_FILENO)) { // wrapped here: the terminal's own wrapping would leave holes in the block
+            const qsizetype room = qMax(10, Term::Composer::columns() - 4);
+            for (int i = 0; i < lines.size(); ++i) {
+                if (lines[i].size() <= room) continue;
+                qsizetype cut = lines[i].lastIndexOf(QLatin1Char(' '), room), skip = 1;
+                if (cut <= 0) cut = lines[i][room - 1].isHighSurrogate() ? room - 1 : room, skip = 0;
+                lines.insert(i + 1, lines[i].mid(cut + skip));
+                lines[i].truncate(cut);
+            }
+        }
+        qsizetype widest = 0;
+        for (const QString &line : lines) widest = qMax(widest, line.size());
+        widest = qMin<qsizetype>(widest, Term::Composer::columns() - 4);
         QString shown = QStringLiteral("\n");
         for (int i = 0; i < lines.size(); ++i) {
-            shown += Term::paint(i == 0 ? QStringLiteral("> ") : QStringLiteral("  "), "1;36") + Term::paintQuoted(lines[i], "1") + QLatin1Char('\n');
+            const QString pad(Term::styled(STDERR_FILENO) ? qMax<qsizetype>(0, widest - lines[i].size()) + 1 : 0, QLatin1Char(' '));
+            shown += Term::paint(i == 0 ? QStringLiteral("> ") : QStringLiteral("  "), mine)
+                + Term::paintQuoted(lines[i], mine, STDERR_FILENO, quotedMine) + Term::paint(pad, mine) + QLatin1Char('\n');
         }
         out(shown);
     }
@@ -909,7 +930,16 @@ private:
             leave(m_lastCode);
             return;
         }
-        if (name == QLatin1String("help")) {
+        if (name == QLatin1String("plumterm")) {
+            if (m_state != State::Idle || othersRunning()) {
+                err(QStringLiteral("Wait for the current run to finish before moving to PlumTerm."));
+            } else {
+                const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
+                const QString problem = PlumTerm::open(m_req.dir, s && !s->turns.isEmpty() ? m_sid : QString());
+                if (problem.isEmpty()) return leave(m_lastCode); // one writer for the session
+                err(problem);
+            }
+        } else if (name == QLatin1String("help")) {
             help();
         } else if (name == QLatin1String("new")) {
             newTab();
@@ -1004,6 +1034,7 @@ private:
         err(Term::paint(QStringLiteral("  Manages the AI CLIs installed on this computer, with your instructions"), "2"));
         err(Term::paint(QStringLiteral("  ") + setup(), "2"));
         err(Term::paint(QStringLiteral("  /help for commands · Esc stops a run · Ctrl-D leaves"), "2"));
+        if (const QString tip = PlumTerm::tip(); !tip.isEmpty()) err(Term::paint(QStringLiteral("  ") + tip, "35"));
     }
 
     void status() {
@@ -3550,8 +3581,9 @@ int main(int argc, char **argv) {
     const QCommandLineOption jsonOpt(QStringLiteral("json"), QStringLiteral("One JSON object per line on stdout."));
     const QCommandLineOption printOpt({QStringLiteral("p"), QStringLiteral("print")}, QStringLiteral("Run one prompt and exit."));
     const QCommandLineOption continueOpt({QStringLiteral("c"), QStringLiteral("continue")}, QStringLiteral("Use this project's latest session."));
+    const QCommandLineOption tuiOpt(QStringLiteral("tui"), QStringLiteral("Draw the chat in the terminal, also in PlumTerm."));
     const QCommandLineOption allOpt(QStringLiteral("all"), QStringLiteral("sessions: every project."));
-    parser.addOptions({dirOpt, sessionOpt, cliOpt, modelOpt, effortOpt, imageOpt, reviewOpt, verifyOpt, yesOpt, jsonOpt, printOpt, continueOpt, allOpt});
+    parser.addOptions({dirOpt, sessionOpt, cliOpt, modelOpt, effortOpt, imageOpt, reviewOpt, verifyOpt, yesOpt, jsonOpt, printOpt, continueOpt, tuiOpt, allOpt});
     parser.process(app);
 
     QStringList args = parser.positionalArguments();
@@ -3654,6 +3686,23 @@ int main(int argc, char **argv) {
     action.sa_flags = SA_RESTART; // a resize should interrupt nothing
     ::sigaction(SIGWINCH, &action, nullptr);
 #endif
+
+    // PlumTerm can draw the chat itself; anywhere else it is drawn here.
+    if (req.chat && !req.json && !parser.isSet(tuiOpt) && Term::isTty(STDIN_FILENO) && Term::isTty(STDERR_FILENO)) {
+        if (auto socket = NativeChat::connectToTerminal()) {
+            NativeChat::Options o{req.dir, req.sessionId, req.prompt, req.images, req.cli, req.model, req.effort, req.review, req.verify, req.yes};
+            NativeChat::Chat chat(o, std::move(socket));
+#ifndef _WIN32
+            QSocketNotifier signals_(signalPipe[0], QSocketNotifier::Read);
+            QObject::connect(&signals_, &QSocketNotifier::activated, &app, [&chat] {
+                char sig = 0;
+                if (::read(signalPipe[0], &sig, 1) == 1 && sig != SIGWINCH) chat.leave();
+            });
+#endif
+            if (chat.start()) return app.exec();
+            return Usage;
+        }
+    }
 
     return Terminal(app, req).run();
 }

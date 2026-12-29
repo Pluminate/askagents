@@ -1710,9 +1710,9 @@ void HarnessOrchestrator::preSummarizeIfNeeded(const QString &sessionId,
         .arg(prompt, largeBundle.left(64000));
 
     runCheapSummarization(baseDir, sumPrompt,
-        [this, hold = holdSession(sessionId), sessionId, largeNames, largeBytes, finishWithContext](const QString &summary, std::optional<CliAgent> usedCli) {
+        [this, hold = holdSession(sessionId), stops = m_stops.value(sessionId), sessionId, largeNames, largeBytes, finishWithContext](const QString &summary, std::optional<CliAgent> usedCli) {
             auto *sess = mutableSession(sessionId);
-            if (!sess) return;
+            if (!sess || m_stops.value(sessionId) != stops) return;
             if (!summary.isEmpty()) {
                 const QString byWho = usedCli.has_value() ? cliLabel(*usedCli) : QStringLiteral("Fast HTTP");
                 const int savedTokens = qMax(0, static_cast<int>((largeBytes - summary.size()) / 4));
@@ -1798,9 +1798,9 @@ void HarnessOrchestrator::scoutTargetFilesIfNeeded(const QString &sessionId,
     emit sessionUpdated(sessionId);
 
     runCheapSummarization(cwd, scoutPrompt,
-        [this, hold = holdSession(sessionId), sessionId, prompt, contextChars](const QString &brief, std::optional<CliAgent> usedCli) {
+        [this, hold = holdSession(sessionId), stops = m_stops.value(sessionId), sessionId, prompt, contextChars](const QString &brief, std::optional<CliAgent> usedCli) {
             auto *sess = mutableSession(sessionId);
-            if (!sess) return;
+            if (!sess || m_stops.value(sessionId) != stops) return;
             sess->state = SessionRunState::Idle;
             HARNESS_LOG(QStringLiteral("Scout finished (provider=%1, briefChars=%2)")
                             .arg(usedCli.has_value() ? cliLabel(*usedCli) : QStringLiteral("FastHTTP/None"))
@@ -1899,6 +1899,7 @@ void HarnessOrchestrator::confirmRoute(const QString &sessionId, const RouteProp
 void HarnessOrchestrator::cancelPendingRoute(const QString &sessionId) {
     auto *s = mutableSession(sessionId);
     if (!s) return;
+    ++m_stops[sessionId];
     stopPlan(sessionId);
     s->pendingProposal.reset();
     s->pendingPrompt.clear();
@@ -2748,9 +2749,11 @@ void HarnessOrchestrator::handleProcessFinished(const QString &sessionId,
 }
 
 void HarnessOrchestrator::stopSession(const QString &sessionId) {
+    ++m_stops[sessionId];
     const bool planned = stopPlan(sessionId);
     if (!m_activeRuns.contains(sessionId)) {
-        if (!planned) return;
+        // A scout, summary or check still under way counts too: its callback now does nothing, not even settle.
+        if (!planned && m_holds->value(sessionId) <= 0) return;
         notifyRunningCount();
         if (auto *s = mutableSession(sessionId)) {
             s->state = SessionRunState::Interrupted;
@@ -2900,9 +2903,9 @@ void HarnessOrchestrator::runVerifyNow(const QString &sessionId) {
     const WorkspaceDiffSummary diff = WorktreeManager::collectDiff(cwd);
     const QString objective = checkObjective(*s);
 
-    auto launchAiVerify = [this, hold = holdSession(sessionId), sessionId, diff, objective](const QString &buildCmd, int exitCode, const QString &buildOut) {
+    auto launchAiVerify = [this, hold = holdSession(sessionId), stops = m_stops.value(sessionId), sessionId, diff, objective](const QString &buildCmd, int exitCode, const QString &buildOut) {
         auto *sess = mutableSession(sessionId);
-        if (!sess || isSessionRunning(sessionId)) return;
+        if (!sess || m_stops.value(sessionId) != stops || isSessionRunning(sessionId)) return;
 
         const QList<CliAgent> installed = AiRunner::detectInstalledClis();
         if (installed.isEmpty()) {
@@ -3042,13 +3045,13 @@ void HarnessOrchestrator::runUiVerifyNow(const QString &sessionId) {
     auto *proc = new QProcess(this);
     proc->setWorkingDirectory(cwd);
     connect(proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-            [this, hold = holdSession(sessionId), sessionId, proc, objective, target](int, QProcess::ExitStatus) {
+            [this, hold = holdSession(sessionId), stops = m_stops.value(sessionId), sessionId, proc, objective, target](int, QProcess::ExitStatus) {
                 const QByteArray rawOut = proc->readAllStandardOutput();
                 const QString rawErr = QString::fromUtf8(proc->readAllStandardError()).trimmed();
                 proc->deleteLater();
 
                 auto *sess = mutableSession(sessionId);
-                if (!sess) return;
+                if (!sess || m_stops.value(sessionId) != stops) return;
 
                 const QJsonDocument doc = QJsonDocument::fromJson(rawOut);
                 const QJsonObject obj = doc.object();

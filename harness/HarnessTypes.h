@@ -64,7 +64,7 @@ struct BudgetProfile {
 };
 
 struct HarnessConfig {
-    OrchestratorMode orchestratorMode = OrchestratorMode::Suggest;
+    OrchestratorMode orchestratorMode = OrchestratorMode::Auto;
     int autoRunDelaySec = 3;
 
     // Review settings (cost-optimized reliable defaults)

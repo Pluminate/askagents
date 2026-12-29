@@ -1,9 +1,9 @@
 # CODEMAP — pluminate-ai
 
-_Grep this to locate code — do NOT read it whole (4 files, 58 symbols):_
+_Grep this to locate code — do NOT read it whole (6 files, 86 symbols):_
 _  `grep -n 'SymbolName' CODEMAP.md`  ·  `grep -nA20 '^### dir/path' CODEMAP.md`_
 _The '## Main flows' block below is short — read that directly for call paths._
-_Generated 2026-12-29T06:36:28+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
+_Generated 2026-12-29T16:37:55+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
 
 <!-- HAND-WRITTEN: edit freely — regeneration keeps this block -->
 ## Main flows (fill this in — a few lines, updated rarely)
@@ -11,6 +11,40 @@ _Generated 2026-12-29T06:36:28+04:00 by `gen_codemap.sh`. Regenerate: `gen_codem
 <!-- END HAND-WRITTEN -->
 
 <!-- AUTO-GENERATED BELOW — do not edit; run gen_codemap.sh -->
+
+### (root)
+
+**install-macos.sh**
+  - say()  (20)
+  - warn()  (21)
+  - die()  (22)
+  - have()  (23)
+  - has_tty()  (24)
+  - ask()  (27)
+  - check_tools()  (41)
+  - get_source()  (76)
+  - build_and_install()  (91)
+  - offer()  (115)
+  - offer_extras()  (121)
+  - add_to_path()  (129)
+  - main()  (146)
+
+**install-ubuntu.sh**
+  - say()  (22)
+  - warn()  (23)
+  - die()  (24)
+  - have()  (25)
+  - has_tty()  (26)
+  - ask()  (29)
+  - installed()  (43)
+  - apt_install()  (45)
+  - check_tools()  (53)
+  - get_source()  (64)
+  - build_and_install()  (79)
+  - offer()  (99)
+  - offer_extras()  (105)
+  - add_to_path()  (122)
+  - main()  (137)
 
 ### scripts
 
@@ -37,47 +71,47 @@ _Generated 2026-12-29T06:36:28+04:00 by `gen_codemap.sh`. Regenerate: `gen_codem
 
 **cli_test.sh**
   - say()  (13)
-  - fail()  (50)
-  - run()  (51)
-  - snapshot()  (52)
-  - wait_for_agent()  (53)
-  - chat()  (232)
+  - fail()  (51)
+  - run()  (52)
+  - snapshot()  (53)
+  - wait_for_agent()  (54)
+  - chat()  (233)
 
 **composer_test.py**
   - class Marked  (28)
   - class Screen  (32)
   - class Chat  (133)
-  - def fail()  (205)
-  - def child_of_chat()  (210)
-  - def copied_text()  (218)
-  - def press()  (237)
-  - def click()  (245)
-  - def mouse_on()  (255)
-  - def find()  (259)
-  - def click_word()  (271)
-  - def click_pane()  (275)
-  - def drag()  (284)
-  - def agents()  (295)
-  - def open_tabs()  (332)
-  - def tabs()  (340)
-  - def parallel()  (391)
-  - def pages()  (427)
-  - def extras()  (526)
-  - def options()  (636)
-  - def during()  (698)
-  - def folder()  (779)
-  - def basics()  (794)
-  - def quietly()  (908)
-  - def script()  (915)
-  - def copying()  (923)
-  - def commits()  (1108)
-  - def splits()  (1232)
-  - def scrolling()  (1300)
-  - def switching()  (1367)
-  - def beside()  (1463)
-  - def voice()  (1636)
-  - def skills()  (1847)
-  - def skill_menu()  (1878)
-  - def history()  (1926)
-  - def buttons()  (2004)
-  - def main()  (2087)
+  - def fail()  (206)
+  - def child_of_chat()  (211)
+  - def copied_text()  (219)
+  - def press()  (238)
+  - def click()  (246)
+  - def mouse_on()  (256)
+  - def find()  (260)
+  - def click_word()  (272)
+  - def click_pane()  (276)
+  - def drag()  (285)
+  - def agents()  (296)
+  - def open_tabs()  (333)
+  - def tabs()  (341)
+  - def parallel()  (392)
+  - def pages()  (428)
+  - def extras()  (527)
+  - def options()  (637)
+  - def during()  (699)
+  - def folder()  (780)
+  - def basics()  (795)
+  - def quietly()  (909)
+  - def script()  (916)
+  - def copying()  (924)
+  - def commits()  (1109)
+  - def splits()  (1233)
+  - def scrolling()  (1301)
+  - def switching()  (1368)
+  - def beside()  (1464)
+  - def voice()  (1637)
+  - def skills()  (1848)
+  - def skill_menu()  (1879)
+  - def history()  (1927)
+  - def buttons()  (2005)
+  - def main()  (2088)

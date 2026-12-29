@@ -318,7 +318,13 @@ HarnessConfig HarnessConfig::load(const QString &projectPath) {
         s.setValue("ai/harness/reviewVerifyDefaultsOptIn", true);
     }
 
-    cfg.orchestratorMode = orchestratorModeFromId(s.value("ai/harness/orchestratorMode", "suggest").toString());
+    // Asking before each run used to be the default, and saving any setting stored it.
+    // Move existing installations to running straight away, once.
+    if (!s.value("ai/harness/autoRunOptIn", false).toBool()) {
+        s.setValue("ai/harness/orchestratorMode", "auto");
+        s.setValue("ai/harness/autoRunOptIn", true);
+    }
+    cfg.orchestratorMode = orchestratorModeFromId(s.value("ai/harness/orchestratorMode", "auto").toString());
     cfg.autoRunDelaySec = qBound(0, s.value("ai/harness/autoRunDelaySec", 3).toInt(), 30);
 
     cfg.reviewEnabledByDefault = s.value("ai/harness/reviewEnabledByDefault", false).toBool();

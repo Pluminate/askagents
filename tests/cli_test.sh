@@ -41,6 +41,7 @@ unset PL_AI_MOCK
 cat > "$work/settings/Pluminate/Pluminate.ini" <<'EOF'
 [ai]
 harness\orchestratorMode=suggest
+harness\autoRunOptIn=true
 harness\minReviewComplexity=trivial
 EOF
 export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com

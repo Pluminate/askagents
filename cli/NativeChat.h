@@ -1,0 +1,661 @@
+#pragma once
+
+// The chat when the terminal can draw it itself. PlumTerm names a private socket and a token in the
+// environment of each pane; over it go newline-delimited JSON messages, and PlumTerm shows real lists,
+// buttons and a text box. This process stays the one in the pane and runs the engine as usual.
+//
+// To the terminal:  hello, state (the header and the lists), reset (a whole transcript), item, delta, ask
+// From it:          welcome, send, stop, answer, new, open, set, option, review, close
+
+#include "harness/HarnessOrchestrator.h"
+#include "harness/HarnessSessionStore.h"
+#include "harness/Images.h"
+#include "harness/InstructionComposer.h"
+#include "harness/SkillStore.h"
+#include "AiModelRouter.h"
+#include "Term.h"
+#include "ToolLine.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocalSocket>
+#include <QRegularExpression>
+#include <QSocketNotifier>
+#include <QTimer>
+
+#include <algorithm>
+#include <cstdio>
+#include <memory>
+#include <optional>
+
+namespace NativeChat {
+
+using namespace AiAgent;
+
+constexpr int kProtocol = 1;
+
+struct Options {
+    QString dir;
+    QString sessionId;
+    QString prompt; // the first message, if any
+    QStringList images; // to go with it
+    std::optional<CliAgent> cli;
+    QString model;
+    std::optional<ReasoningEffort> effort;
+    bool review = false;
+    bool verify = false;
+    bool yes = false;
+};
+
+// Connects and greets. Null when no terminal is offering to draw the chat, which is the usual case.
+inline std::unique_ptr<QLocalSocket> connectToTerminal() {
+    const QString server = qEnvironmentVariable("PLUMTERM_CHAT"), token = qEnvironmentVariable("PLUMTERM_PANE");
+    // A multiplexer keeps the variables but draws somewhere else than the pane they name.
+    if (server.isEmpty() || token.isEmpty() || !qEnvironmentVariableIsEmpty("TMUX") || !qEnvironmentVariableIsEmpty("STY")) return nullptr;
+    auto socket = std::make_unique<QLocalSocket>();
+    socket->connectToServer(server);
+    if (!socket->waitForConnected(500)) return nullptr;
+    socket->write(QJsonDocument(QJsonObject{{"type", "hello"}, {"v", kProtocol}, {"token", token}}).toJson(QJsonDocument::Compact) + '\n');
+    while (!socket->canReadLine()) {
+        if (!socket->waitForReadyRead(1000)) return nullptr;
+    }
+    const QJsonObject reply = QJsonDocument::fromJson(socket->readLine()).object();
+    if (reply.value("type").toString() != QLatin1String("welcome") || reply.value("v").toInt() != kProtocol) return nullptr;
+    return socket;
+}
+
+class Chat : public QObject {
+public:
+    Chat(const Options &options, std::unique_ptr<QLocalSocket> socket)
+        : m_options(options), m_socket(std::move(socket)), m_cli(options.cli), m_model(options.model), m_effort(options.effort) {
+        for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) m_existing.insert(s.id);
+        openEngine();
+        // Updates come in bursts.
+        m_stateTimer.setSingleShot(true);
+        m_stateTimer.setInterval(100);
+        connect(&m_stateTimer, &QTimer::timeout, this, [this] { sendState(); });
+        connect(m_socket.get(), &QLocalSocket::readyRead, this, [this] { read(); });
+        connect(m_socket.get(), &QLocalSocket::disconnected, this, [this] { leave(); });
+    }
+
+    // False when the session asked for cannot be shown.
+    bool start() {
+        if (!m_options.sessionId.isEmpty()) {
+            if (const QString problem = open(m_options.sessionId); !problem.isEmpty()) {
+                std::fputs(problem.toUtf8() + "\n", stderr); // the view goes with us, so say it here
+                return false;
+            }
+            // What was given on the command line goes on top of what the session had.
+            if (m_options.cli) {
+                if (m_cli != m_options.cli) m_model.clear(); // model ids belong to one agent
+                m_cli = m_options.cli;
+            }
+            if (!m_options.model.isEmpty()) m_model = m_options.model;
+            if (m_options.effort) m_effort = m_options.effort;
+            applyLaunchChoices(m_sid);
+            listModels();
+        }
+        sendState();
+        sendTranscript();
+        if (!m_options.prompt.trimmed().isEmpty() || !m_options.images.isEmpty()) typed(m_options.prompt.trimmed(), m_options.images);
+        QTimer::singleShot(0, this, [this] { read(); }); // anything that came with the welcome
+        return true;
+    }
+
+    // Agents run in their own process groups, so they are stopped by hand.
+    void leave() {
+        if (std::exchange(m_leaving, true)) return;
+        m_orch->stopAllSessions();
+        m_socket->flush();
+        QCoreApplication::exit(0);
+    }
+
+private:
+    void send(const QJsonObject &message) {
+        if (m_socket->state() == QLocalSocket::ConnectedState) m_socket->write(QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n');
+    }
+
+    // An answer from here rather than from the agent: it must not break the reply being written.
+    void item(const QString &kind, const QString &title, const QString &body = {}) {
+        aside({{"kind", kind}, {"title", title}, {"body", body}});
+    }
+    void aside(QJsonObject object) {
+        object.insert("aside", true);
+        send({{"type", "item"}, {"item", object}});
+    }
+    void note(const QString &text) { item("note", text); }
+
+    void read() {
+        while (!m_leaving && m_socket->canReadLine()) {
+            const QJsonObject message = QJsonDocument::fromJson(m_socket->readLine()).object();
+            received(message);
+        }
+    }
+
+    void received(const QJsonObject &m) {
+        const QString type = m.value("type").toString();
+        if (type == "send") {
+            QStringList images;
+            for (const QJsonValue &v : m.value("images").toArray()) {
+                if (isImageFile(v.toString()) && QFileInfo(v.toString()).isFile()) images << v.toString();
+            }
+            typed(m.value("text").toString().trimmed(), images);
+        } else if (type == "stop") {
+            stop();
+        } else if (type == "answer") {
+            answer(m.value("yes").toBool());
+        } else if (type == "new") {
+            newSession();
+        } else if (type == "open") {
+            show(m.value("id").toString());
+        } else if (type == "set") {
+            set(m.value("key").toString(), m.value("value").toString());
+        } else if (type == "option") {
+            setOption(m.value("id").toString(), m.value("on").toBool());
+        } else if (type == "review") {
+            review({});
+        } else if (type == "close") {
+            leave();
+        }
+    }
+
+    bool busy() const { return !m_sid.isEmpty() && m_orch->isSessionBusy(m_sid); }
+
+    // --- What was typed ---
+
+    void typed(const QString &text, const QStringList &images) {
+        if (text.isEmpty() && images.isEmpty()) return;
+        static const QRegularExpression command(QStringLiteral("^/([a-zA-Z0-9][a-zA-Z0-9_:-]*)(?:\\s+(.*))?$"),
+                                                QRegularExpression::DotMatchesEverythingOption);
+        if (const auto match = command.match(text); match.hasMatch()) {
+            const QString name = match.captured(1), arg = match.captured(2).trimmed();
+            if (runCommand(name, arg)) return;
+            const auto skill = SkillStore(m_options.dir).find(name);
+            if (!skill || !skill->userInvocable) return note(QStringLiteral("Unknown command /%1. /help lists them.").arg(name));
+            return submit(SkillStore::expand(*skill, arg), images, text);
+        }
+        submit(text, images, {});
+    }
+
+    void submit(const QString &text, const QStringList &images, const QString &shownAs) {
+        if (busy()) {
+            m_queue[m_sid] << Queued{text, images, shownAs};
+            return note(QStringLiteral("Queued: %1").arg(shownAs.isEmpty() ? text : shownAs));
+        }
+        const QList<CliAgent> installed = AiRunner::detectInstalledClis();
+        const bool anyOn = std::any_of(installed.begin(), installed.end(),
+                                       [this](CliAgent cli) { return m_orch->config().isProviderEnabled(cli); });
+        if (!installed.isEmpty() && !anyOn) return note("Every agent is off. Use /agents <name> on.");
+        if (m_sid.isEmpty()) create();
+        run(m_sid, Queued{text, images, shownAs});
+    }
+
+    struct Queued {
+        QString text;
+        QStringList images;
+        QString shownAs;
+    };
+
+    void run(const QString &id, const Queued &q) {
+        QString prompt = q.text, shown = q.shownAs;
+        for (qsizetype i = q.images.size(); i-- > 0;) {
+            const QString tag = QStringLiteral("[Image: %1] ").arg(QFileInfo(q.images[i]).fileName());
+            prompt.prepend(tag);
+            if (!shown.isEmpty()) shown.prepend(tag);
+        }
+        m_streamed.remove(id);
+        m_partial.remove(id);
+        if (!m_orch->submitPrompt(id, prompt, 0, q.images, {}, shown)) note("The prompt was not sent.");
+        sendState();
+    }
+
+    void stop() {
+        if (m_sid.isEmpty()) return;
+        // What was waiting goes back into the box rather than being lost.
+        QStringList waiting;
+        for (const Queued &q : m_queue.take(m_sid)) waiting << (q.shownAs.isEmpty() ? q.text : q.shownAs);
+        m_asking.remove(m_sid);
+        m_partial.remove(m_sid);
+        if (m_orch->isSessionRunning(m_sid)) {
+            m_orch->stopSession(m_sid);
+        } else {
+            // Cancelling a route would overwrite the interrupted state of a stopped run with idle.
+            m_orch->cancelPendingRoute(m_sid);
+            // A scout or summary still runs, though it starts nothing now. Replacing the engine ends it
+            // too, unless another session needs this one.
+            const QStringList tabs = m_orch->openTabIds();
+            if (std::none_of(tabs.begin(), tabs.end(), [this](const QString &id) { return id != m_sid && m_orch->isSessionBusy(id); })) {
+                m_orch.reset();
+                openEngine();
+                m_orch->openSession(m_sid);
+            }
+        }
+        note("Stopped.");
+        if (!waiting.isEmpty()) send({{"type", "draft"}, {"text", waiting.join('\n')}});
+        sendState();
+    }
+
+    void answer(bool yes) {
+        const auto proposal = m_asking.take(m_sid);
+        if (m_sid.isEmpty() || !proposal) return;
+        if (yes) {
+            m_orch->confirmRoute(m_sid, *proposal);
+        } else {
+            m_orch->cancelPendingRoute(m_sid);
+            note("Not run.");
+        }
+        sendState();
+    }
+
+    // --- Sessions ---
+
+    void create() {
+        QString id;
+        // Opening a project with no tabs creates a blank one; use it rather than add another.
+        for (const QString &tab : m_orch->openTabIds()) {
+            const HarnessSession *s = m_orch->session(tab);
+            if (s && !m_existing.contains(tab) && s->turns.isEmpty() && s->timeline.isEmpty()) id = tab;
+        }
+        if (id.isEmpty()) id = m_orch->createSession();
+        m_sid = id;
+        applyLaunchChoices(id);
+        for (auto it = m_pending.cbegin(); it != m_pending.cend(); ++it) applyOption(id, it.key(), it.value());
+        m_pending.clear();
+    }
+
+    void applyLaunchChoices(const QString &id) {
+        if (m_cli || !m_model.isEmpty() || m_effort) m_orch->setSessionManualOverride(id, m_cli, m_model, m_effort);
+        if (m_options.review) m_orch->setSessionReviewEnabled(id, true);
+        if (m_options.verify) m_orch->setSessionVerifyEnabled(id, true);
+    }
+
+    void newSession() {
+        m_sid.clear();
+        sendState();
+        sendTranscript();
+    }
+
+    void show(const QString &id) {
+        if (const QString problem = open(id); !problem.isEmpty()) return note(problem);
+        sendState();
+        sendTranscript();
+    }
+
+    // Empty, or why the session cannot be shown.
+    QString open(const QString &id) {
+        const HarnessSessionStore store;
+        const auto stored = store.loadSession(id);
+        if (!stored || QFileInfo(stored->projectPath).canonicalFilePath() != m_options.dir) {
+            return QStringLiteral("No session '%1' in this project.").arg(id);
+        }
+        if (!m_orch->session(id) && store.isSessionLocked(id)) {
+            return QStringLiteral("Session '%1' is running in another process.").arg(id);
+        }
+        m_orch->openSession(id);
+        const HarnessSession *s = m_orch->session(id);
+        if (!s) return QStringLiteral("Session '%1' could not be opened.").arg(id);
+        m_sid = id;
+        m_cli = s->manualProvider;
+        m_model = s->manualModel;
+        m_effort = s->manualEffort;
+        listModels();
+        return {};
+    }
+
+    // --- Agent, model, effort, options ---
+
+    void set(const QString &key, const QString &value) {
+        const bool automatic = value.isEmpty() || value == "auto";
+        if (key == "cli") {
+            const std::optional<CliAgent> cli = automatic ? std::nullopt : std::optional(cliFromId(value));
+            if (cli && cliId(*cli) != value) return note(QStringLiteral("Unknown agent '%1'.").arg(value));
+            if (cli != m_cli) m_model.clear(); // model ids belong to one agent
+            m_cli = cli;
+            listModels();
+        } else if (key == "model") {
+            m_model = automatic ? QString() : value;
+        } else if (key == "effort") {
+            const ReasoningEffort effort = reasoningEffortFromString(value);
+            if (!automatic && reasoningEffortString(effort) != value) return note(QStringLiteral("Unknown effort '%1'.").arg(value));
+            m_effort = automatic ? std::nullopt : std::optional(effort);
+        } else {
+            return;
+        }
+        if (!m_sid.isEmpty()) m_orch->setSessionManualOverride(m_sid, m_cli, m_model, m_effort);
+        sendState();
+    }
+
+    void listModels() {
+        m_models.clear();
+        if (!m_cli) return;
+        const CliAgent cli = *m_cli;
+        AiRunner::listModelsForCli(cli, this, [this, cli](const QStringList &models) {
+            if (m_cli != cli) return;
+            m_models = models;
+            sendState();
+        });
+    }
+
+    QList<std::pair<QString, QString>> allOptions() const {
+        QList<std::pair<QString, QString>> all;
+        for (const InstructionPreset &p : InstructionComposer::allPresets(m_orch->config())) all << std::pair{p.id, p.label};
+        all << std::pair{QStringLiteral("autocompact"), QStringLiteral("Auto-compact the context")};
+        return all;
+    }
+
+    bool optionOn(const QString &id) const {
+        if (const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid)) {
+            if (id == "autocompact") return s->autoCompactEnabled;
+            if (id == "review") return s->reviewEnabled;
+            if (id == "verify") return s->verifyEnabled;
+            if (id == "verify_ui") return s->verifyUiEnabled;
+            if (id == "worktree") return s->worktreeEnabled;
+            return s->activePresetIds.contains(id);
+        }
+        if (m_pending.contains(id)) return m_pending.value(id); // what the next session will start with
+        const HarnessConfig cfg = m_orch->config();
+        const bool listed = cfg.enabledPresetIds.contains(id);
+        if (id == "autocompact") return cfg.autoCompactEnabled;
+        if (id == "review") return listed || cfg.reviewEnabledByDefault || m_options.review;
+        if (id == "verify") return listed || cfg.verifyEnabledByDefault || m_options.verify;
+        if (id == "verify_ui") return listed || cfg.verifyUiEnabledByDefault;
+        return listed;
+    }
+
+    void applyOption(const QString &sid, const QString &id, bool on) {
+        if (id == "autocompact") m_orch->setSessionAutoCompactEnabled(sid, on);
+        else m_orch->setSessionPresetActive(sid, id, on);
+    }
+
+    void setOption(const QString &id, bool on) {
+        if (m_sid.isEmpty()) m_pending.insert(id, on);
+        else applyOption(m_sid, id, on);
+        sendState();
+    }
+
+    void review(const QString &focus) {
+        if (busy()) return note("Wait for the current run to finish before reviewing.");
+        if (m_sid.isEmpty()) return note("There is nothing to review yet.");
+        m_streamed.remove(m_sid);
+        m_orch->runReviewNow(m_sid, focus);
+        sendState();
+    }
+
+    // --- Commands ---
+
+    bool runCommand(const QString &name, const QString &arg) {
+        const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
+        if (name == "exit" || name == "quit") {
+            leave();
+        } else if (name == "help") {
+            item("card", "Commands",
+                 "/new, /clear — start a new session\n/close — close this session\n/resume — pick a session in the list\n"
+                 "/cli, /model, /effort <value> — or use the menus above\n/options — switch instructions on and off\n"
+                 "/review [focus] — have the changes reviewed\n/diff — show the last changes\n/status, /usage\n"
+                 "/skills — list skills; /<skill> [arguments] runs one\n/budget <off|level>, /agents <name> on|off, /steps on|off\n"
+                 "/exit — back to the terminal\n\nFor /memory, /voice, /media and /thinking, run: pluminate-ai --tui");
+        } else if (name == "plumterm") {
+            note("This chat is already in PlumTerm.");
+        } else if (name == "new" || name == "clear") {
+            newSession();
+        } else if (name == "close") {
+            if (!s) note("There is no session to close yet.");
+            else {
+                m_queue.remove(m_sid);
+                m_orch->closeSessionTab(m_sid);
+                newSession();
+            }
+        } else if (name == "resume" || name == "sessions") {
+            if (!arg.isEmpty()) {
+                show(arg);
+            } else {
+                send({{"type", "pick"}, {"what", "sessions"}});
+            }
+        } else if (name == "cli" || name == "model" || name == "effort") {
+            if (arg.isEmpty()) send({{"type", "pick"}, {"what", name}});
+            else set(name, arg);
+        } else if (name == "options") {
+            send({{"type", "pick"}, {"what", "options"}});
+        } else if (name == "review") {
+            review(arg);
+        } else if (name == "diff") {
+            showLastChanges(s);
+        } else if (name == "status" || name == "usage") {
+            QStringList lines{QStringLiteral("project  %1").arg(m_options.dir)};
+            if (s) {
+                lines << QStringLiteral("session  %1 · %2").arg(s->id, s->title)
+                      << QStringLiteral("tokens   %1 in, %2 out · $%3")
+                             .arg(s->totalInputTokens).arg(s->totalOutputTokens).arg(s->totalCostUsd, 0, 'f', 2);
+            } else {
+                lines << "session  starts with your next prompt";
+            }
+            item("card", "Status", lines.join('\n'));
+        } else if (name == "skills") {
+            if (!arg.isEmpty()) {
+                typed(QLatin1Char('/') + arg, {});
+            } else {
+                QStringList lines;
+                for (const ClaudeSkill &skill : SkillStore(m_options.dir).list()) {
+                    if (skill.userInvocable) lines << QStringLiteral("/%1 — %2").arg(skill.name, skill.description.simplified().left(90));
+                }
+                item("card", "Skills", lines.isEmpty() ? QStringLiteral("No skills found.") : lines.join('\n'));
+            }
+        } else if (name == "budget") {
+            const QStringList levels = HarnessConfig::budgetLevels();
+            if (arg != "off" && !levels.contains(arg)) {
+                note(QStringLiteral("Use /budget off or one of: %1").arg(levels.join(", ")));
+            } else {
+                HarnessConfig::saveBudget(arg == "off" ? QString() : arg);
+                m_orch->reloadConfig();
+                note(QStringLiteral("Budget: %1").arg(arg));
+            }
+        } else if (name == "agents") {
+            const QStringList words = arg.split(' ', Qt::SkipEmptyParts);
+            if (words.size() == 2 && cliId(cliFromId(words[0])) == words[0] && (words[1] == "on" || words[1] == "off")) {
+                m_orch->setProviderEnabled(cliFromId(words[0]), words[1] == "on");
+                note(QStringLiteral("%1 is %2.").arg(cliLabel(cliFromId(words[0])), words[1]));
+                sendState();
+            } else {
+                QStringList lines;
+                for (const CliAgent cli : AiRunner::detectInstalledClis()) {
+                    lines << QStringLiteral("%1 — %2").arg(cliId(cli), m_orch->config().isProviderEnabled(cli) ? "on" : "off");
+                }
+                item("card", "Agents", lines.join('\n'));
+            }
+        } else if (name == "steps") {
+            if (arg != "on" && arg != "off") note("Use /steps on or /steps off.");
+            else {
+                m_orch->setPlanSteps(arg == "on");
+                note(QStringLiteral("Steps are %1.").arg(arg));
+            }
+        } else if (name == "memory" || name == "voice" || name == "media" || name == "thinking" || name == "image") {
+            note(name == "image" ? QStringLiteral("Use the attach button, or drop an image on the box.")
+                                 : QStringLiteral("/%1 is not in this view yet. Run: pluminate-ai --tui").arg(name));
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    // --- Sending what there is to show ---
+
+    static QJsonObject changesItem(const TimelineEvent &ev) {
+        QJsonArray files;
+        for (const QJsonValue &v : ev.meta.value("files").toArray()) {
+            const QJsonObject file = v.toObject();
+            files << QJsonObject{{"path", file.value("path")}, {"ins", file.value("ins")}, {"del", file.value("del")},
+                                 {"diff", file.value("diff").toString().left(60000)}};
+        }
+        return {{"kind", "changes"}, {"title", ev.title}, {"files", files}};
+    }
+
+    // Empty for what is not shown.
+    QJsonObject shown(const TimelineEvent &ev) const {
+        const auto make = [](const char *kind, const QString &title, const QString &body = {}) {
+            return QJsonObject{{"kind", kind}, {"title", title}, {"body", body}};
+        };
+        switch (ev.kind) {
+        case TimelineEventKind::UserMessage: return make("user", {}, ev.body);
+        case TimelineEventKind::AssistantText: return make("assistant", ev.meta.value("whole").toBool() ? ev.title : QString(), ev.body);
+        case TimelineEventKind::Reasoning: return {};
+        case TimelineEventKind::ToolCall:
+            if (ev.meta.value("quiet").toBool()) return {};
+            return make("tool", Term::toolLine(ev, m_options.dir, 200, false));
+        case TimelineEventKind::ChangesDiff: return changesItem(ev);
+        case TimelineEventKind::RouteProposed:
+            return make("route", QStringLiteral("%1%2").arg(ev.provider ? cliLabel(*ev.provider) : QStringLiteral("auto"),
+                                                            ev.model.isEmpty() ? QString() : QStringLiteral(" · ") + ev.model));
+        case TimelineEventKind::Error: return make("error", ev.title, ev.body);
+        case TimelineEventKind::SystemNotice:
+        case TimelineEventKind::CompactionMarker:
+            return make("note", ev.title, ev.collapsed ? QString() : ev.body);
+        default: return make("card", ev.title, ev.body);
+        }
+    }
+
+    void showLastChanges(const HarnessSession *s) {
+        if (s) {
+            for (auto it = s->timeline.crbegin(); it != s->timeline.crend(); ++it) {
+                if (it->kind == TimelineEventKind::ChangesDiff) return aside(changesItem(*it));
+            }
+        }
+        note("No changes in this session yet.");
+    }
+
+    void sendTranscript() {
+        QJsonArray items;
+        if (const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid)) {
+            const qsizetype from = qMax<qsizetype>(0, s->timeline.size() - 300);
+            for (qsizetype i = from; i < s->timeline.size(); ++i) {
+                if (const QJsonObject o = shown(s->timeline[i]); !o.isEmpty()) items << o;
+            }
+        }
+        send({{"type", "reset"}, {"items", items}});
+        // A reply still being written is not in the transcript yet.
+        if (const QString partial = m_partial.value(m_sid); !partial.isEmpty()) send({{"type", "delta"}, {"text", partial}});
+        if (m_asking.contains(m_sid)) ask(*m_asking.value(m_sid));
+    }
+
+    void ask(const RouteProposal &p) {
+        send({{"type", "ask"}, {"question", QStringLiteral("Run with %1%2?")
+                                                .arg(cliLabel(p.provider), p.model.isEmpty() ? QString() : QStringLiteral(" · ") + p.model)}});
+    }
+
+    void sendState() {
+        const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
+        const HarnessConfig cfg = m_orch->config();
+
+        const HarnessSessionStore store;
+        QList<SessionSummary> mine;
+        for (const SessionSummary &summary : store.listAllSessions()) {
+            if (summary.turnCount > 0 && summary.deletedAtMs == 0
+                && QFileInfo(summary.projectPath).canonicalFilePath() == m_options.dir) mine << summary;
+        }
+        std::sort(mine.begin(), mine.end(), [](const SessionSummary &a, const SessionSummary &b) { return a.updatedMs > b.updatedMs; });
+        QJsonArray sessions;
+        for (const SessionSummary &summary : std::as_const(mine)) {
+            sessions << QJsonObject{{"id", summary.id}, {"title", summary.title}, {"updated", summary.updatedMs},
+                                    {"running", m_orch->isSessionBusy(summary.id)}};
+        }
+
+        QJsonArray agents;
+        for (const CliAgent cli : AiRunner::detectInstalledClis()) {
+            agents << QJsonObject{{"id", cliId(cli)}, {"label", cliLabel(cli)}, {"on", cfg.isProviderEnabled(cli)}};
+        }
+        QJsonArray options;
+        for (const auto &[id, label] : allOptions()) options << QJsonObject{{"id", id}, {"label", label}, {"on", optionOn(id)}};
+        QJsonArray commands;
+        for (const char *name : {"new", "close", "resume", "cli", "model", "effort", "options", "review", "diff", "status",
+                                 "skills", "budget", "agents", "steps", "help", "exit"}) {
+            commands << QString::fromLatin1(name);
+        }
+        for (const ClaudeSkill &skill : SkillStore(m_options.dir).list()) {
+            if (skill.userInvocable) commands << skill.name;
+        }
+
+        send({{"type", "state"},
+              {"project", m_options.dir},
+              {"session", m_sid},
+              {"title", s ? s->title : QStringLiteral("New session")},
+              {"running", busy()},
+              {"cli", m_cli ? cliId(*m_cli) : QString()},
+              {"model", m_model},
+              {"effort", m_effort ? reasoningEffortString(*m_effort) : QString()},
+              {"models", QJsonArray::fromStringList(m_models)},
+              {"agents", agents},
+              {"sessions", sessions},
+              {"options", options},
+              {"commands", commands}});
+    }
+
+    void connectOrchestrator() {
+        HarnessOrchestrator *orch = m_orch.get();
+        connect(orch, &HarnessOrchestrator::liveTextDelta, this, [this](const QString &id, const QString &delta) {
+            const HarnessSession *s = m_orch->session(id);
+            // Reviewers and verifiers answer with a report; its card is shown instead.
+            if (!s || (s->state != SessionRunState::Running && s->state != SessionRunState::Fixing)) return;
+            m_streamed.insert(id);
+            m_partial[id] += delta;
+            if (id != m_sid) return;
+            send({{"type", "delta"}, {"text", delta}});
+        });
+        connect(orch, &HarnessOrchestrator::timelineEventAdded, this, [this](const QString &id, const TimelineEvent &ev) {
+            if (ev.kind == TimelineEventKind::AssistantText) m_partial.remove(id); // the transcript has it now
+            if (id != m_sid) return; // read back from the session when it is opened again
+            // Already streamed, unless other steps were at work too.
+            if (ev.kind == TimelineEventKind::AssistantText && m_streamed.contains(id) && !ev.meta.value("whole").toBool()) return;
+            if (const QJsonObject o = shown(ev); !o.isEmpty()) send({{"type", "item"}, {"item", o}});
+        });
+        connect(orch, &HarnessOrchestrator::routeProposed, this, [this](const QString &id, const RouteProposal &proposal) {
+            // Answered from the event loop, after the orchestrator has finished proposing.
+            QTimer::singleShot(0, this, [this, id, proposal] {
+                if (m_options.yes) return m_orch->confirmRoute(id, proposal);
+                m_asking.insert(id, proposal);
+                if (id == m_sid) ask(proposal);
+            });
+        });
+        connect(orch, &HarnessOrchestrator::sessionUpdated, this, [this](const QString &id) {
+            if (id == m_sid) m_stateTimer.start();
+        });
+        connect(orch, &HarnessOrchestrator::sessionSettled, this, [this](const QString &id) {
+            if (m_leaving) return;
+            if (!m_queue.value(id).isEmpty()) {
+                QTimer::singleShot(0, this, [this, id] {
+                    if (m_orch->isSessionBusy(id) || m_queue.value(id).isEmpty()) return;
+                    run(id, m_queue[id].takeFirst());
+                });
+            }
+            m_stateTimer.start();
+        });
+    }
+
+    void openEngine() {
+        m_orch = std::make_unique<HarnessOrchestrator>();
+        connectOrchestrator();
+        m_orch->setPlanningSupported(true);
+        m_orch->setProjectPath(m_options.dir);
+    }
+
+    Options m_options;
+    std::unique_ptr<QLocalSocket> m_socket;
+    std::unique_ptr<HarnessOrchestrator> m_orch;
+    QString m_sid; // empty until the first prompt, so leaving at once leaves nothing behind
+    std::optional<CliAgent> m_cli;
+    QString m_model;
+    std::optional<ReasoningEffort> m_effort;
+    QStringList m_models;
+    QSet<QString> m_existing;
+    QSet<QString> m_streamed;
+    QMap<QString, QString> m_partial; // the reply being written, per session
+    QMap<QString, QList<Queued>> m_queue;
+    QMap<QString, std::optional<RouteProposal>> m_asking;
+    QMap<QString, bool> m_pending;
+    QTimer m_stateTimer;
+    bool m_leaving = false;
+};
+
+} // namespace NativeChat

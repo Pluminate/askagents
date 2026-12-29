@@ -97,13 +97,13 @@ inline QList<bool> quoted(const QList<char32_t> &text) {
 }
 
 // A message of the user's in one SGR code, its quoted parts in gray.
-inline QString paintQuoted(const QString &line, const char *code, int fd = STDERR_FILENO) {
+inline QString paintQuoted(const QString &line, const char *code, int fd = STDERR_FILENO, const char *inQuotes = quotedCode) {
     static const QRegularExpression span(QStringLiteral("`[^`\n]+`"));
     QString result;
     qsizetype at = 0;
     for (auto it = span.globalMatch(line); it.hasNext();) {
         const auto m = it.next();
-        result += paint(line.mid(at, m.capturedStart() - at), code, fd) + paint(m.captured(), quotedCode, fd);
+        result += paint(line.mid(at, m.capturedStart() - at), code, fd) + paint(m.captured(), inQuotes, fd);
         at = m.capturedEnd();
     }
     return result + paint(line.mid(at), code, fd);

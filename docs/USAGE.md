@@ -114,8 +114,23 @@ goes back to routing by task difficulty. Change a level with `/budget saver orde
 `-C` picks the project; `--cli`, `--model`, `--effort`, `--review` and `--verify` apply to the sessions used.
 
 `--json` prints one JSON object per line. Exit codes: 0 done, 1 failed, 2 usage, 3 session busy,
-4 review findings or incomplete verification, 130 stopped. Without a terminal, pass `--yes` if Pluminate AI is set to
-ask before running a route. It is not yet bundled, signed or licence-gated in releases.
+4 review findings or incomplete verification, 130 stopped. Prompts run straight away. If you set Pluminate AI to
+ask before running a route (`ai/harness/orchestratorMode` = `suggest` in its settings), pass `--yes` when there is no
+terminal. It is not yet bundled, signed or licence-gated in releases.
+
+## In PlumTerm
+
+Run `pluminate-ai` in a PlumTerm pane and the chat opens as a native view over it; **Back to terminal** (or `/exit`)
+returns to the shell. Enter sends, Shift-Enter adds a line, Esc stops a run, `/` lists commands, and images can be
+dropped or pasted onto the box. `--tui` keeps the drawn view. So do tmux, screen and ssh, and a PlumTerm too old to
+offer the native one.
+
+Not in the native view yet: `/memory`, `/voice`, `/media` and `/thinking` (use `--tui`), the git buttons and other
+projects' panes of the drawn view. In other terminals, `/plumterm` opens the chat in an installed PlumTerm;
+`PL_AI_PLUMTERM_TIP=off` hides the line that says so.
+
+The view talks to `pluminate-ai` over a local socket that only your user can open, whose name and token PlumTerm gives
+each pane's shell (`cli/NativeChat.h` lists the messages).
 
 ## Memory
 

@@ -50,6 +50,11 @@ private slots:
         // Keep orchestrator tests out of the user's real ~/Library session store.
         QVERIFY(m_sessionDir.isValid());
         QVERIFY(m_worktreesDir.isValid());
+        // Its own settings, and these tests answer the question the app can ask before a run.
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, m_sessionDir.filePath(QStringLiteral("settings")));
+        QSettings().setValue(QStringLiteral("ai/harness/orchestratorMode"), QStringLiteral("suggest"));
+        QSettings().setValue(QStringLiteral("ai/harness/autoRunOptIn"), true);
         qputenv("PL_AI_SESSION_DIR", m_sessionDir.path().toUtf8());
         qputenv("PL_AI_MEMORY_DIR", m_sessionDir.filePath("memory").toUtf8()); // not the user's own
         qputenv("PL_WORKTREES_DIR", m_worktreesDir.path().toUtf8());
@@ -198,6 +203,24 @@ private slots:
         QVERIFY(!TaskPlan::asksToCommit("clean up, without commit or push"));
     }
 
+    void testAskingBeforeARunIsTurnedOffOnce() {
+        const QString modeKey = QStringLiteral("ai/harness/orchestratorMode"), optInKey = QStringLiteral("ai/harness/autoRunOptIn");
+        const QVariant mode = QSettings().value(modeKey), optIn = QSettings().value(optInKey);
+        const auto restoreSettings = qScopeGuard([&] {
+            const auto put = [](const QString &key, const QVariant &old) {
+                if (old.isValid()) QSettings().setValue(key, old);
+                else QSettings().remove(key);
+            };
+            put(modeKey, mode);
+            put(optInKey, optIn);
+        });
+        QSettings().setValue(modeKey, QStringLiteral("suggest")); // as saved by an earlier version
+        QSettings().remove(optInKey);
+        QCOMPARE(HarnessConfig::load(QString()).orchestratorMode, OrchestratorMode::Auto);
+        QSettings().setValue(modeKey, QStringLiteral("suggest")); // chosen afterwards
+        QCOMPARE(HarnessConfig::load(QString()).orchestratorMode, OrchestratorMode::Suggest);
+    }
+
     void testCommitAndPushKeepTheirStepWithStepsOff() {
         QTemporaryDir bin, proj;
         QVERIFY(bin.isValid() && proj.isValid());
@@ -210,7 +233,8 @@ private slots:
         QVERIFY(AiRunner::detectInstalledClis(true).contains(CliAgent::Agy));
 
         const QString stepsKey = QStringLiteral("ai/harness/planSteps"), modeKey = QStringLiteral("ai/harness/orchestratorMode");
-        const QVariant steps = QSettings().value(stepsKey), mode = QSettings().value(modeKey);
+        const QString optInKey = QStringLiteral("ai/harness/autoRunOptIn");
+        const QVariant steps = QSettings().value(stepsKey), mode = QSettings().value(modeKey), optIn = QSettings().value(optInKey);
         const auto restoreSettings = qScopeGuard([&] {
             const auto put = [](const QString &key, const QVariant &old) {
                 if (old.isValid()) QSettings().setValue(key, old);
@@ -218,8 +242,10 @@ private slots:
             };
             put(stepsKey, steps);
             put(modeKey, mode);
+            put(optInKey, optIn);
         });
         QSettings().setValue(modeKey, QStringLiteral("suggest")); // nothing runs without an answer
+        QSettings().setValue(optInKey, true);
 
         HarnessOrchestrator orch;
         orch.setPlanningSupported(true);
@@ -1325,6 +1351,41 @@ private slots:
     // Drives the real orchestrator against a fake `agy` executable that records the prompt/args it
     // receives and reports large usage. Verifies (1) @file#Symbol sends only the excerpt and
     // (2) the proactive fresh-session handoff once the reported context passes the threshold.
+    void testStopWhileScoutingStartsNothing() {
+        QTemporaryDir proj, bin;
+        QVERIFY(proj.isValid() && bin.isValid());
+        QFile file(proj.filePath(QStringLiteral("file.txt")));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("one\n");
+        file.close();
+        QFile agy(bin.filePath(QStringLiteral("agy")));
+        QVERIFY(agy.open(QIODevice::WriteOnly));
+        agy.write("#!/bin/sh\nsleep 1\necho 'look at file.txt'\n");
+        agy.close();
+        QVERIFY(agy.setPermissions(QFile::ReadOwner | QFile::ExeOwner));
+        const auto restore = useFakeClis(bin.path());
+        QVERIFY(AiRunner::detectInstalledClis(true).contains(CliAgent::Agy));
+
+        HarnessOrchestrator orch;
+        orch.setProjectPath(proj.path());
+        const QString sid = orch.openTabIds().first();
+        QSignalSpy proposed(&orch, &HarnessOrchestrator::routeProposed);
+        const QString prompt = QStringLiteral("please implement a retry feature in file.txt");
+        QVERIFY(orch.submitPrompt(sid, prompt));
+        QVERIFY(orch.isSessionBusy(sid));
+        QVERIFY2(proposed.isEmpty(), "the request was not scouted first");
+
+        orch.stopSession(sid);
+        QCOMPARE(orch.session(sid)->state, SessionRunState::Interrupted);
+        QTRY_VERIFY_WITH_TIMEOUT(!orch.isSessionBusy(sid), 10000);
+        QVERIFY(proposed.isEmpty());
+        QCOMPARE(orch.session(sid)->state, SessionRunState::Interrupted);
+
+        // The session still works.
+        QVERIFY(orch.submitPrompt(sid, prompt));
+        QTRY_COMPARE_WITH_TIMEOUT(proposed.count(), 1, 10000);
+    }
+
     void testSessionRunningElsewhereIsRefusedAndNotOverwritten() {
         QTemporaryDir proj;
         QVERIFY(proj.isValid());
