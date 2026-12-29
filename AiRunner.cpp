@@ -41,7 +41,9 @@ QList<CliAgent> AiRunner::detectInstalledClis(bool forceRefresh) {
     }
 
     QList<CliAgent> detected;
+#if !defined(Q_OS_WIN)
     const QString shell = resolveLoginShell();
+#endif
 
     for (CliAgent cli : allClis()) {
         const QString name = cliId(cli);
@@ -51,18 +53,19 @@ QList<CliAgent> AiRunner::detectInstalledClis(bool forceRefresh) {
             continue;
         }
 
-        // Subprocess login shell check
+#if !defined(Q_OS_WIN)
+        // Subprocess login shell check. Not on Windows, where an agent has to be on PATH to be started.
         QProcess proc;
-        QStringList args;
-#if defined(Q_OS_WIN)
-        args << "-Command" << QString("Get-Command %1").arg(name);
-#else
-        args << "-lc" << QString("command -v %1").arg(name);
-#endif
-        proc.start(shell, args);
-        if (proc.waitForFinished(1500) && proc.exitCode() == 0) {
-            detected.append(cli);
+        proc.start(shell, {QStringLiteral("-lc"), QString("command -v %1").arg(name)});
+        if (proc.waitForFinished(1500)) {
+            if (proc.exitCode() == 0) detected.append(cli);
+        } else {
+            // Destroying it while it runs logs a warning; the chat's handler for that repaints, which
+            // comes back here and waits for s_cacheMutex forever.
+            proc.kill();
+            proc.waitForFinished(500);
         }
+#endif
     }
 
     s_cachedClis = detected;
