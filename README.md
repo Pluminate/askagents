@@ -141,29 +141,43 @@ Skills synced from claude.ai are found too, under their plain names (Claude Code
 Not covered: plugins synced from claude.ai, custom paths declared in a plugin's manifest, shell injection (`` !`command` ``), and the
 `allowed-tools`, `model` and `context` frontmatter.
 
-## Install on another Mac
+## Install
 
-This needs a GitHub account with access to the `Pluminate` private repositories. Install
-[Homebrew](https://brew.sh), then:
+Each script builds `pluminate-ai` from source and installs it for your user. It checks what the build needs and asks
+before installing anything that is missing, then offers the agent CLIs you do not have. Run it again to update.
+
+macOS:
 
 ```sh
-brew install gh
-gh auth login -h github.com -p https -w
-gh auth setup-git
-brew tap pluminate/private
-brew trust pluminate/private
-brew install pluminate-ai
+curl -fsSL https://raw.githubusercontent.com/Pluminate/pluminate-ai/main/install-macos.sh | bash
 ```
 
-Homebrew builds it from source. Upgrade with `brew update && brew upgrade pluminate-ai`.
-The coding-agent CLIs it drives (claude, codex, agy, opencode) are installed and logged in separately.
+Ubuntu (22.04 or later):
+
+```sh
+wget -qO- https://raw.githubusercontent.com/Pluminate/pluminate-ai/main/install-ubuntu.sh | bash
+```
+
+Windows x64, in PowerShell (see the note on chat below):
+
+```powershell
+irm https://raw.githubusercontent.com/Pluminate/pluminate-ai/main/install.ps1 | iex
+```
+
+To answer yes to what the build needs, add `-s -- --yes` after `bash` (PowerShell: set `$env:PL_YES = "1"` first).
+`--all` (`$env:PL_ALL = "1"`) also installs the agent CLIs and optional tools. Each agent CLI needs its own login.
+
+The source is kept in `~/.local/src/pluminate-ai` (Windows: `%LOCALAPPDATA%\pluminate-ai-src`), and the program in
+`~/.local/lib/pluminate-ai` with a `pluminate-ai` command in `~/.local/bin` (Windows:
+`%LOCALAPPDATA%\Programs\pluminate-ai`). From a clone, run `./install-macos.sh`, `./install-ubuntu.sh` or
+`powershell -ExecutionPolicy Bypass -File install.ps1` to build that checkout instead.
 
 ## Build
 
-Needs CMake 3.21+, Ninja and Qt 6 (macOS or Linux).
+For development. Needs CMake 3.21+, Ninja and Qt 6.2+.
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH="$(brew --prefix qt)"
+cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH="$(brew --prefix qt)"   # no prefix path on Ubuntu
 cmake --build build && ctest --test-dir build --output-on-failure
 ```
 

@@ -468,7 +468,7 @@ HarnessOrchestrator::~HarnessOrchestrator() {
         c->cancel();
     }
     // Build and UI-check processes would otherwise report back to a half-destroyed object.
-    for (QProcess *p : findChildren<QProcess *>(Qt::FindDirectChildrenOnly)) p->disconnect(this);
+    for (QProcess *p : findChildren<QProcess *>(QString(), Qt::FindDirectChildrenOnly)) p->disconnect(this);
 }
 
 std::shared_ptr<void> HarnessOrchestrator::holdSession(const QString &sessionId) {

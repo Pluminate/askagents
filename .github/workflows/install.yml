@@ -1,0 +1,40 @@
+name: Install
+
+# Runs each install script on a clean machine, as a user would.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./install-ubuntu.sh --yes
+      - run: ~/.local/bin/pluminate-ai --help
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./install-macos.sh --yes
+      - run: ~/.local/bin/pluminate-ai --help
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Windows PowerShell 5.1, what a fresh machine has.
+      - shell: powershell
+        run: .\install.ps1 -Yes
+      - shell: powershell
+        run: '& "$env:LOCALAPPDATA\Programs\pluminate-ai\pluminate-ai.exe" --help'
