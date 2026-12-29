@@ -45,6 +45,8 @@ jobs:
       - shell: powershell
         timeout-minutes: 2
         run: |
+          # 5.1 takes a redirected stderr line for an error, and the runner stops on the first one.
+          $ErrorActionPreference = "Continue"
           New-Item -ItemType Directory -Force mock, fakebin | Out-Null
           Set-Content fakebin\claude.cmd "@exit /b 0"
           Set-Content mock\hello.json '{"fixtures":[{"steps":[{"text":"MOCK-REPLY"}]}]}'
@@ -52,4 +54,4 @@ jobs:
           $env:Path = "$PWD\fakebin;$env:Path"
           $out = & "$env:LOCALAPPDATA\Programs\pluminate-ai\pluminate-ai.exe" --yes -p "hello" 2>&1 | Out-String
           Write-Host $out
-          if ($out -notmatch "MOCK-REPLY") { throw "no reply (exit code $LASTEXITCODE)" }
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch "MOCK-REPLY") { throw "no reply (exit code $LASTEXITCODE)" }
