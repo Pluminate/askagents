@@ -32,7 +32,8 @@ irm https://raw.githubusercontent.com/Pluminate/pluminate-ai/main/install.ps1 | 
 ```
 
 To answer yes to what the build needs, add `-s -- --yes` after `bash` (PowerShell: set `$env:PL_YES = "1"` first).
-`--all` (`$env:PL_ALL = "1"`) also installs the agent CLIs and optional tools. Each agent CLI needs its own login.
+`--all` (`$env:PL_ALL = "1"`) also installs the agent CLIs and optional tools. Each agent CLI needs its own login. On
+Windows an agent must be a real `.exe`: script launchers such as the `.cmd` files npm creates are refused.
 
 The source is kept in `~/.local/src/pluminate-ai` (Windows: `%LOCALAPPDATA%\pluminate-ai-src`), and the program in
 `~/.local/lib/pluminate-ai` with a `pluminate-ai` command in `~/.local/bin` (Windows:

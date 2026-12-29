@@ -180,6 +180,23 @@ void AiProcess::start(CliAgent cli, const AiRunOptions &opts) {
         return;
     }
 
+#if defined(Q_OS_WIN)
+    // No shell in between: PowerShell reads shellQuote's Unix quoting differently, so parts of a
+    // prompt would run as commands. A .cmd or .ps1 launcher brings a shell back, so it is refused.
+    const QString program = QStandardPaths::findExecutable(cliId(cli));
+    if (!program.endsWith(QLatin1String(".exe"), Qt::CaseInsensitive)) {
+        const QString problem = program.isEmpty()
+            ? QStringLiteral("%1 was not found on PATH").arg(cliId(cli))
+            : QStringLiteral("%1 is a script; on Windows only an .exe can be given a prompt safely").arg(program);
+        QTimer::singleShot(0, this, [this, problem] {
+            if (m_finished) return;
+            m_finished = true;
+            emit finished(problem, true, AiUsage());
+        });
+        return;
+    }
+#endif
+
     m_process = new QProcess(this);
     if (!opts.cwd.isEmpty()) {
         m_process->setWorkingDirectory(opts.cwd);
@@ -202,17 +219,11 @@ void AiProcess::start(CliAgent cli, const AiRunOptions &opts) {
             this, &AiProcess::handleProcessFinished);
     connect(m_process, &QProcess::errorOccurred, this, &AiProcess::handleProcessError);
 
-    const QString shell = AiRunner::resolveLoginShell();
-    const QString cmd = buildCommandLine(cli, opts);
-
-    QStringList args;
 #if defined(Q_OS_WIN)
-    args << "-Command" << cmd;
+    m_process->start(program, buildCommandArgs(cli, opts).mid(1));
 #else
-    args << "-lc" << cmd;
+    m_process->start(AiRunner::resolveLoginShell(), {QStringLiteral("-lc"), buildCommandLine(cli, opts)});
 #endif
-
-    m_process->start(shell, args);
     m_pgid = m_process->processId();
 }
 

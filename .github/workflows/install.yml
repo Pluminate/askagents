@@ -55,3 +55,35 @@ jobs:
           $out = & "$env:LOCALAPPDATA\Programs\pluminate-ai\pluminate-ai.exe" --yes -p "hello" 2>&1 | Out-String
           Write-Host $out
           if ($LASTEXITCODE -ne 0 -or $out -notmatch "MOCK-REPLY") { throw "no reply (exit code $LASTEXITCODE)" }
+      # The real launch path, with a stand-in agent that records the arguments it was given.
+      - shell: powershell
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = "Continue"
+          $app = "$env:LOCALAPPDATA\Programs\pluminate-ai\pluminate-ai.exe"
+          New-Item -ItemType Directory -Force agent, script | Out-Null
+          $code = @'
+          class Agent {
+              static void Main(string[] args) {
+                  System.IO.File.AppendAllText(System.Environment.GetEnvironmentVariable("AGENT_LOG"), string.Join("\n", args) + "\n");
+                  System.Console.WriteLine("{\"type\":\"result\",\"result\":\"AGENT-REPLY\"}");
+              }
+          }
+          '@
+          Add-Type -TypeDefinition $code -OutputType ConsoleApplication -OutputAssembly "$PWD\agent\claude.exe"
+          $env:AGENT_LOG = "$PWD\agent.log"
+          $path = $env:Path
+          $env:Path = "$PWD\agent;$path"
+          $prompt = "say it's done'; New-Item pwned; echo '"
+          $out = & $app --yes --cli claude -p $prompt 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch "AGENT-REPLY") { throw "the agent was not run" }
+          if (Test-Path pwned) { throw "part of the prompt ran as a command" }
+          if (-not (Get-Content agent.log -Raw).Contains($prompt)) { throw "the prompt did not arrive whole" }
+          # A script launcher is refused.
+          Set-Content script\claude.cmd "@echo off"
+          $env:Path = "$PWD\script;$env:SystemRoot\System32"
+          $out = & $app --yes --cli claude -p "hello" 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch "is a script") { throw "a .cmd launcher was not refused" }
+          exit 0
