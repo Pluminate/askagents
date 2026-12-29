@@ -1556,6 +1556,7 @@ private:
 
     // Before the first prompt the choice is only remembered, so leaving still leaves no session.
     void setOption(const QString &id, bool on) {
+        m_orch->setDefaultOption(id, on); // the next run starts with it too
         if (m_sid.isEmpty()) m_options.insert(id, on);
         else if (m_state != State::Idle) m_later[m_sid].options.insert(id, on);
         else applyOption(m_sid, id, on);

@@ -107,6 +107,8 @@ public:
     // Splits larger requests into steps, for a front end that shows them (see TaskPlan).
     void setPlanningSupported(bool on) { m_planning = on; }
     void setPlanSteps(bool on); // the user's own switch
+    // What new sessions start with: a preset id, or "autocompact".
+    void setDefaultOption(const QString &id, bool on);
     // The steps of the request at work, or awaiting an answer; none while they are being thought up.
     const TaskPlan *plan(const QString &sessionId) const;
     bool isThinkingUpPlan(const QString &sessionId) const;

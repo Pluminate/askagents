@@ -1,9 +1,9 @@
 # CODEMAP — pluminate-ai
 
-_Grep this to locate code — do NOT read it whole (6 files, 86 symbols):_
+_Grep this to locate code — do NOT read it whole (7 files, 97 symbols):_
 _  `grep -n 'SymbolName' CODEMAP.md`  ·  `grep -nA20 '^### dir/path' CODEMAP.md`_
 _The '## Main flows' block below is short — read that directly for call paths._
-_Generated 2026-12-29T16:37:55+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
+_Generated 2026-12-29T19:53:15+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
 
 <!-- HAND-WRITTEN: edit freely — regeneration keeps this block -->
 ## Main flows (fill this in — a few lines, updated rarely)
@@ -101,17 +101,30 @@ _Generated 2026-12-29T16:37:55+04:00 by `gen_codemap.sh`. Regenerate: `gen_codem
   - def during()  (699)
   - def folder()  (780)
   - def basics()  (795)
-  - def quietly()  (909)
-  - def script()  (916)
-  - def copying()  (924)
-  - def commits()  (1109)
-  - def splits()  (1233)
-  - def scrolling()  (1301)
-  - def switching()  (1368)
-  - def beside()  (1464)
-  - def voice()  (1637)
-  - def skills()  (1848)
-  - def skill_menu()  (1879)
-  - def history()  (1927)
-  - def buttons()  (2005)
-  - def main()  (2088)
+  - def quietly()  (910)
+  - def script()  (917)
+  - def copying()  (925)
+  - def commits()  (1110)
+  - def splits()  (1234)
+  - def scrolling()  (1302)
+  - def switching()  (1369)
+  - def beside()  (1465)
+  - def voice()  (1638)
+  - def skills()  (1849)
+  - def skill_menu()  (1880)
+  - def history()  (1928)
+  - def buttons()  (2006)
+  - def main()  (2089)
+
+**native_chat_test.py**
+  - def fail()  (9)
+  - class Host  (13)
+  - def conversation()  (59)
+  - def asks_when_told_to()  (103)
+  - def terminal_goes_away()  (115)
+  - def stop_while_scouting()  (123)
+  - def stop_keeps_what_was_queued()  (138)
+  - def back_to_a_reply_being_written()  (150)
+  - def prompt_on_the_command_line()  (165)
+  - def no_such_session()  (173)
+  - def no_welcome()  (179)

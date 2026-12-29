@@ -7,6 +7,7 @@
 #include "ScopeContext.h"
 #include "ScreenshotCodeLocator.h"
 
+#include <QJsonObject>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -648,6 +649,33 @@ bool HarnessOrchestrator::removeCustomPreset(const QString &id) {
     HarnessConfig::saveGlobal(cfg);
     m_config = cfg;
     return true;
+}
+
+void HarnessOrchestrator::setDefaultOption(const QString &id, bool on) {
+    HarnessConfig cfg = HarnessConfig::load(m_projectPath);
+    if (id == QLatin1String("autocompact")) {
+        cfg.autoCompactEnabled = on;
+    } else {
+        cfg.enabledPresetIds.removeAll(id);
+        if (on) cfg.enabledPresetIds.append(id);
+        if (id == QLatin1String("review")) cfg.reviewEnabledByDefault = on;
+        else if (id == QLatin1String("verify")) cfg.verifyEnabledByDefault = on;
+        else if (id == QLatin1String("verify_ui")) cfg.verifyUiEnabledByDefault = on;
+    }
+    HarnessConfig::saveGlobal(cfg);
+
+    // The override file outranks the settings, so a value it holds would undo the choice.
+    QFile file(AiDataPaths::configFile());
+    if (file.open(QIODevice::ReadOnly)) {
+        QJsonObject o = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        const QJsonObject before = o;
+        if (o.contains("enabledPresets")) o["enabledPresets"] = QJsonArray::fromStringList(cfg.enabledPresetIds);
+        if (o.contains("reviewEnabledByDefault")) o["reviewEnabledByDefault"] = cfg.reviewEnabledByDefault;
+        if (o.contains("autoCompactEnabled")) o["autoCompactEnabled"] = cfg.autoCompactEnabled;
+        if (o != before && file.open(QIODevice::WriteOnly | QIODevice::Truncate)) file.write(QJsonDocument(o).toJson());
+    }
+    m_config = cfg;
 }
 
 QString HarnessOrchestrator::createSession(const QString &title) {

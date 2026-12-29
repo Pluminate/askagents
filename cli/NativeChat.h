@@ -5,8 +5,10 @@
 // buttons and a text box. This process stays the one in the pane and runs the engine as usual.
 //
 // To the terminal:  hello, state (the header and the lists), reset (a whole transcript), item, delta, ask
-// From it:          welcome, send, stop, answer, new, open, set, option, review, close
+// From it:          welcome, send, stop, answer, new, open, set, option, addOption, removeOption,
+//                   git (pull or push), review, close
 
+#include "harness/GitActions.h"
 #include "harness/HarnessOrchestrator.h"
 #include "harness/HarnessSessionStore.h"
 #include "harness/Images.h"
@@ -18,6 +20,7 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -74,6 +77,7 @@ public:
         : m_options(options), m_socket(std::move(socket)), m_cli(options.cli), m_model(options.model), m_effort(options.effort) {
         for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) m_existing.insert(s.id);
         openEngine();
+        openGit();
         // Updates come in bursts.
         m_stateTimer.setSingleShot(true);
         m_stateTimer.setInterval(100);
@@ -109,8 +113,13 @@ public:
     // Agents run in their own process groups, so they are stopped by hand.
     void leave() {
         if (std::exchange(m_leaving, true)) return;
+        if (m_git->busy()) m_git->cancel();
         m_orch->stopAllSessions();
         m_socket->flush();
+        if (m_git->busy()) { // a merge is being undone; it ends this when it is done
+            QTimer::singleShot(5000, this, [] { QCoreApplication::exit(0); });
+            return;
+        }
         QCoreApplication::exit(0);
     }
 
@@ -156,6 +165,12 @@ private:
             set(m.value("key").toString(), m.value("value").toString());
         } else if (type == "option") {
             setOption(m.value("id").toString(), m.value("on").toBool());
+        } else if (type == "addOption") {
+            addOption(m.value("name").toString(), m.value("text").toString().trimmed());
+        } else if (type == "removeOption") {
+            removeOption(m.value("id").toString());
+        } else if (type == "git") {
+            git(m.value("action").toString());
         } else if (type == "review") {
             review({});
         } else if (type == "close") {
@@ -191,6 +206,10 @@ private:
                                        [this](CliAgent cli) { return m_orch->config().isProviderEnabled(cli); });
         if (!installed.isEmpty() && !anyOn) return note("Every agent is off. Use /agents <name> on.");
         if (m_sid.isEmpty()) create();
+        if (pullingIn(m_sid)) {
+            m_queue[m_sid] << Queued{text, images, shownAs};
+            return note(QStringLiteral("Queued until the pull is done: %1").arg(shownAs.isEmpty() ? text : shownAs));
+        }
         run(m_sid, Queued{text, images, shownAs});
     }
 
@@ -228,7 +247,9 @@ private:
             // A scout or summary still runs, though it starts nothing now. Replacing the engine ends it
             // too, unless another session needs this one.
             const QStringList tabs = m_orch->openTabIds();
-            if (std::none_of(tabs.begin(), tabs.end(), [this](const QString &id) { return id != m_sid && m_orch->isSessionBusy(id); })) {
+            // Git may be using it to settle conflicts.
+            if (!m_git->busy()
+                && std::none_of(tabs.begin(), tabs.end(), [this](const QString &id) { return id != m_sid && m_orch->isSessionBusy(id); })) {
                 m_orch.reset();
                 openEngine();
                 m_orch->openSession(m_sid);
@@ -240,6 +261,10 @@ private:
     }
 
     void answer(bool yes) {
+        if (yes && !m_sid.isEmpty() && m_asking.value(m_sid) && pullingIn(m_sid)) {
+            note("Wait for the pull to finish, then run it.");
+            return ask(*m_asking.value(m_sid));
+        }
         const auto proposal = m_asking.take(m_sid);
         if (m_sid.isEmpty() || !proposal) return;
         if (yes) {
@@ -254,6 +279,9 @@ private:
     // --- Sessions ---
 
     void create() {
+        // A blank tab may date from before the options were last changed.
+        QMap<QString, bool> wanted;
+        for (const auto &[option, label] : allOptions()) wanted.insert(option, optionOn(option));
         QString id;
         // Opening a project with no tabs creates a blank one; use it rather than add another.
         for (const QString &tab : m_orch->openTabIds()) {
@@ -263,7 +291,7 @@ private:
         if (id.isEmpty()) id = m_orch->createSession();
         m_sid = id;
         applyLaunchChoices(id);
-        for (auto it = m_pending.cbegin(); it != m_pending.cend(); ++it) applyOption(id, it.key(), it.value());
+        for (auto it = wanted.cbegin(); it != wanted.cend(); ++it) applyOption(id, it.key(), it.value());
         m_pending.clear();
     }
 
@@ -372,14 +400,109 @@ private:
     }
 
     void setOption(const QString &id, bool on) {
+        m_orch->setDefaultOption(id, on); // the next run starts with it too
         if (m_sid.isEmpty()) m_pending.insert(id, on);
         else applyOption(m_sid, id, on);
         sendState();
     }
 
+    // One of the user's own instructions, sent with each prompt while it is on. "pluminate-ai --tui"
+    // reads the same list.
+    void addOption(const QString &name, const QString &text) {
+        static const QRegularExpression allowed(QStringLiteral("^[A-Za-z0-9_-]+$"));
+        bool builtIn = name == "autocompact";
+        for (const InstructionPreset &p : HarnessConfig::builtInPresets()) builtIn |= p.id == name;
+        if (builtIn || text.isEmpty() || !allowed.match(name).hasMatch()) {
+            return note(QStringLiteral("'%1' was not saved: it needs a new name of letters, digits, - and _, and instructions.").arg(name));
+        }
+        m_orch->addCustomPreset(name, text);
+        setOption(name, true);
+        note(QStringLiteral("Option %1 saved and on.").arg(name));
+    }
+
+    void removeOption(const QString &id) {
+        if (!m_orch->removeCustomPreset(id)) return;
+        m_pending.remove(id);
+        if (!m_sid.isEmpty()) applyOption(m_sid, id, false);
+        note(QStringLiteral("Option %1 removed.").arg(id));
+        sendState();
+    }
+
+    // --- Git ---
+
+    QString sessionFolder(const QString &id) const {
+        const HarnessSession *s = id.isEmpty() ? nullptr : m_orch->session(id);
+        const QString own = s ? QFileInfo(s->effectiveCwd()).canonicalFilePath() : QString();
+        return own.isEmpty() ? m_options.dir : own;
+    }
+
+    static bool inRepository(const QString &folder) {
+        QDir dir(folder);
+        while (!QFileInfo::exists(dir.filePath(QStringLiteral(".git")))) {
+            if (!dir.cdUp()) return false;
+        }
+        return true;
+    }
+
+    // One waiting for an answer has nothing at work yet.
+    bool agentWorkingIn(const QString &folder) const {
+        const QStringList tabs = m_orch->openTabIds();
+        return std::any_of(tabs.begin(), tabs.end(), [&](const QString &id) {
+            return !m_asking.contains(id) && m_orch->isSessionBusy(id) && sessionFolder(id) == folder;
+        });
+    }
+
+    // The files under this session are being rewritten, so no agent may start on them.
+    bool pullingIn(const QString &id) const {
+        return m_git->busy() && (m_gitAction == "pull" || m_git->modifiesTree()) && sessionFolder(id) == m_gitFolder;
+    }
+
+    void openGit() {
+        m_git = std::make_unique<GitActions>(
+            [this](const QString &cwd, const QString &diff, const QString &recent, std::function<void(const QString &)> done) {
+                m_orch->writeCommitMessage(cwd, diff, recent, std::move(done));
+            },
+            [this](const QString &cwd, const QStringList &files, std::function<void(bool, const QString &)> done) {
+                m_orch->resolveConflicts(cwd, files, std::move(done));
+            });
+        m_git->setCanModifyTree([this](const QString &cwd) { return !agentWorkingIn(cwd); });
+        connect(m_git.get(), &GitActions::progress, this, [this](const QString &text) {
+            m_gitText = text.simplified();
+            m_stateTimer.start();
+        });
+        connect(m_git.get(), &GitActions::finished, this, [this](bool ok, const QString &summary) {
+            m_gitAction.clear();
+            m_gitText.clear();
+            if (m_leaving) return QCoreApplication::exit(0);
+            if (!summary.isEmpty()) item(ok ? "note" : "error", ok ? summary : QStringLiteral("Git"), ok ? QString() : summary);
+            const QStringList waiting = m_queue.keys();
+            for (const QString &id : waiting) drain(id);
+            sendState();
+        });
+    }
+
+    // Pull and push only: the terminal has its own window for committing.
+    void git(const QString &action) {
+        if ((action != "pull" && action != "push") || m_git->busy()) return;
+        const QString folder = sessionFolder(m_sid);
+        if (action == "pull" && agentWorkingIn(folder)) return note("An agent is working in this folder. Pull when it has finished.");
+        m_gitAction = action;
+        m_gitFolder = folder;
+        m_gitText = action == "pull" ? QStringLiteral("Pulling…") : QStringLiteral("Pushing…");
+        if (action == "pull") m_git->pull(folder);
+        else m_git->push(folder);
+        sendState();
+    }
+
+    void drain(const QString &id) {
+        if (m_queue.value(id).isEmpty() || m_orch->isSessionBusy(id) || pullingIn(id)) return;
+        run(id, m_queue[id].takeFirst());
+    }
+
     void review(const QString &focus) {
         if (busy()) return note("Wait for the current run to finish before reviewing.");
         if (m_sid.isEmpty()) return note("There is nothing to review yet.");
+        if (pullingIn(m_sid)) return note("Wait for the pull to finish before reviewing.");
         m_streamed.remove(m_sid);
         m_orch->runReviewNow(m_sid, focus);
         sendState();
@@ -567,7 +690,11 @@ private:
             agents << QJsonObject{{"id", cliId(cli)}, {"label", cliLabel(cli)}, {"on", cfg.isProviderEnabled(cli)}};
         }
         QJsonArray options;
-        for (const auto &[id, label] : allOptions()) options << QJsonObject{{"id", id}, {"label", label}, {"on", optionOn(id)}};
+        for (const auto &[id, label] : allOptions()) {
+            const bool own = std::any_of(cfg.customPresets.begin(), cfg.customPresets.end(),
+                                         [&id](const InstructionPreset &p) { return p.id == id; });
+            options << QJsonObject{{"id", id}, {"label", label}, {"on", optionOn(id)}, {"own", own}};
+        }
         QJsonArray commands;
         for (const char *name : {"new", "close", "resume", "cli", "model", "effort", "options", "review", "diff", "status",
                                  "skills", "budget", "agents", "steps", "help", "exit"}) {
@@ -577,7 +704,7 @@ private:
             if (skill.userInvocable) commands << skill.name;
         }
 
-        send({{"type", "state"},
+        QJsonObject state{{"type", "state"},
               {"project", m_options.dir},
               {"session", m_sid},
               {"title", s ? s->title : QStringLiteral("New session")},
@@ -589,7 +716,12 @@ private:
               {"agents", agents},
               {"sessions", sessions},
               {"options", options},
-              {"commands", commands}});
+              {"commands", commands}};
+        // Absent outside a repository, and from a pluminate-ai that cannot do it.
+        if (inRepository(sessionFolder(m_sid))) {
+            state.insert("git", QJsonObject{{"folder", sessionFolder(m_sid)}, {"action", m_gitAction}, {"text", m_gitText}});
+        }
+        send(state);
     }
 
     void connectOrchestrator() {
@@ -624,10 +756,7 @@ private:
         connect(orch, &HarnessOrchestrator::sessionSettled, this, [this](const QString &id) {
             if (m_leaving) return;
             if (!m_queue.value(id).isEmpty()) {
-                QTimer::singleShot(0, this, [this, id] {
-                    if (m_orch->isSessionBusy(id) || m_queue.value(id).isEmpty()) return;
-                    run(id, m_queue[id].takeFirst());
-                });
+                QTimer::singleShot(0, this, [this, id] { drain(id); });
             }
             m_stateTimer.start();
         });
@@ -654,6 +783,8 @@ private:
     QMap<QString, QList<Queued>> m_queue;
     QMap<QString, std::optional<RouteProposal>> m_asking;
     QMap<QString, bool> m_pending;
+    std::unique_ptr<GitActions> m_git; // after the engine, which it asks for help: destroyed first
+    QString m_gitAction, m_gitFolder, m_gitText;
     QTimer m_stateTimer;
     bool m_leaving = false;
 };
