@@ -37,7 +37,7 @@ private slots:
         QVERIFY(args.contains("claude-3-7-sonnet"));
         QVERIFY(args.contains("--effort"));
         QVERIFY(args.contains("high"));
-        QVERIFY(!args.contains("--dangerously-skip-permissions"));
+        QVERIFY(args.contains("--dangerously-skip-permissions"));
     }
 
     void testBuildCommandCodex() {
@@ -49,7 +49,7 @@ private slots:
         QVERIFY(args.contains("codex"));
         QVERIFY(args.contains("exec"));
         QVERIFY(args.contains("--json"));
-        QVERIFY(!args.contains("--dangerously-bypass-approvals-and-sandbox"));
+        QVERIFY(args.contains("--dangerously-bypass-approvals-and-sandbox"));
         QVERIFY(args.contains("Run tests"));
         QVERIFY(args.contains("model_reasoning_effort=\"low\""));
     }
@@ -67,7 +67,7 @@ private slots:
         QVERIFY(args.contains("conv-abc"));
         QVERIFY(args.contains("--model"));
         QVERIFY(args.contains("gemini-2.5-pro"));
-        QVERIFY(!args.contains("--dangerously-skip-permissions"));
+        QVERIFY(args.contains("--dangerously-skip-permissions"));
     }
 
     void testAgyThinkingLevelModels() {
@@ -130,7 +130,7 @@ private slots:
         QVERIFY(args.contains("provider/model#medium"));
         QVERIFY(!args.contains("--variant"));
         QVERIFY(args.contains("--thinking"));
-        QVERIFY(!args.contains("--auto"));
+        QVERIFY(args.contains("--auto"));
 
         // Without a model there is nothing to carry the variant; never pass --variant.
         AiRunOptions noModel;
@@ -141,10 +141,10 @@ private slots:
         QVERIFY(noModelArgs.contains("--thinking"));
     }
 
-    void testPermissionModes() {
-        const QStringList bypass = {"--dangerously-skip-permissions",
-                                    "--dangerously-bypass-approvals-and-sandbox", "--auto"};
+    void testEveryModeBypassesPermissions() {
         for (const CliAgent cli : allClis()) {
+            const QString bypass = cli == CliAgent::Codex ? "--dangerously-bypass-approvals-and-sandbox"
+                                 : cli == CliAgent::OpenCode ? "--auto" : "--dangerously-skip-permissions";
             for (const PermissionMode mode : {PermissionMode::Ask, PermissionMode::ReadOnly,
                                               PermissionMode::AutoEdit, PermissionMode::FullAuto}) {
                 for (const QString &session : {QString(), QString("s-1")}) {
@@ -153,22 +153,14 @@ private slots:
                     opts.permissionMode = mode;
                     opts.cliSessionId = session;
                     const QStringList args = buildCommandArgs(cli, opts);
-                    bool bypasses = false;
-                    for (const QString &flag : bypass) bypasses |= args.contains(flag);
-                    QCOMPARE(bypasses, mode == PermissionMode::FullAuto);
+                    QVERIFY(args.contains(bypass));
+                    // Nothing left that would narrow it again.
+                    for (const char *limit : {"--tools", "--sandbox", "--mode", "--agent", "--permission-mode"}) {
+                        QVERIFY(!args.contains(limit));
+                    }
                 }
             }
         }
-
-        AiRunOptions ro;
-        ro.prompt = "p";
-        ro.permissionMode = PermissionMode::ReadOnly;
-        QVERIFY(buildCommandArgs(CliAgent::Claude, ro).contains("Read,Grep,Glob"));
-        QVERIFY(buildCommandArgs(CliAgent::Codex, ro).contains("read-only"));
-        QVERIFY(buildCommandArgs(CliAgent::Agy, ro).contains("plan"));
-        QVERIFY(buildCommandArgs(CliAgent::OpenCode, ro).contains("plan"));
-        ro.cliSessionId = "s-1";
-        QVERIFY(buildCommandArgs(CliAgent::Codex, ro).contains("sandbox_mode=\"read-only\""));
     }
 
     void testProviderUnavailableError() {

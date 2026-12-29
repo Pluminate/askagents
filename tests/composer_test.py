@@ -541,7 +541,7 @@ def extras(work):
         chat.send("y")
 
     chat = Chat(work, cols=110)
-    chat.expect(r"╰─+╯\n  proj │ trunk │ AGY │ auto-edit\n")
+    chat.expect(r"╰─+╯\n  proj │ trunk │ AGY │ full auto\n")
     chat.send("/cli auto\r")
     chat.send("/budget saver\r")  # OpenCode first, with a model that is not listed as seeing
     chat.expect(r"saver \(in use\)")
@@ -575,7 +575,7 @@ def extras(work):
     chat.expect(r"\n\n✓ Done in \d+s · 2 files changed · ↑1\.2k ↓34\n")
     chat.expect(r"Changes · 2 files [^\n]*\n(?:  [^\n]*\n)*  ▸ file\.txt  \+1 −0")
     chat.expect(r"● OpenCode ×1 1\.2k")
-    chat.expect(r"╯\n  proj │ trunk │ OpenCode opencode/big-pickle │ auto-edit │ ↑1\.2k ↓34\n")
+    chat.expect(r"╯\n  proj │ trunk │ OpenCode opencode/big-pickle │ full auto │ ↑1\.2k ↓34\n")
     chat.expect(r"^ ✻ Open in Pluminate\n\n trunk +\+2 -0\n─", where="whole_pane")
     chat.pump(1)
     # Clicking a changed file expands its diff in place; clicking it again collapses it.
@@ -955,9 +955,9 @@ def copying(work):
     text = copied()
     if text.replace("parts.\n\n", "parts.\n") != want:
         fail(f"copied {text!r}")
-    drag(chat, "current", "auto-edit")  # out of the box: without its frame
+    drag(chat, "current", "full auto")  # out of the box: without its frame
     text = copied()
-    if text != "current changes\n  proj │ AGY │ auto-edit":
+    if text != "current changes\n  proj │ AGY │ full auto":
         fail(f"copied {text!r}")
 
     def triple(word):

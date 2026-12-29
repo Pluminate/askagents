@@ -2729,11 +2729,7 @@ private:
             who = model.startsWith(QLatin1String("claude-")) ? model : QStringLiteral("claude-") + model;
         }
         facts << Term::Button{who, "33", {}};
-        switch (permissionModeFromString(QSettings().value(QStringLiteral("ai/permissionMode"), QStringLiteral("autoEdit")).toString())) {
-        case PermissionMode::FullAuto: facts << Term::Button{QStringLiteral("full auto"), "31", {}}; break;
-        case PermissionMode::AutoEdit: facts << Term::Button{QStringLiteral("auto-edit"), "35", {}}; break;
-        default: facts << Term::Button{QStringLiteral("read-only"), "35", {}};
-        }
+        facts << Term::Button{QStringLiteral("full auto"), "31", {}};
         if (s && s->totalInputTokens + s->totalOutputTokens > 0) {
             facts << Term::Button{QStringLiteral("↑%1 ↓%2").arg(compact(s->totalInputTokens), compact(s->totalOutputTokens)), "32", {}};
         }

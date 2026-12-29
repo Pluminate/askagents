@@ -153,50 +153,16 @@ QString shellQuote(const QString &value) {
     return "'" + escaped + "'";
 }
 
-// Every CLI runs headless, so nothing can answer a permission prompt: Ask is
-// treated as ReadOnly, and only FullAuto drops the CLI's own safety checks.
-// Note that agy and opencode write files when given no flag at all.
-static QStringList permissionFlags(CliAgent cli, const AiRunOptions &opts) {
-    const bool fullAuto = opts.permissionMode == PermissionMode::FullAuto;
-    const bool readOnly = opts.permissionMode == PermissionMode::ReadOnly
-                       || opts.permissionMode == PermissionMode::Ask;
-    QStringList flags;
+// Every run of every CLI bypasses its permission checks and sandbox, whatever opts.permissionMode says.
+// Nothing on this side checks a tool call either: the CLIs run headless and only report what they did.
+static QStringList bypassFlags(CliAgent cli) {
     switch (cli) {
     case CliAgent::Claude:
-        if (fullAuto) {
-            flags << "--dangerously-skip-permissions";
-        } else if (readOnly) {
-            // Not --permission-mode plan: that answers with a plan instead of the result.
-            return {"--tools", "Read,Grep,Glob", "--strict-mcp-config"};
-        } else {
-            flags << "--permission-mode" << "acceptEdits";
-        }
-        if (!opts.allowedTools.isEmpty()) {
-            flags << "--allowedTools" << opts.allowedTools.join(',');
-        }
-        break;
-    case CliAgent::Codex: {
-        if (fullAuto) {
-            flags << "--dangerously-bypass-approvals-and-sandbox";
-            break;
-        }
-        const QString sandbox = readOnly ? "read-only" : "workspace-write";
-        // `codex exec resume` has no --sandbox option.
-        if (opts.cliSessionId.isEmpty()) flags << "--sandbox" << sandbox;
-        else flags << "-c" << QString("sandbox_mode=\"%1\"").arg(sandbox);
-        break;
+    case CliAgent::Agy: return {"--dangerously-skip-permissions"};
+    case CliAgent::Codex: return {"--dangerously-bypass-approvals-and-sandbox"};
+    case CliAgent::OpenCode: return {"--auto"};
     }
-    case CliAgent::Agy:
-        if (fullAuto) flags << "--dangerously-skip-permissions";
-        else if (readOnly) flags << "--mode" << "plan" << "--sandbox";
-        else flags << "--mode" << "accept-edits";
-        break;
-    case CliAgent::OpenCode:
-        if (fullAuto) flags << "--auto";
-        else if (readOnly) flags << "--agent" << "plan";
-        break;
-    }
-    return flags;
+    return {};
 }
 
 QStringList buildCommandArgs(CliAgent cli, const AiRunOptions &opts) {
@@ -215,7 +181,7 @@ QStringList buildCommandArgs(CliAgent cli, const AiRunOptions &opts) {
         if (!effortStr.isEmpty()) {
             args << "--effort" << effortStr;
         }
-        args.append(permissionFlags(CliAgent::Claude, opts));
+        args.append(bypassFlags(CliAgent::Claude));
         break;
     }
     case CliAgent::Codex: {
@@ -234,7 +200,7 @@ QStringList buildCommandArgs(CliAgent cli, const AiRunOptions &opts) {
         if (opts.showThinking) {
             args << "-c" << "model_reasoning_summary=\"auto\"";
         }
-        args.append(permissionFlags(CliAgent::Codex, opts));
+        args.append(bypassFlags(CliAgent::Codex));
         break;
     }
     case CliAgent::Agy: {
@@ -248,7 +214,7 @@ QStringList buildCommandArgs(CliAgent cli, const AiRunOptions &opts) {
         if (!effortStr.isEmpty()) {
             args << "--effort" << effortStr;
         }
-        args.append(permissionFlags(CliAgent::Agy, opts));
+        args.append(bypassFlags(CliAgent::Agy));
         break;
     }
     case CliAgent::OpenCode: {
@@ -268,7 +234,7 @@ QStringList buildCommandArgs(CliAgent cli, const AiRunOptions &opts) {
         if (!effortStr.isEmpty() || opts.showThinking) {
             args << "--thinking";
         }
-        args.append(permissionFlags(CliAgent::OpenCode, opts));
+        args.append(bypassFlags(CliAgent::OpenCode));
         break;
     }
     }

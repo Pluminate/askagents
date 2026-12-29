@@ -1,4 +1,7 @@
 # Using pluminate-ai
+**Agents run with no permission checks.** Every run, reviews and planning included, skips the agent CLI's approval
+prompts and sandbox, and pluminate-ai does not check tool calls itself. An agent can run any command and change or delete
+any file your user can, including when a file or web page it reads tells it to.
 
 Pluminate's AI window, in your terminal. It manages the AI CLIs already installed on your computer (`claude`,
 `codex`, `agy` and `opencode`) with your own setup and instructions, adds routing, review and verification, and

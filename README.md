@@ -2,6 +2,10 @@
 
 One terminal chat for the AI CLIs you already have: `claude`, `codex`, `agy` and `opencode`.
 
+**Agents run with no permission checks.** Every run, reviews and planning included, skips the agent CLI's approval
+prompts and sandbox, and pluminate-ai does not check tool calls itself. An agent can run any command and change or delete
+any file your user can, including when a file or web page it reads tells it to.
+
 ![The changed file unfolded as a diff in the right pane](docs/screenshots/diff.png)
 
 ![A chat: the agent edits a file, the change is listed and verified](docs/screenshots/chat.png)
