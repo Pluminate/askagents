@@ -3521,6 +3521,8 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+    // On Windows Qt shows --help in a message box when there is no console window, which waits for a click.
+    qputenv("QT_COMMAND_LINE_PARSER_NO_GUI_MESSAGE_BOXES", "1");
     QCoreApplication app(argc, argv);
     QCoreApplication::setApplicationName(QStringLiteral("Pluminate"));
     QCoreApplication::setOrganizationName(QStringLiteral("Pluminate"));
