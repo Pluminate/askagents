@@ -66,6 +66,8 @@ jobs:
           class Agent {
               static void Main(string[] args) {
                   System.IO.File.AppendAllText(System.Environment.GetEnvironmentVariable("AGENT_LOG"), string.Join("\n", args) + "\n");
+                  // As Claude streams it: the text in an assistant message, then the result line.
+                  System.Console.WriteLine("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"AGENT-REPLY\"}]}}");
                   System.Console.WriteLine("{\"type\":\"result\",\"result\":\"AGENT-REPLY\"}");
               }
           }
