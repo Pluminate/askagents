@@ -2,6 +2,8 @@
 
 One terminal chat for the AI CLIs you already have: `claude`, `codex`, `agy` and `opencode`.
 
+![The changed file unfolded as a diff in the right pane](docs/screenshots/diff.png)
+
 ![A chat: the agent edits a file, the change is listed and verified](docs/screenshots/chat.png)
 
 ![The options list: review, verify, worktree and instruction presets](docs/screenshots/options.png)
