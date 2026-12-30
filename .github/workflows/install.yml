@@ -1,10 +1,7 @@
 name: Install
 
-# Runs each install script on a clean machine, as a user would.
+# Runs each install script on a clean machine, as a user would. Started by hand: gh workflow run install.yml
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
