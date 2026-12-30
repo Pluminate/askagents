@@ -10,6 +10,7 @@
 //                   unqueue (drop a waiting prompt, or take it back to edit), sendNow (stop the
 //                   run and send a waiting prompt at once), git (pull or push), review, close,
 //                   closeSession (to the history), removeSession (from it), renameSession
+// A listed session may say "waiting" (it needs an answer) or "done" (it finished while another was shown).
 // A state that says "rename" comes from a chat that takes renameSession, "sendNow" likewise.
 // A terminal that says "queue" in its welcome lists the waiting prompts itself, from the state.
 
@@ -777,12 +778,30 @@ private:
         if (m_asking.contains(m_sid)) ask(*m_asking.value(m_sid));
     }
 
+    // Something to approve, or a reply that ended by asking.
+    bool waitingForUser(const QString &id) const {
+        if (m_asking.contains(id)) return true;
+        const HarnessSession *s = m_orch->session(id);
+        if (!s) return false;
+        if (s->state == SessionRunState::AwaitingRouteConfirm) return true;
+        for (qsizetype i = s->timeline.size(); i-- > 0;) {
+            const TimelineEvent &ev = s->timeline[i];
+            if (ev.kind == TimelineEventKind::UserMessage) break;
+            if (ev.kind != TimelineEventKind::AssistantText) continue;
+            QString end = ev.body.trimmed();
+            while (!end.isEmpty() && QStringLiteral("*_`\")").contains(end.back())) end.chop(1); // "**Shall I?**"
+            return end.endsWith(QLatin1Char('?'));
+        }
+        return false;
+    }
+
     void ask(const RouteProposal &p) {
         send({{"type", "ask"}, {"question", QStringLiteral("Run with %1%2?")
                                                 .arg(cliLabel(p.provider), p.model.isEmpty() ? QString() : QStringLiteral(" · ") + p.model)}});
     }
 
     void sendState() {
+        m_done.remove(m_sid); // on screen is seen
         if (!m_sid.isEmpty()) m_opened.insert(m_sid);
         const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
         const HarnessConfig cfg = m_orch->config();
@@ -796,8 +815,11 @@ private:
         std::sort(mine.begin(), mine.end(), [](const SessionSummary &a, const SessionSummary &b) { return a.updatedMs > b.updatedMs; });
         QJsonArray sessions;
         for (const SessionSummary &summary : std::as_const(mine)) {
+            const bool running = m_orch->isSessionBusy(summary.id), open = isOpen(summary);
+            const bool waiting = !running && open && waitingForUser(summary.id);
             sessions << QJsonObject{{"id", summary.id}, {"title", summary.title}, {"updated", summary.updatedMs},
-                                    {"running", m_orch->isSessionBusy(summary.id)}, {"open", isOpen(summary)}};
+                                    {"running", running}, {"open", open}, {"waiting", waiting},
+                                    {"done", !running && !waiting && open && m_done.contains(summary.id)}};
         }
 
         QJsonArray agents;
@@ -912,6 +934,8 @@ private:
             if (m_leaving) return;
             if (!m_queue.value(id).isEmpty()) {
                 QTimer::singleShot(0, this, [this, id] { drain(id); });
+            } else if (const HarnessSession *s = m_orch->session(id); id != m_sid && s && s->state == SessionRunState::Completed) {
+                m_done.insert(id);
             }
             m_stateTimer.start();
         });
@@ -935,6 +959,7 @@ private:
     QSet<QString> m_existing;
     QSet<QString> m_opened; // sessions shown since this chat started
     QSet<QString> m_streamed;
+    QSet<QString> m_done; // finished while another was shown, and not looked at since
     QMap<QString, QString> m_partial; // the reply being written, per session
     QMap<QString, QList<Queued>> m_queue;
     int m_lastQueued = 0;

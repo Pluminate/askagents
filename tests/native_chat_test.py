@@ -187,6 +187,22 @@ def queued_can_be_sent_at_once(work):
     host.chat.leave("")
 
 
+def sessions_say_when_they_are_done(work):
+    def listed(message, session):
+        return next((s for s in message.get("sessions", []) if s["id"] == session), None)
+
+    host = Host(work)
+    host.send(type="send", text="explain this")
+    host.expect(lambda m: m["type"] == "delta")
+    first = [m for m in host.seen if m["type"] == "state" and m["session"]][-1]["session"]
+    host.send(type="new")  # it finishes out of sight
+    host.expect(lambda m: m["type"] == "state" and listed(m, first) and listed(m, first)["done"])
+    host.send(type="open", id=first)
+    host.expect(lambda m: m["type"] == "state" and m["session"] == first and not listed(m, first)["done"])
+    host.send(type="close")
+    host.chat.leave("")
+
+
 def back_to_a_reply_being_written(work):
     host = Host(work)
     host.send(type="send", text="explain this")
