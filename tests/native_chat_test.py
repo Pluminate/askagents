@@ -97,6 +97,16 @@ def conversation(work):
     host.send(type="set", key="effort", value="high")
     host.expect(lambda m: m["type"] == "state" and m["effort"] == "high")
 
+    pictures = [work + "/one.png", work + "/two.png"]
+    for path in pictures:
+        with open(path, "wb") as f:
+            f.write(b"png")
+    host.send(type="send", text="compare [Image #2] with [Image #1]", images=pictures)
+    body = host.expect(lambda m: m["type"] == "item" and m["item"]["kind"] == "user" and "compare" in m["item"]["body"])["item"]["body"]
+    if body.split("\n")[0] != "compare [Image: two.png] with [Image: one.png]":
+        fail("the pictures are not named where they were: " + body)
+    host.idle()
+
     host.send(type="send", text="SLOW")
     host.expect(lambda m: m["type"] == "delta" and "still thinking" in m["text"])
     host.send(type="stop")
@@ -187,6 +197,9 @@ echo '{"number":2877,"title":"Wait for the lock","state":"OPEN","url":"https://g
     host.idle()
     t.script(work, "gh", gh.replace("Wait for the lock", "Renamed on the site"))  # read again on its own
     host.expect(lambda m: m["type"] == "state" and m.get("pr", {}).get("title") == "Renamed on the site")
+    host.send(type="refreshPr")  # by hand: told of though nothing moved
+    host.expect(lambda m: m["type"] == "state" and m.get("prReading"))
+    host.expect(lambda m: m["type"] == "state" and "pr" in m and not m.get("prReading"))
     t.script(work, "gh", "#!/bin/sh\nexit 1\n")
     host.chat.pump(3)
     t.script(work, "gh", gh)

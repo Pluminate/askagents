@@ -250,6 +250,13 @@ public:
         });
     }
 
+    // Asked for by hand: the answer is told of even when nothing is different.
+    void refreshNow() {
+        refresh();
+        m_wanted = true;
+    }
+    bool reading() const { return m_wanted; }
+
     // A run or a push may have changed it.
     void refresh() {
         for (Entry &entry : m_cache) entry.asked = 0;
@@ -276,9 +283,10 @@ private:
     void done(const QString &key, const QJsonObject &pr) {
         Entry &entry = m_cache[key];
         entry.asking = false;
-        if (entry.shown == pr) return;
+        const bool asked = key == m_key && std::exchange(m_wanted, false);
+        const bool same = entry.shown == pr;
         entry.shown = pr;
-        if (key == m_key && changed) changed();
+        if (key == m_key && (asked || !same) && changed) changed();
     }
 
     // A tool that is there but cannot answer: the number, linked, and why. Nothing for a branch.
@@ -286,8 +294,7 @@ private:
         if (!number) return done(key, {});
         // What was read before is better than nothing, after a failure that may pass.
         if (Entry &entry = m_cache[key]; !entry.shown.isEmpty() && !entry.shown.value("unread").toBool()) {
-            entry.asking = false;
-            return;
+            return done(key, entry.shown);
         }
         Facts f;
         f.number = number;
@@ -422,6 +429,7 @@ private:
 
     QHash<QString, Entry> m_cache;
     QString m_key, m_texts;
+    bool m_wanted = false;
     std::unique_ptr<QNetworkAccessManager> m_net;
 };
 

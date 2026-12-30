@@ -193,6 +193,9 @@ private:
             typed(m.value("text").toString().trimmed(), images, m.value("voice").toBool());
         } else if (type == "stop") {
             stop();
+        } else if (type == "refreshPr") {
+            m_prs.refreshNow();
+            sendState();
         } else if (type == "answer") {
             if (const QString request = m.value("id").toString(); !request.isEmpty()) approve(request, m.value("yes").toBool());
             else answer(m.value("yes").toBool());
@@ -395,10 +398,15 @@ private:
 
     void run(const QString &id, const Queued &q) {
         QString prompt = q.text, shown = q.shownAs;
+        // A picture is named where "[Image #1]" stands for it, so the words around it are about it.
         for (qsizetype i = q.images.size(); i-- > 0;) {
-            const QString tag = QStringLiteral("[Image: %1] ").arg(QFileInfo(q.images[i]).fileName());
-            prompt.prepend(tag);
-            if (!shown.isEmpty()) shown.prepend(tag);
+            const QString tag = QStringLiteral("[Image #%1]").arg(i + 1);
+            const QString name = QStringLiteral("[Image: %1]").arg(QFileInfo(q.images[i]).fileName());
+            for (QString *text : {&prompt, &shown}) {
+                if (text == &shown && shown.isEmpty()) continue;
+                if (text->contains(tag)) text->replace(tag, name);
+                else text->prepend(name + QLatin1Char(' '));
+            }
         }
         m_streamed.remove(id);
         m_partial.remove(id);
@@ -1035,6 +1043,7 @@ private:
             }
             m_prs.look(sessionFolder(m_sid), s->title, said);
             if (const QJsonObject pr = m_prs.current(); !pr.isEmpty()) state.insert("pr", pr);
+            if (m_prs.reading()) state.insert("prReading", true);
         }
         send(state);
         showApproval();
