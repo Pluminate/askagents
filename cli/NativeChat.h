@@ -7,9 +7,10 @@
 // To the terminal:  hello, state (the header and the lists), side (changes, media, activity),
 //                   reset (a whole transcript), item, delta, ask
 // From it:          welcome, send, stop, answer, new, open, set, option, addOption, removeOption,
-//                   unqueue (drop a waiting prompt, or take it back to edit), git (pull or push), review, close,
+//                   unqueue (drop a waiting prompt, or take it back to edit), sendNow (stop the
+//                   run and send a waiting prompt at once), git (pull or push), review, close,
 //                   closeSession (to the history), removeSession (from it), renameSession
-// A state that says "rename" comes from a chat that takes renameSession.
+// A state that says "rename" comes from a chat that takes renameSession, "sendNow" likewise.
 // A terminal that says "queue" in its welcome lists the waiting prompts itself, from the state.
 
 #include "harness/GitActions.h"
@@ -188,6 +189,8 @@ private:
             removeOption(m.value("id").toString());
         } else if (type == "unqueue") {
             unqueue(m.value("id").toInt(), m.value("edit").toBool());
+        } else if (type == "sendNow") {
+            sendNow(m.value("id").toInt());
         } else if (type == "git") {
             git(m.value("action").toString());
         } else if (type == "review") {
@@ -258,6 +261,20 @@ private:
         }
     }
 
+    // Cuts the run short for one that was waiting; the others go on waiting behind it.
+    void sendNow(int id) {
+        QList<Queued> &waiting = m_queue[m_sid];
+        const auto found = std::find_if(waiting.begin(), waiting.end(), [id](const Queued &q) { return q.id == id; });
+        if (found == waiting.end()) return sendState(); // it has started meanwhile
+        if (pullingIn(m_sid)) return note("Wait for the pull to finish before sending.");
+        const Queued q = *found;
+        waiting.erase(found);
+        if (busy() || m_asking.contains(m_sid)) halt();
+        if (busy()) m_queue[m_sid].prepend(q); // something is still winding down: it goes first after that
+        else run(m_sid, q);
+        sendState();
+    }
+
     void run(const QString &id, const Queued &q) {
         QString prompt = q.text, shown = q.shownAs;
         for (qsizetype i = q.images.size(); i-- > 0;) {
@@ -276,6 +293,13 @@ private:
         // What was waiting goes back into the box rather than being lost.
         QStringList waiting;
         for (const Queued &q : m_queue.take(m_sid)) waiting << (q.shownAs.isEmpty() ? q.text : q.shownAs);
+        halt();
+        note("Stopped.");
+        if (!waiting.isEmpty()) send({{"type", "draft"}, {"text", waiting.join('\n')}});
+        sendState();
+    }
+
+    void halt() {
         m_asking.remove(m_sid);
         m_partial.remove(m_sid);
         if (m_orch->isSessionRunning(m_sid)) {
@@ -294,9 +318,6 @@ private:
                 m_orch->openSession(m_sid);
             }
         }
-        note("Stopped.");
-        if (!waiting.isEmpty()) send({{"type", "draft"}, {"text", waiting.join('\n')}});
-        sendState();
     }
 
     void answer(bool yes) {
@@ -817,7 +838,8 @@ private:
               {"options", options},
               {"commands", commands},
               {"queue", queue},
-              {"rename", true}};
+              {"rename", true},
+              {"sendNow", true}};
         // Absent outside a repository, and from a pluminate-ai that cannot do it.
         if (inRepository(sessionFolder(m_sid))) {
             state.insert("git", QJsonObject{{"folder", sessionFolder(m_sid)}, {"action", m_gitAction}, {"text", m_gitText}});

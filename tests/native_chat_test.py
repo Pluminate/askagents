@@ -171,6 +171,22 @@ def queued_can_be_edited_and_dropped(work):
     host.chat.leave("")
 
 
+def queued_can_be_sent_at_once(work):
+    host = Host(work, queue=True)
+    host.send(type="send", text="SLOW")
+    host.expect(lambda m: m["type"] == "delta")
+    host.send(type="send", text="SLOW again")
+    host.send(type="send", text="explain this")
+    waiting = host.expect(lambda m: m["type"] == "state" and len(m["queue"]) == 2)["queue"]
+    host.send(type="sendNow", id=waiting[1]["id"])  # it jumps the queue, and the run is cut short
+    state = host.expect(lambda m: m["type"] == "state" and [q["text"] for q in m["queue"]] == ["SLOW again"])
+    if not state["sendNow"]:
+        fail("sending at once was not offered")
+    host.expect(lambda m: m["type"] == "delta" and "The answer has" in m["text"])
+    host.send(type="close")
+    host.chat.leave("")
+
+
 def back_to_a_reply_being_written(work):
     host = Host(work)
     host.send(type="send", text="explain this")
