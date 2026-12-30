@@ -65,6 +65,9 @@ reply=$(run run "hi" --cli agy --yes 2>"$work/err") || fail "run exited $?: $(ca
 run run "hi" --cli agy > "$work/out" 2>&1
 [ $? = 2 ] || fail "no terminal and no --yes should be refused: $(cat "$work/out")"
 
+(export PLUMTERM_NO_AI=1; run run "hi" --cli agy --yes) > "$work/out" 2>&1 && fail "it started in the shell beside a chat"
+grep -q "doesn't start in this terminal" "$work/out" || fail "no reason given: $(cat "$work/out")"
+
 # A non-trivial task is scouted first; the finished scout must not hold the session open.
 start=$(date +%s)
 run run "implement a retry feature with unit tests" --cli agy --yes > /dev/null 2>"$work/err" || fail "scouted run: $(cat "$work/err")"

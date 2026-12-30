@@ -3533,6 +3533,12 @@ int main(int argc, char **argv) {
         return listSessions(dir.canonicalFilePath(), parser.isSet(allOpt), parser.isSet(jsonOpt));
     }
 
+    // PlumTerm marks the shell beside its chat, where a second chat would sit inside the first.
+    if (qEnvironmentVariableIsSet("PLUMTERM_NO_AI")) {
+        err(QStringLiteral("pluminate-ai doesn't start in this terminal. Use the chat beside it, or a new tab."));
+        return Usage;
+    }
+
     Request req;
     req.dir = dir.canonicalFilePath();
     req.review = parser.isSet(reviewOpt);
