@@ -1,5 +1,6 @@
 #include "AiRunner.h"
 
+#include <QJsonDocument>
 #include <QDir>
 #include <QFileInfo>
 #include <QMutex>
