@@ -315,7 +315,10 @@ if "--permission-prompt-tool" in sys.argv:
         "tool_use_id": "t1", "input": {"command": "git push", "description": "Push"}})
     answer = json.loads(sys.stdin.readline())["response"]["response"]["behavior"]
     open(work + "/answers", "a").write(answer + "\n")
-say(type="result", subtype="success", is_error=False, result="It was " + answer + ".", session_id="s1")
+if os.path.exists(work + "/limit"):  # out of usage, right after the answer
+    say(type="result", subtype="error_during_execution", is_error=True, result="You have hit your usage limit", session_id="s1")
+else:
+    say(type="result", subtype="success", is_error=False, result="It was " + answer + ".", session_id="s1")
 sys.stdin.read()  # ends only when its input is closed
 '''
 
@@ -349,6 +352,20 @@ def claude_asks_and_you_answer(work):
         fail("something was answered that nobody clicked")
     host.send(type="close")
     host.chat.leave("")
+
+    # Claude then runs out: another agent would not ask, so none takes the step over.
+    open(work + "/limit", "w").close()
+    host = Host(work, ask=True)
+    host.send(type="set", key="cli", value="claude")
+    host.send(type="send", text="push it")
+    asked = host.expect(lambda m: m["type"] == "ask" and m.get("id"))
+    host.send(type="answer", yes=False, id=asked["id"])
+    host.idle()
+    if any("trying" in m.get("item", {}).get("title", "") for m in host.seen):
+        fail("another agent took over what you denied")
+    host.send(type="close")
+    host.chat.leave("")
+    os.remove(work + "/limit")
 
     host = Host(work)  # a terminal that cannot ask is left as before
     host.send(type="set", key="cli", value="claude")

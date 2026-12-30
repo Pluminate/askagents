@@ -2512,6 +2512,7 @@ void HarnessOrchestrator::handleProcessFinished(const QString &sessionId,
                                                 const AiUsage &usage) {
     if (!m_activeRuns.contains(sessionId)) return;
     const ActiveRun run = m_activeRuns.take(sessionId);
+    const bool refused = run.process && run.process->saidNo();
     if (run.process) run.process->deleteLater();
     notifyRunningCount();
     if (run.phase == RunPhase::Execute || run.phase == RunPhase::Fix) {
@@ -2549,7 +2550,7 @@ void HarnessOrchestrator::handleProcessFinished(const QString &sessionId,
                     .arg(run.toolsUsed.size()));
 
     // Handle rate-limit seamless handoff to another provider!
-    if (run.rateLimitedTriggered && run.phase == RunPhase::Execute) {
+    if (run.rateLimitedTriggered && run.phase == RunPhase::Execute && !refused) {
         const auto installed = AiRunner::detectInstalledClis();
         const auto fallback = ComplexityClassifier::chooseFallbackProvider(run.route.provider, m_config, installed, 0,
                                                                            !imagesIn(run.userPrompt).isEmpty());

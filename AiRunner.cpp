@@ -179,6 +179,7 @@ void AiProcess::start(CliAgent cli, const AiRunOptions &opts) {
     m_pendingUsage = AiUsage();
     m_asked.clear();
     m_refused.clear();
+    m_saidNo = false;
 
     if (AiMockBackend::enabled()) {
         startMock(opts);
@@ -242,7 +243,10 @@ void AiProcess::write(const QJsonObject &message) {
 void AiProcess::answer(const QString &requestId, bool allow) {
     if (!m_asked.contains(requestId)) return;
     const QJsonObject request = m_asked.take(requestId);
-    if (!allow) m_refused << request.value("tool_use_id").toString();
+    if (!allow) {
+        m_refused << request.value("tool_use_id").toString();
+        m_saidNo = true;
+    }
     const QJsonObject response = allow ? QJsonObject{{"behavior", "allow"}, {"updatedInput", request.value("input")}}
                                        : QJsonObject{{"behavior", "deny"}, {"message", "The user said no."}};
     write({{"type", "control_response"},
@@ -266,6 +270,7 @@ void AiProcess::handleControl(const QJsonObject &message) {
         write({{"type", "control_response"},
                {"response", QJsonObject{{"subtype", "error"}, {"request_id", id}, {"error", "Not supported."}}}});
     } else if (tool == "AskUserQuestion") {
+        m_refused << request.value("tool_use_id").toString(); // not worth a note
         refuse("There is no question dialog here. Ask in plain text and wait for the reply.");
     } else {
         m_asked.insert(id, request);
@@ -399,10 +404,10 @@ void AiProcess::handleEvent(const AiEvent &ev) {
         m_pendingUsage = AiUsage();
         m_finished = true;
         m_lastUsage = usage;
-        // What you refused yourself is not news.
-        const bool yours = std::any_of(m_refused.begin(), m_refused.end(),
+        // What was refused here is not news.
+        const bool known = std::any_of(m_refused.begin(), m_refused.end(),
                                        [&ev](const QString &use) { return !use.isEmpty() && ev.detail.contains(use); });
-        if (!ev.tool.isEmpty() && !yours) emit permissionDenied(ev.tool, ev.detail);
+        if (!ev.tool.isEmpty() && !known) emit permissionDenied(ev.tool, ev.detail);
         m_asked.clear();
         if (m_process) m_process->closeWriteChannel(); // or it waits for another message
         emit finished(ev.text, ev.isError, usage);

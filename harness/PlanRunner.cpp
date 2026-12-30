@@ -432,7 +432,8 @@ void HarnessOrchestrator::startStep(const QString &sessionId, int index, const S
         }
     }
 
-    opts.canAsk = m_canAsk && route->provider == CliAgent::Claude;
+    // A step that only looks has nothing to ask for: a write is refused, not offered.
+    opts.canAsk = m_canAsk && route->provider == CliAgent::Claude && step.kind != Kind::Look;
     auto *proc = new AiProcess(this);
     watchAsks(proc, sessionId);
     work.run.process = proc;
@@ -516,6 +517,7 @@ void HarnessOrchestrator::stepFinished(const QString &sessionId, int index, cons
     PlanRun &plan = m_plans[sessionId];
     StepRun work = plan.runs.take(index);
     PlanStep &step = plan.plan.steps[index];
+    const bool refused = work.run.process->saidNo();
     work.run.process->disconnect(this);
     work.run.process->deleteLater();
     if (!s) return;
@@ -550,7 +552,7 @@ void HarnessOrchestrator::stepFinished(const QString &sessionId, int index, cons
         again.failed << agent;
         again.trouble = trouble;
         bool cheap = false;
-        const auto next = work.cheap || unavailable ? stepRoute(*s, plan, step, again.failed, &cheap) : std::nullopt;
+        const auto next = !refused && (work.cheap || unavailable) ? stepRoute(*s, plan, step, again.failed, &cheap) : std::nullopt;
         if (next) {
             TimelineEvent ev = stepEvent(TimelineEventKind::SystemNotice,
                                          QStringLiteral("%1 could not do step %2 · trying %3").arg(cliLabel(agent)).arg(index + 1).arg(cliLabel(next->provider)),

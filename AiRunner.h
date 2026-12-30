@@ -29,6 +29,8 @@ public:
     // The answer to permissionAsked. Nothing is ever allowed without one.
     void answer(const QString &requestId, bool allow);
     bool isAsking(const QString &requestId) const { return m_asked.contains(requestId); }
+    // You denied something in this run: no other agent may carry it on, as it would not ask.
+    bool saidNo() const { return m_saidNo; }
 
 signals:
     void permissionAsked(const QString &requestId, const QString &tool, const QJsonObject &input);
@@ -52,7 +54,8 @@ private:
     void handleControl(const QJsonObject &message);
     void write(const QJsonObject &message);
     QHash<QString, QJsonObject> m_asked; // by request id, what it asked about
-    QStringList m_refused;               // tool uses you said no to
+    QStringList m_refused;               // tool uses refused here, by you or for want of a dialog
+    bool m_saidNo = false;
     void handleEvent(const AiEvent &ev);
     void startMock(const AiRunOptions &opts);
     void playMockStep();
