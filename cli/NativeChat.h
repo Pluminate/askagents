@@ -100,6 +100,14 @@ public:
         openGit();
         openVoice();
         m_prs.changed = [this] { m_stateTimer.start(); };
+        // Checks and reviews move on without anything happening here. PL_AI_PR_EVERY is in seconds.
+        const int every = qEnvironmentVariableIntValue("PL_AI_PR_EVERY");
+        connect(&m_prTimer, &QTimer::timeout, this, [this] {
+            if (m_sid.isEmpty()) return;
+            m_prs.refresh();
+            sendState();
+        });
+        m_prTimer.start((every > 0 ? every : 600) * 1000);
         // Updates come in bursts.
         m_stateTimer.setSingleShot(true);
         m_stateTimer.setInterval(100);
@@ -140,6 +148,7 @@ public:
     // Agents run in their own process groups, so they are stopped by hand.
     void leave() {
         if (std::exchange(m_leaving, true)) return;
+        m_prTimer.stop();
         m_prs.cancel();
         cancelVoice(); // no microphone left on while a merge is being undone
         if (m_git->busy()) m_git->cancel();
@@ -1127,6 +1136,7 @@ private:
     SpeechToText m_speech;
     PullRequest::Watcher m_prs;
     bool m_prBusy = false;
+    QTimer m_prTimer;
     QString m_voice = QStringLiteral("idle");
     int m_percent = 0;
     int m_voiceRun = 0; // tells a late correction from the one awaited

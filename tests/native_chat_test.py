@@ -177,7 +177,7 @@ echo '{"number":2877,"title":"Wait for the lock","state":"OPEN","url":"https://g
     os.system(f"'{work}/bin/gh' < /dev/null")
     project = work + "/proj"
     os.system(f"git -C '{project}' init -q; git -C '{project}' remote add origin git@github.com:acme/app.git")
-    host = Host(work)
+    host = Host(work, env={"PL_AI_PR_EVERY": "2"})
     host.send(type="send", text="explain this")
     host.idle()
     host.send(type="send", text="look at PR 2877")
@@ -185,6 +185,14 @@ echo '{"number":2877,"title":"Wait for the lock","state":"OPEN","url":"https://g
     if pr["number"] != "#2877" or pr["title"] != "Wait for the lock" or "Sonar" not in pr["line"] or not pr["bad"]:
         fail(f"pr: {pr}")
     host.idle()
+    t.script(work, "gh", gh.replace("Wait for the lock", "Renamed on the site"))  # read again on its own
+    host.expect(lambda m: m["type"] == "state" and m.get("pr", {}).get("title") == "Renamed on the site")
+    t.script(work, "gh", "#!/bin/sh\nexit 1\n")
+    host.chat.pump(3)
+    t.script(work, "gh", gh)
+    host.expect(lambda m: m["type"] == "state" and m.get("pr", {}).get("title") == "Wait for the lock")
+    if any(m["type"] == "state" and m.get("pr", {}).get("title") == "Pull request" for m in host.seen):
+        fail("a passing failure wiped what had been read")
     host.send(type="new")
     if "pr" in host.expect(lambda m: m["type"] == "state" and m["session"] == ""):
         fail("the last session's pull request stayed")

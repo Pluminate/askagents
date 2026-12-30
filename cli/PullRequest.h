@@ -2,7 +2,7 @@
 // remote and asked through its own command line: gh for GitHub, glab for GitLab, az for Azure DevOps.
 // Without that tool nothing is shown. Bitbucket has none, so it is read over its API when
 // PL_BITBUCKET_TOKEN is set (with PL_BITBUCKET_EMAIL for an account's API token). Everything is asked
-// without blocking, and only when something has happened: never on a timer.
+// without blocking, when something has happened and every few minutes besides.
 #pragma once
 
 #include <QDateTime>
@@ -284,6 +284,11 @@ private:
     // A tool that is there but cannot answer: the number, linked, and why. Nothing for a branch.
     void unread(const QString &key, const Remote &remote, int number, const QString &hint) {
         if (!number) return done(key, {});
+        // What was read before is better than nothing, after a failure that may pass.
+        if (Entry &entry = m_cache[key]; !entry.shown.isEmpty() && !entry.shown.value("unread").toBool()) {
+            entry.asking = false;
+            return;
+        }
         Facts f;
         f.number = number;
         f.url = pageOf(remote, number);
@@ -291,6 +296,7 @@ private:
         pr.insert("title", QStringLiteral("Pull request"));
         pr.insert("line", hint);
         pr.insert("detail", hint);
+        pr.insert("unread", true);
         done(key, pr);
     }
 
