@@ -93,12 +93,14 @@ inline int numberIn(const QString &text, const Remote &remote) {
     return m.hasMatch() ? m.captured(1).toInt() : 0;
 }
 
-// What the chat shows: "number", "title", "line" under it, "detail" for a tooltip, "url", "bad".
+// What the chat shows: "number", "title", "line" under it, "detail" for a tooltip, "url", "bad", and
+// "bots" and "humans", how many comments each have written (GitHub only; absent when there are none).
 struct Facts {
     int number = 0;
     QString title, state, review, branch, base, author, url;
     QStringList failed;
     int passed = 0, running = 0, additions = -1, deletions = -1, files = -1;
+    int bots = 0, humans = 0; // comments
 };
 
 inline QJsonObject shown(const Facts &f, Host host) {
@@ -119,9 +121,37 @@ inline QJsonObject shown(const Facts &f, Host host) {
     if (!f.branch.isEmpty()) detail << f.branch + QStringLiteral(" → ") + f.base;
     if (!f.author.isEmpty()) detail << QStringLiteral("by ") + f.author;
     for (const QString &name : f.failed) detail << QStringLiteral("Failed: ") + name;
-    return {{"number", (host == Host::GitLab ? QStringLiteral("!") : QStringLiteral("#")) + QString::number(f.number)},
+    if (f.bots || f.humans) detail << QStringLiteral("Comments: %1 by bots, %2 by people").arg(f.bots).arg(f.humans);
+    QJsonObject out{{"number", (host == Host::GitLab ? QStringLiteral("!") : QStringLiteral("#")) + QString::number(f.number)},
             {"title", f.title}, {"line", line.join(QStringLiteral("  ·  "))}, {"detail", detail.join(QLatin1Char('\n'))},
             {"url", f.url}, {"bad", !f.failed.isEmpty() || f.review == QLatin1String("Changes requested")}};
+    if (f.bots || f.humans) {
+        out.insert("bots", f.bots);
+        out.insert("humans", f.humans);
+    }
+    return out;
+}
+
+// Comments on the conversation, on lines of the code, and written with a review. `gh pr view` leaves out
+// the ones on lines, where most are.
+inline const char *kComments =
+    "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){"
+    "comments(last:100){nodes{author{__typename}}} reviews(last:100){nodes{body author{__typename}}} "
+    "reviewThreads(last:100){nodes{comments(first:100){nodes{author{__typename}}}}}}}}";
+
+inline void countComments(const QJsonObject &answer, Facts &f) {
+    const QJsonObject pr = answer.value("data").toObject().value("repository").toObject().value("pullRequest").toObject();
+    const auto count = [&f](const QJsonObject &comment) {
+        ++(comment.value("author").toObject().value("__typename").toString() == QLatin1String("Bot") ? f.bots : f.humans);
+    };
+    const auto nodes = [](const QJsonObject &o, const char *name) { return o.value(name).toObject().value("nodes").toArray(); };
+    for (const QJsonValue &v : nodes(pr, "comments")) count(v.toObject());
+    for (const QJsonValue &v : nodes(pr, "reviews")) { // one with no words is only a verdict
+        if (!v.toObject().value("body").toString().trimmed().isEmpty()) count(v.toObject());
+    }
+    for (const QJsonValue &thread : nodes(pr, "reviewThreads")) {
+        for (const QJsonValue &v : nodes(thread.toObject(), "comments")) count(v.toObject());
+    }
 }
 
 inline QString stateWord(const QString &raw, bool draft) {
@@ -364,12 +394,22 @@ private:
         }
         if (QStandardPaths::findExecutable(program).isEmpty()) return done(key, {});
         const QString hint = QStringLiteral("Could not read it: check that %1 is signed in").arg(program);
-        run(folder, program, args, [this, key, remote, number, hint](bool ok, const QByteArray &out) {
+        run(folder, program, args, [this, key, folder, remote, number, hint](bool ok, const QByteArray &out) {
             if (!ok) return unread(key, remote, number, hint);
             const QJsonDocument doc = QJsonDocument::fromJson(out);
             const QJsonObject o = doc.isArray() ? doc.array().first().toObject() : doc.object();
-            show(key, remote, number, remote.host == Host::GitHub ? fromGitHub(o)
-                     : remote.host == Host::GitLab ? fromGitLab(o) : fromAzure(o, remote));
+            if (remote.host != Host::GitHub) {
+                return show(key, remote, number, remote.host == Host::GitLab ? fromGitLab(o) : fromAzure(o, remote));
+            }
+            Facts f = fromGitHub(o);
+            if (!f.number) return show(key, remote, number, f);
+            const QStringList ask{"api", "graphql", "--hostname", QUrl(remote.web).host(), "-f", QStringLiteral("query=") + kComments,
+                                  "-f", "owner=" + remote.path.section('/', 0, 0), "-f", "repo=" + remote.path.section('/', 1),
+                                  "-F", "number=" + QString::number(f.number)};
+            run(folder, "gh", ask, [this, key, remote, number, f](bool ok, const QByteArray &out) mutable {
+                if (ok) countComments(QJsonDocument::fromJson(out).object(), f); // without them it is still worth showing
+                show(key, remote, number, f);
+            });
         });
     }
 

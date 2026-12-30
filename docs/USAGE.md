@@ -130,7 +130,8 @@ projects' panes of the drawn view. In other terminals, `/plumterm` opens the cha
 `PL_AI_PLUMTERM_TIP=off` hides the line that says so.
 
 When a session is about a pull request (its title or a message names one, such as "PR 2877", or the branch has one open),
-the header shows its title, state, checks and review; click it to open it. The host comes from the git remote and is read
+the header shows its title, state, checks and review, and on GitHub how many comments bots and
+people have written; click it to open it. The host comes from the git remote and is read
 with its own command line, which must be installed and signed in: `gh` (GitHub), `glab` (GitLab) or `az` (Azure DevOps).
 It is read again after each run and push, and every 10 minutes.
 Bitbucket has none: set `PL_BITBUCKET_TOKEN` (and `PL_BITBUCKET_EMAIL` for an account's API token).

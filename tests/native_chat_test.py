@@ -180,6 +180,10 @@ echo '{"event":"result","result":{"status":"SUCCESS"}}'
 
 def pull_request(work):
     gh = """#!/bin/sh
+if [ "$1" = api ]; then
+    echo '{"data":{"repository":{"pullRequest":{"comments":{"nodes":[{"author":{"__typename":"Bot"}}]},"reviews":{"nodes":[{"body":"","author":{"__typename":"User"}},{"body":"ok","author":{"__typename":"User"}}]},"reviewThreads":{"nodes":[{"comments":{"nodes":[{"author":{"__typename":"Bot"}},{"author":null}]}}]}}}}}'
+    exit
+fi
 [ "$3" = 2877 ] || exit 1
 echo '{"number":2877,"title":"Wait for the lock","state":"OPEN","url":"https://github.com/acme/app/pull/2877","statusCheckRollup":[{"context":"Sonar","state":"FAILURE"}]}'
 """
@@ -194,6 +198,8 @@ echo '{"number":2877,"title":"Wait for the lock","state":"OPEN","url":"https://g
     pr = host.expect(lambda m: m["type"] == "state" and "pr" in m)["pr"]
     if pr["number"] != "#2877" or pr["title"] != "Wait for the lock" or "Sonar" not in pr["line"] or not pr["bad"]:
         fail(f"pr: {pr}")
+    if (pr.get("bots"), pr.get("humans")) != (2, 2):
+        fail(f"comments by who wrote them: {pr}")
     host.idle()
     t.script(work, "gh", gh.replace("Wait for the lock", "Renamed on the site"))  # read again on its own
     host.expect(lambda m: m["type"] == "state" and m.get("pr", {}).get("title") == "Renamed on the site")
