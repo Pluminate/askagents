@@ -33,6 +33,7 @@ enum class ReasoningEffort {
 
 struct AiRunOptions {
     QString prompt;
+    QString appendSystemPrompt; // added to the agent's own; Claude only
     QString cwd;
     QString cliSessionId;
     PermissionMode permissionMode = PermissionMode::AutoEdit;

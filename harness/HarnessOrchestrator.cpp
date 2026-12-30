@@ -947,6 +947,19 @@ void HarnessOrchestrator::markSessionRead(const QString &sessionId) {
     }
 }
 
+void HarnessOrchestrator::setSlashCommand(const QString &sessionId, const QString &expanded, const QString &typed) {
+    static const QRegularExpression command(QStringLiteral("^/(?:skills\\s+)?(\\S+)(.*)$"),
+                                            QRegularExpression::DotMatchesEverythingOption);
+    m_slash.remove(sessionId);
+    const auto *s = session(sessionId);
+    const auto match = command.match(typed.trimmed());
+    if (!s || !match.hasMatch()) return;
+    const auto skill = SkillStore(s->projectPath).find(match.captured(1));
+    if (!skill || !skill->userInvocable) return;
+    // Claude knows a plugin's command by its full name only.
+    m_slash.insert(sessionId, {expanded.trimmed(), QLatin1Char('/') + skill->name + match.captured(2)});
+}
+
 bool HarnessOrchestrator::submitPrompt(const QString &sessionId,
                                          const QString &prompt,
                                          int contextChars,
@@ -2003,6 +2016,7 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
 
     // Build shared context packet & common instructions
     QString finalPrompt = sent;
+    QString appendSystemPrompt;
     QString cliSessionId;
     int preambleChars = 0;
     int packetChars = 0;
@@ -2047,7 +2061,14 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
         const QString preamble = InstructionComposer::composePreamble(
             m_config, s->activePresetIds, !s->worktreePath.isEmpty(),
             MemoryStore(s->projectPath).promptText(), SkillStore(s->projectPath).promptText());
-        finalPrompt = InstructionComposer::assemblePrompt(sent, preamble, packet);
+        // A command is only Claude's to run when nothing comes before it, so the rest goes beside it.
+        const auto slash = m_slash.value(sessionId);
+        if (phase == RunPhase::Execute && route.provider == CliAgent::Claude && !slash.second.isEmpty() && slash.first == prompt) {
+            finalPrompt = slash.second;
+            appendSystemPrompt = InstructionComposer::assemblePrompt({}, preamble, packet).trimmed();
+        } else {
+            finalPrompt = InstructionComposer::assemblePrompt(sent, preamble, packet);
+        }
         preambleChars = preamble.size();
         packetChars = packet.size();
         cliSessionId = s->cliSessionIds.value(route.provider);
@@ -2081,6 +2102,7 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
 
     AiRunOptions opts;
     opts.prompt = finalPrompt;
+    opts.appendSystemPrompt = appendSystemPrompt;
     opts.cwd = s->effectiveCwd().isEmpty() ? QDir::currentPath() : s->effectiveCwd();
     opts.cliSessionId = (phase == RunPhase::Review) ? QString() : cliSessionId;
     opts.model = route.model;

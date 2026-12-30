@@ -2198,6 +2198,7 @@ private:
         QStringList unused = attached;
         const QString shown = skill ? withImages(prompt, unused) : QString();
         m_budget.reset(); // read again now
+        if (skill && files.isEmpty()) m_orch->setSlashCommand(id, text, shown);
         return m_orch->submitPrompt(id, text, 0, files, {}, shown);
     }
 

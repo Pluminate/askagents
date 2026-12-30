@@ -172,6 +172,7 @@ QStringList buildCommandArgs(CliAgent cli, const AiRunOptions &opts) {
     switch (cli) {
     case CliAgent::Claude: {
         args << "claude" << "-p" << opts.prompt << "--output-format" << "stream-json" << "--include-partial-messages" << "--verbose";
+        if (!opts.appendSystemPrompt.isEmpty()) args << "--append-system-prompt" << opts.appendSystemPrompt;
         if (!opts.cliSessionId.isEmpty()) {
             args << "--resume" << opts.cliSessionId;
         }

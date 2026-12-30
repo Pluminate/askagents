@@ -101,6 +101,8 @@ void HarnessOrchestrator::planOrRun(const QString &sessionId, const QString &pro
     const QString request = s->pendingPrompt.isEmpty() ? prompt : s->pendingPrompt;
     // These two keep the Git step with /steps off: it checks the outcome and lets the agent run git.
     const bool bareGit = request == QLatin1String("commit") || request == QLatin1String("push");
+    // A command runs as it is: not split into steps, and with nothing scouted ahead of it.
+    if (m_slash.value(sessionId).first == prompt) return beginProposalOrRun(sessionId, prompt, contextChars);
     if (!m_planning || (!m_config.planSteps && !bareGit) || installed.isEmpty()) {
         return scoutTargetFilesIfNeeded(sessionId, prompt, contextChars);
     }

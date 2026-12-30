@@ -10,6 +10,7 @@
 //                   unqueue (drop a waiting prompt, or take it back to edit), sendNow (stop the
 //                   run and send a waiting prompt at once), git (pull or push), review, close,
 //                   closeSession (to the history), removeSession (from it), renameSession
+// An "error" item may name a "command" that the failure asks for, to offer as a button.
 // A listed session may say "waiting" (it needs an answer) or "done" (it finished while another was shown).
 // A state that says "rename" comes from a chat that takes renameSession, "sendNow" likewise.
 // A terminal that says "queue" in its welcome lists the waiting prompts itself, from the state.
@@ -214,9 +215,30 @@ private:
             if (runCommand(name, arg)) return;
             const auto skill = SkillStore(m_options.dir).find(name);
             if (!skill || !skill->userInvocable) return note(QStringLiteral("Unknown command /%1. /help lists them.").arg(name));
+            keepOnClaude(text);
             return submit(SkillStore::expand(*skill, arg), images, text);
         }
         submit(text, images, {});
+    }
+
+    // A command and the answers that follow it belong to one agent, and it is Claude's to run.
+    void keepOnClaude(const QString &command) {
+        const auto installed = AiRunner::detectInstalledClis();
+        if (m_cli || !installed.contains(CliAgent::Claude) || !m_orch->config().isProviderEnabled(CliAgent::Claude)) return;
+        set(QStringLiteral("cli"), cliId(CliAgent::Claude));
+        note(QStringLiteral("Using Claude for %1. The agent picker stays on it.").arg(command.section(QLatin1Char(' '), 0, 0)));
+    }
+
+    // The first of your commands that a message asks for: "run /name first".
+    QString commandIn(const QString &text) const {
+        static const QRegularExpression named(QStringLiteral("(?<![\\w/.~-])/([a-zA-Z0-9][\\w:-]*)(?![\\w/])"));
+        const SkillStore skills(m_options.dir);
+        for (auto it = named.globalMatch(text); it.hasNext();) {
+            const auto match = it.next();
+            if (const auto skill = skills.find(match.captured(1)); skill && skill->userInvocable)
+                return QLatin1Char('/') + skill->name;
+        }
+        return {};
     }
 
     void submit(const QString &text, const QStringList &images, const QString &shownAs) {
@@ -285,6 +307,7 @@ private:
         }
         m_streamed.remove(id);
         m_partial.remove(id);
+        if (q.images.isEmpty()) m_orch->setSlashCommand(id, prompt, shown);
         if (!m_orch->submitPrompt(id, prompt, 0, q.images, {}, shown)) note("The prompt was not sent.");
         sendState();
     }
@@ -593,7 +616,11 @@ private:
             m_gitAction.clear();
             m_gitText.clear();
             if (m_leaving) return QCoreApplication::exit(0);
-            if (!summary.isEmpty()) item(ok ? "note" : "error", ok ? summary : QStringLiteral("Git"), ok ? QString() : summary);
+            if (const QString command = ok ? QString() : commandIn(summary); !command.isEmpty()) {
+                aside({{"kind", "error"}, {"title", "Git"}, {"body", summary}, {"command", command}});
+            } else if (!summary.isEmpty()) {
+                item(ok ? "note" : "error", ok ? summary : QStringLiteral("Git"), ok ? QString() : summary);
+            }
             const QStringList waiting = m_queue.keys();
             for (const QString &id : waiting) drain(id);
             sendState();

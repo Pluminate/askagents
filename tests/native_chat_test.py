@@ -179,10 +179,10 @@ def queued_can_be_sent_at_once(work):
     host.send(type="send", text="explain this")
     waiting = host.expect(lambda m: m["type"] == "state" and len(m["queue"]) == 2)["queue"]
     host.send(type="sendNow", id=waiting[1]["id"])  # it jumps the queue, and the run is cut short
-    state = host.expect(lambda m: m["type"] == "state" and [q["text"] for q in m["queue"]] == ["SLOW again"])
+    host.expect(lambda m: m["type"] == "item" and m["item"]["kind"] == "user" and m["item"]["body"] == "explain this")
+    state = host.expect(lambda m: m["type"] == "state" and [q["text"] for q in m["queue"]] == ["SLOW again"] and m["running"])
     if not state["sendNow"]:
         fail("sending at once was not offered")
-    host.expect(lambda m: m["type"] == "delta" and "The answer has" in m["text"])
     host.send(type="close")
     host.chat.leave("")
 
@@ -199,6 +199,53 @@ def sessions_say_when_they_are_done(work):
     host.expect(lambda m: m["type"] == "state" and listed(m, first) and listed(m, first)["done"])
     host.send(type="open", id=first)
     host.expect(lambda m: m["type"] == "state" and m["session"] == first and not listed(m, first)["done"])
+    host.send(type="close")
+    host.chat.leave("")
+
+
+def commands_reach_claude_as_typed(work):
+    remote, project, other = repository(work)
+    skill = project + "/.claude/skills/check-push"
+    os.makedirs(skill)
+    with open(skill + "/SKILL.md", "w") as f:
+        f.write("---\nname: check-push\ndescription: Ask before a push\n---\nAsk one question.\n")
+    with open(work + "/bin/claude", "w") as f:
+        f.write('#!/bin/sh\nfor a in "$@"; do printf "%s\\0" "$a"; done > "$(dirname "$0")/../claude.args"\n'
+                'echo \'{"type":"system","subtype":"init","session_id":"s1","model":"m"}\'\n'
+                'echo \'{"type":"result","subtype":"success","is_error":false,"result":"Ready?","session_id":"s1"}\'\n')
+    os.chmod(work + "/bin/claude", 0o755)
+    hook = project + "/.git/hooks/pre-push"
+    with open(hook, "w") as f:
+        f.write("#!/bin/sh\necho 'Push blocked: run /check-push first.' >&2\nexit 1\n")
+    os.chmod(hook, 0o755)
+
+    def args():
+        return open(work + "/claude.args").read().split("\0")
+
+    host = Host(work)
+    host.expect(lambda m: m["type"] == "state")
+    open(project + "/mine.txt", "w").write("mine\n")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "mine")
+    host.send(type="git", action="push")
+    refused = host.item("error")
+    if refused.get("command") != "/check-push":
+        fail(f"no command offered for a rejected push: {refused}")
+
+    host.send(type="set", key="cli", value="")  # auto
+    host.expect(lambda m: m["type"] == "state" and m["cli"] == "")
+    host.send(type="send", text="/check-push now")
+    host.expect(lambda m: m["type"] == "state" and m["cli"] == "claude" and m["running"])
+    host.idle()
+    ran = args()
+    if ran[ran.index("-p") + 1] != "/check-push now" or "--append-system-prompt" not in ran:
+        fail(f"the command did not reach Claude as typed: {ran}")
+    host.send(type="send", text="blue")
+    host.expect(lambda m: m["type"] == "state" and m["running"])
+    host.idle()
+    ran = args()
+    if "blue" not in ran[ran.index("-p") + 1] or ran[ran.index("--resume") + 1] != "s1":
+        fail(f"the answer did not go to the same conversation: {ran}")
     host.send(type="close")
     host.chat.leave("")
 
@@ -428,7 +475,7 @@ def options_are_remembered(work):
 
 
 for scenario in (history, pull_and_push, side_pane, no_repository, options_are_remembered, conversation, asks_when_told_to, terminal_goes_away, stop_while_scouting, stop_keeps_what_was_queued,
-                 queued_can_be_edited_and_dropped,
+                 queued_can_be_edited_and_dropped, queued_can_be_sent_at_once, sessions_say_when_they_are_done, commands_reach_claude_as_typed,
                  back_to_a_reply_being_written, prompt_on_the_command_line, no_such_session, no_welcome):
     scenario(t.folder())
     print("PASS", scenario.__name__)

@@ -152,6 +152,10 @@ public:
     // checkout) without running git.
     bool forgetWorktree(const QString &sessionId);
 
+    // The "/name args" that was typed, behind the prompt it was expanded into. Claude is given it as typed,
+    // so that its own command runs, and with it any hook that watches for it. Call before submitPrompt.
+    void setSlashCommand(const QString &sessionId, const QString &expanded, const QString &typed);
+
 signals:
     void sessionsListChanged();
     void memoriesSuggested(int count);
@@ -310,6 +314,7 @@ private:
     // Shared with the hold tokens, which can outlive this object's members.
     // Counts the stops per session, so that work still under way for an earlier request starts nothing.
     QMap<QString, int> m_stops;
+    QMap<QString, std::pair<QString, QString>> m_slash; // by session: the expanded prompt, and the command
     std::shared_ptr<QMap<QString, int>> m_holds = std::make_shared<QMap<QString, int>>();
     std::map<QString, std::unique_ptr<QLockFile>> m_locks;
     std::map<QString, std::weak_ptr<WritingMark>> m_writing; // by session
