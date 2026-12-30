@@ -701,7 +701,7 @@ private:
         case TimelineEventKind::Reasoning: return {};
         case TimelineEventKind::ToolCall:
             if (ev.meta.value("quiet").toBool()) return {};
-            return make("tool", Term::toolLine(ev, m_options.dir, 200, false));
+            return make("tool", Term::toolLine(ev, m_options.dir, 4000, false));
         case TimelineEventKind::ChangesDiff: return changesItem(ev);
         case TimelineEventKind::RouteProposed:
             return make("route", QStringLiteral("%1%2").arg(ev.provider ? cliLabel(*ev.provider) : QStringLiteral("auto"),
