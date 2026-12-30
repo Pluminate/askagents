@@ -218,6 +218,8 @@ def history(work):
     if not listed(state, first)["open"]:
         fail("the session in use is not open")
     host.send(type="removeSession", id=first)  # it is open
+    host.send(type="renameSession", id=first, title="  My   own name ")
+    state_where(host, lambda m: m["title"] == "My own name" and listed(m, first)["title"] == "My own name")
     host.send(type="new")
     state = state_where(host, lambda m: not m["session"])
     if not listed(state, first)["open"]:
@@ -246,6 +248,8 @@ def history(work):
     state = host.expect(lambda m: m["type"] == "state")
     if listed(state, first)["open"]:
         fail("an old session came back as open")
+    host.send(type="renameSession", id=first, title="Renamed in history")
+    state_where(host, lambda m: listed(m, first) and listed(m, first)["title"] == "Renamed in history")
     host.send(type="removeSession", id=first)
     if first not in host.item("note")["title"]:
         fail("no way back was offered")

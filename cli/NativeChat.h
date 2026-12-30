@@ -8,7 +8,8 @@
 //                   reset (a whole transcript), item, delta, ask
 // From it:          welcome, send, stop, answer, new, open, set, option, addOption, removeOption,
 //                   unqueue (drop a waiting prompt, or take it back to edit), git (pull or push), review, close,
-//                   closeSession (to the history), removeSession (from it)
+//                   closeSession (to the history), removeSession (from it), renameSession
+// A state that says "rename" comes from a chat that takes renameSession.
 // A terminal that says "queue" in its welcome lists the waiting prompts itself, from the state.
 
 #include "harness/GitActions.h"
@@ -91,6 +92,11 @@ public:
         connect(m_socket.get(), &QLocalSocket::disconnected, this, [this] { leave(); });
     }
 
+    // The socket says "disconnected" as it is destroyed, after m_git has gone.
+    ~Chat() override {
+        if (m_socket) m_socket->disconnect(this);
+    }
+
     // False when the session asked for cannot be shown.
     bool start() {
         if (!m_options.sessionId.isEmpty()) {
@@ -170,6 +176,8 @@ private:
             closeSession(m.value("id").toString());
         } else if (type == "removeSession") {
             removeSession(m.value("id").toString());
+        } else if (type == "renameSession") {
+            renameSession(m.value("id").toString(), m.value("title").toString().simplified().left(80));
         } else if (type == "set") {
             set(m.value("key").toString(), m.value("value").toString());
         } else if (type == "option") {
@@ -409,6 +417,17 @@ private:
             else note(QStringLiteral("Removed from history: %1 · /resume %2 brings it back for 10 days")
                           .arg(stored ? stored->title : id, id));
         }
+        sendState();
+    }
+
+    // Allowed while it works; a chosen name is never replaced by an automatic one.
+    void renameSession(const QString &id, const QString &title) {
+        const HarnessSessionStore store;
+        const auto stored = store.loadSession(id);
+        const bool here = m_orch->session(id) || (stored && QFileInfo(stored->projectPath).canonicalFilePath() == m_options.dir);
+        if (!here || title.isEmpty()) return sendState();
+        if (!m_orch->session(id) && store.isSessionLocked(id)) note("That session is running in another process.");
+        else m_orch->renameSession(id, title);
         sendState();
     }
 
@@ -797,7 +816,8 @@ private:
               {"sessions", sessions},
               {"options", options},
               {"commands", commands},
-              {"queue", queue}};
+              {"queue", queue},
+              {"rename", true}};
         // Absent outside a repository, and from a pluminate-ai that cannot do it.
         if (inRepository(sessionFolder(m_sid))) {
             state.insert("git", QJsonObject{{"folder", sessionFolder(m_sid)}, {"action", m_gitAction}, {"text", m_gitText}});
