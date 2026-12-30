@@ -223,7 +223,19 @@ private:
         });
         connect(&m_recorder, &VoiceRecorder::failed, this, [this](const QString &why) { voiceIs("idle", {{"problem", why}}); });
         connect(&m_speech, &SpeechToText::failed, this, [this](const QString &why) { voiceIs("idle", {{"problem", why}}); });
-        connect(&m_speech, &SpeechToText::done, this, [this](const QString &text) { voiceIs("idle", {{"text", text}}); });
+        // The misheard words are put right from the conversation, as in the drawn chat.
+        connect(&m_speech, &SpeechToText::done, this, [this](const QString &text) {
+            if (qgetenv("PL_AI_VOICE_CORRECT") == "off") return voiceIs("idle", {{"text", text}});
+            const int run = ++m_voiceRun;
+            // Whichever comes first, the answer or the limit; neither after a cancel.
+            const auto write = [this, run](const QString &result) {
+                if (run != m_voiceRun) return;
+                ++m_voiceRun;
+                voiceIs("idle", {{"text", result}});
+            };
+            QTimer::singleShot(20000, this, [write, text] { write(text); });
+            m_orch->correctTranscript(m_sid, text, QString(), write);
+        });
         connect(&m_speech, &SpeechToText::downloadProgress, this, [this](qint64 received, qint64 total) {
             const int percent = total > 0 ? int(received * 100 / total) : 0;
             if (percent != std::exchange(m_percent, percent)) voiceIs("downloading", {{"percent", percent}});
@@ -265,6 +277,7 @@ private:
     void cancelVoice() {
         m_recorder.cancel();
         m_speech.cancel();
+        ++m_voiceRun;
         m_voice = QStringLiteral("idle");
     }
 
@@ -1047,6 +1060,7 @@ private:
     SpeechToText m_speech;
     QString m_voice = QStringLiteral("idle");
     int m_percent = 0;
+    int m_voiceRun = 0; // tells a late correction from the one awaited
     std::unique_ptr<QLocalSocket> m_socket;
     std::unique_ptr<HarnessOrchestrator> m_orch;
     QString m_sid; // empty until the first prompt, so leaving at once leaves nothing behind

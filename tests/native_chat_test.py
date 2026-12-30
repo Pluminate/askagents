@@ -125,7 +125,14 @@ def voice(work):
         f.write("explain the build\n")
     with open(work + "/model.bin", "w") as f:
         f.write("dummy")
-    host = Host(work, env={"PL_AI_WHISPER_MODEL": work + "/model.bin"})
+    with open(work + "/bin/agy") as f:
+        usual = f.read()
+    t.script(work, "agy", """#!/bin/sh
+echo '{"event":"init","conversation_id":"fake"}'
+echo '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"explain the Build."}}'
+echo '{"event":"result","result":{"status":"SUCCESS"}}'
+""")
+    host = Host(work, env={"PL_AI_WHISPER_MODEL": work + "/model.bin", "PL_AI_VOICE_CORRECT": "on"})
     if not host.expect(lambda m: m["type"] == "state")["voice"]:
         fail("voice was not offered")
 
@@ -138,7 +145,7 @@ def voice(work):
     host.send(type="voice", action="stop")
     voice_is("transcribing")
     heard = voice_is("idle")
-    if heard.get("text") != "explain the build":
+    if heard.get("text") != "explain the Build.":  # put right by the agent
         fail(f"heard: {heard}")
     if any(m["type"] == "item" and m["item"]["kind"] == "user" for m in host.seen):
         fail("what was said was sent without being asked to")
@@ -158,6 +165,7 @@ def voice(work):
         time.sleep(0.1)
     else:
         fail("a recorder is still running")
+    t.script(work, "agy", usual)
 
 
 def terminal_goes_away(work):
