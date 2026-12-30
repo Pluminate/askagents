@@ -2350,7 +2350,10 @@ private:
 #elif defined(_WIN32)
         Q_UNUSED(allowLite)
         const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
-        if (!localAppData.isEmpty()) candidates << QDir(localAppData).filePath(QStringLiteral("Pluminate/pluminate.exe"));
+        if (!localAppData.isEmpty()) {
+            candidates << QDir(localAppData).filePath(QStringLiteral("Programs/Pluminate/pluminate.exe"))
+                       << QDir(localAppData).filePath(QStringLiteral("Pluminate/pluminate.exe"));
+        }
 #else
         Q_UNUSED(allowLite)
         if (const QString onPath = QStandardPaths::findExecutable(QStringLiteral("pluminate")); !onPath.isEmpty())

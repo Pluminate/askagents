@@ -23,8 +23,12 @@ inline QString installed() {
     }
     return {};
 #elif defined(Q_OS_WIN)
-    const QString exe = qEnvironmentVariable("LOCALAPPDATA") + QStringLiteral("/PlumTerm/plumterm.exe");
-    return QFileInfo(exe).isFile() ? exe : QStandardPaths::findExecutable(QStringLiteral("plumterm"));
+    const QString base = qEnvironmentVariable("LOCALAPPDATA");
+    for (const char *path : {"/Programs/PlumTerm/plumterm.exe", "/PlumTerm/plumterm.exe"}) {
+        const QString exe = base + QLatin1String(path);
+        if (QFileInfo(exe).isFile()) return exe;
+    }
+    return QStandardPaths::findExecutable(QStringLiteral("plumterm"));
 #else
     return QStandardPaths::findExecutable(QStringLiteral("plumterm"));
 #endif
