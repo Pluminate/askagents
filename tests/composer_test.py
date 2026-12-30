@@ -150,7 +150,7 @@ class Chat:
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             # The shell outlives the chat to report how it left the terminal.
-            script = 'trap "" INT TERM; "$0" -C "$1" --cli agy ' + extra + '; stty -a > "$2"'
+            script = 'trap "" INT TERM; "$0" -C "$1" --cli agy ' + extra + '; echo $? > "$2.code"; stty -a > "$2"'
             os.execve("/bin/sh", ["sh", "-c", script, BINARY, work + "/proj", self.stty], env)
         self.resize(cols, high)
 

@@ -123,6 +123,9 @@ def terminal_goes_away(work):
     host.expect(lambda m: m["type"] == "delta")
     host.peer.close()
     host.chat.leave("")  # fails unless the program ends and the terminal is as it was
+    with open(host.chat.stty + ".code") as f:
+        if (code := f.read().strip()) != "0":
+            fail("it did not leave cleanly: " + code)
 
 
 def stop_while_scouting(work):
@@ -195,6 +198,9 @@ def no_such_session(work):
     host = Host(work, args="resume s-nothing")
     host.chat.expect(r"No session 's-nothing'")
     host.chat.leave("")
+    with open(host.chat.stty + ".code") as f:
+        if int(f.read()) >= 128:
+            fail("it crashed on the way out")
 
 
 def no_welcome(work):

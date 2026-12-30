@@ -720,7 +720,7 @@ private:
         case TimelineEventKind::Reasoning: return {};
         case TimelineEventKind::ToolCall:
             if (ev.meta.value("quiet").toBool()) return {};
-            return make("tool", Term::toolLine(ev, m_options.dir, 4000, false));
+            return make("tool", Term::toolLine(ev, m_options.dir, 200, false));
         case TimelineEventKind::ChangesDiff: return changesItem(ev);
         case TimelineEventKind::RouteProposed:
             return make("route", QStringLiteral("%1%2").arg(ev.provider ? cliLabel(*ev.provider) : QStringLiteral("auto"),
@@ -846,7 +846,7 @@ private:
             for (qsizetype i = s->timeline.size(); i-- > 0 && activity.size() < 300;) {
                 const TimelineEvent &ev = s->timeline[i];
                 if (ev.kind == TimelineEventKind::ToolCall) {
-                    if (!ev.meta.value("quiet").toBool()) activity.prepend(Term::toolLine(ev, m_options.dir, 200, false));
+                    if (!ev.meta.value("quiet").toBool()) activity.prepend(Term::toolLine(ev, m_options.dir, 4000, false)); // the pane opens a line in full
                 } else if (ev.kind != TimelineEventKind::UserMessage && ev.kind != TimelineEventKind::AssistantText
                            && ev.kind != TimelineEventKind::Reasoning && !ev.title.isEmpty()) {
                     activity.prepend(ev.title);
