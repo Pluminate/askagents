@@ -386,8 +386,9 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","sessi
     host.send(type="set", key="cli", value="claude")
     for voice in (True, False):
         host.send(type="send", text="explain the built", voice=voice)
-        if host.item("user")["body"] != "explain the built":
-            fail("what you see is what you said")
+        item = host.item("user")
+        if item["body"] != "explain the built" or item.get("voice", False) != voice:
+            fail(f"what you see is what you said, marked if spoken: {item}")
         host.idle()
         sent = open(work + "/claude.args").read()
         if ("dictated" in sent) != voice:

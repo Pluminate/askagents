@@ -1043,6 +1043,7 @@ bool HarnessOrchestrator::submitPrompt(const QString &sessionId,
     userEv.timestampMs = s->updatedMs;
     userEv.kind = TimelineEventKind::UserMessage;
     userEv.title = QStringLiteral("You");
+    if (m_dictated.contains(sessionId)) userEv.meta["voice"] = true; // the chat shows a microphone on it
     QStringList scopeLines;
     if (!attachedPaths.isEmpty()) {
         scopeLines << QStringLiteral("Attached: ") + attachedPaths.join(QStringLiteral(", "));

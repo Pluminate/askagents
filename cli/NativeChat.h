@@ -875,7 +875,11 @@ private:
             return QJsonObject{{"kind", kind}, {"title", title}, {"body", body}};
         };
         switch (ev.kind) {
-        case TimelineEventKind::UserMessage: return make("user", {}, ev.body);
+        case TimelineEventKind::UserMessage: {
+            QJsonObject item = make("user", {}, ev.body);
+            if (ev.meta.value("voice").toBool()) item.insert("voice", true);
+            return item;
+        }
         case TimelineEventKind::AssistantText: return make("assistant", ev.meta.value("whole").toBool() ? ev.title : QString(), ev.body);
         case TimelineEventKind::Reasoning: return {};
         case TimelineEventKind::ToolCall:
