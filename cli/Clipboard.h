@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QFile>
+#include <QDir>
+#include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QStandardPaths>
@@ -62,7 +64,33 @@ inline bool copyText(const QString &text) {
 #ifdef __APPLE__
 QStringList clipboardImages(const QString &savePath); // Clipboard_mac.mm
 #elif defined(_WIN32)
-inline QStringList clipboardImages(const QString &) { return {}; }
+inline QStringList clipboardImages(const QString &savePath) {
+    // PowerShell, which every Windows has: the console program links no image library of its own.
+    static const char script[] =
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;"
+        "$c=[System.Windows.Forms.Clipboard];"
+        "if($c::ContainsFileDropList()){$c::GetFileDropList()}"
+        "elseif($c::ContainsImage()){$c::GetImage().Save($env:PL_PASTE,[System.Drawing.Imaging.ImageFormat]::Png);$env:PL_PASTE}";
+    const QString tool = QStandardPaths::findExecutable(QStringLiteral("powershell"));
+    if (tool.isEmpty()) return {};
+    QProcess paste;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("PL_PASTE"), QDir::toNativeSeparators(savePath)); // never part of the script
+    paste.setProcessEnvironment(env);
+    paste.setStandardInputFile(QProcess::nullDevice());
+    paste.start(tool, {QStringLiteral("-NoProfile"), QStringLiteral("-NonInteractive"), QStringLiteral("-STA"),
+                       QStringLiteral("-Command"), QString::fromLatin1(script)});
+    if (!paste.waitForFinished(10000) || paste.exitCode() != 0) return {};
+    QStringList images;
+    static const QStringList kinds{"png", "jpg", "jpeg", "gif", "webp", "bmp"};
+    const QStringList lines = QString::fromUtf8(paste.readAllStandardOutput()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    for (const QString &line : lines) {
+        const QFileInfo file(line.trimmed());
+        if (file.isFile() && kinds.contains(file.suffix().toLower())) images << file.absoluteFilePath();
+    }
+    return images;
+}
 #else
 inline QStringList clipboardImages(const QString &savePath) {
     const bool wayland = qEnvironmentVariableIsSet("WAYLAND_DISPLAY");

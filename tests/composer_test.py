@@ -1635,6 +1635,15 @@ esac
 """
 
 
+def alt_v(work):
+    """Alt-V pastes the clipboard's image as Ctrl-V does, where the terminal keeps that one."""
+    chat = Chat(work)
+    chat.expect(r"│ > Ask anything")
+    chat.send("\x1bv", 1)
+    chat.expect(r"(?i)no image")
+    chat.leave()
+
+
 def voice(work):
     """What is said is written into the box, for the user to send; no recorder is left behind."""
     for name, text in (("sox", FAKE_SOX), ("whisper-cli", FAKE_WHISPER)):
@@ -2089,7 +2098,7 @@ def buttons(work):
 def main():
     # Side by side, each with its own folder, as they mostly wait.
     sections = {}
-    for section in (basics, agents, tabs, parallel, pages, extras, options, during, copying, commits, splits, scrolling, history, switching, beside, voice, skills, buttons):
+    for section in (basics, agents, tabs, parallel, pages, extras, options, during, copying, commits, splits, scrolling, history, switching, beside, voice, skills, buttons, alt_v):
         pid = os.fork()
         if pid == 0:
             work = folder()

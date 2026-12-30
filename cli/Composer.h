@@ -214,7 +214,7 @@ public:
     std::function<QString()> suggestion;   // ghost text shown when the box is empty and idle; Tab or → accepts
     std::function<QList<Button>()> status; // the facts under the box, the most telling first
     std::function<QString(const QString &)> onPaste; // what to insert for a paste
-    std::function<void()> onPasteImage;    // Ctrl-V, or a paste with no text in it
+    std::function<void()> onPasteImage;    // Ctrl-V, Alt-V, or a paste with no text in it
     std::function<void()> onVoice;         // Ctrl-R, to start recording and again to stop
     std::function<bool()> onEnter;         // true: Enter was taken, and nothing is sent yet
     std::function<QStringList()> queued;
@@ -1851,7 +1851,7 @@ private:
                 if (m_question.isEmpty() && m_choices.isEmpty() && onVoice) onVoice();
                 return true;
             }
-            if (code == "118;9u" || code == "27;9;118~" || code == "118;9~") {
+            if (code == "118;9u" || code == "27;9;118~" || code == "118;9~" || code == "118;3u" || code == "27;3;118~") {
                 m_kept = {};
                 if (m_question.isEmpty() && m_choices.isEmpty() && onPasteImage) {
                     m_lastPasteAge.start();
@@ -1875,7 +1875,10 @@ private:
         if (second == '\r' || second == '\n') insert(U'\n');
         else if (second == 'b') wordLeft();
         else if (second == 'f') wordRight();
-        else if (second == 0x7f) deleteWord();
+        else if (second == 'v' && onPasteImage) { // Alt-V, where the terminal keeps Ctrl-V for itself
+            m_lastPasteAge.start();
+            onPasteImage();
+        } else if (second == 0x7f) deleteWord();
         return true;
     }
 
