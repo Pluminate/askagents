@@ -14,6 +14,8 @@
 // A state that says "voice" comes from a chat that takes voice, and answers with voice messages:
 // status recording, transcribing, downloading (percent) or idle, and then text, or problem (with
 // "download" when the model is all that is missing).
+// A terminal that says "ask" in its welcome is given Claude's approval requests: an "ask" with an "id",
+// a "detail" and the two button labels, answered with that id. An "ask" with no question takes it away.
 // An "error" item may name a "command" that the failure asks for, to offer as a button.
 // A listed session may say "waiting" (it needs an answer) or "done" (it finished while another was shown).
 // A state that says "rename" comes from a chat that takes renameSession, "sendNow" likewise.
@@ -83,6 +85,7 @@ inline std::unique_ptr<QLocalSocket> connectToTerminal() {
     const QJsonObject reply = QJsonDocument::fromJson(socket->readLine()).object();
     if (reply.value("type").toString() != QLatin1String("welcome") || reply.value("v").toInt() != kProtocol) return nullptr;
     socket->setProperty("queue", reply.value("queue").toBool());
+    socket->setProperty("ask", reply.value("ask").toBool());
     return socket;
 }
 
@@ -178,7 +181,8 @@ private:
         } else if (type == "stop") {
             stop();
         } else if (type == "answer") {
-            answer(m.value("yes").toBool());
+            if (const QString request = m.value("id").toString(); !request.isEmpty()) approve(request, m.value("yes").toBool());
+            else answer(m.value("yes").toBool());
         } else if (type == "new") {
             newSession();
         } else if (type == "open") {
@@ -419,6 +423,32 @@ private:
                 m_orch->openSession(m_sid);
             }
         }
+    }
+
+    // Only ever from your click: the request is the project's own rule asking you.
+    void approve(const QString &request, bool yes) {
+        m_orch->answerPermission(request, yes);
+        if (request == m_shownAsk) m_shownAsk.clear(); // its card is gone
+        sendState();
+    }
+
+    bool awaitsApproval(const QString &session) const {
+        return std::any_of(m_approvals.begin(), m_approvals.end(), [&](const Approval &a) {
+            return a.session == session && m_orch->isAsking(a.request);
+        });
+    }
+
+    // The oldest request of the session on screen, one at a time.
+    void showApproval() {
+        m_approvals.removeIf([this](const Approval &a) { return !m_orch->isAsking(a.request); });
+        const auto first = std::find_if(m_approvals.begin(), m_approvals.end(),
+                                        [this](const Approval &a) { return a.session == m_sid; });
+        const QString request = first == m_approvals.end() ? QString() : first->request;
+        if (request == m_shownAsk) return;
+        m_shownAsk = request;
+        if (request.isEmpty()) return send({{"type", "ask"}, {"question", QString()}});
+        send({{"type", "ask"}, {"id", request}, {"question", first->question}, {"detail", first->detail},
+              {"yes", QStringLiteral("Allow")}, {"no", QStringLiteral("Deny")}});
     }
 
     void answer(bool yes) {
@@ -882,6 +912,8 @@ private:
         // A reply still being written is not in the transcript yet.
         if (const QString partial = m_partial.value(m_sid); !partial.isEmpty()) send({{"type", "delta"}, {"text", partial}});
         if (m_asking.contains(m_sid)) ask(*m_asking.value(m_sid));
+        m_shownAsk.clear(); // the transcript was drawn afresh, and the request with it
+        showApproval();
     }
 
     // Something to approve, or a reply that ended by asking.
@@ -921,8 +953,9 @@ private:
         std::sort(mine.begin(), mine.end(), [](const SessionSummary &a, const SessionSummary &b) { return a.updatedMs > b.updatedMs; });
         QJsonArray sessions;
         for (const SessionSummary &summary : std::as_const(mine)) {
-            const bool running = m_orch->isSessionBusy(summary.id), open = isOpen(summary);
-            const bool waiting = !running && open && waitingForUser(summary.id);
+            const bool asks = awaitsApproval(summary.id); // the run stands still until you answer
+            const bool running = !asks && m_orch->isSessionBusy(summary.id), open = isOpen(summary);
+            const bool waiting = asks || (!running && open && waitingForUser(summary.id));
             sessions << QJsonObject{{"id", summary.id}, {"title", summary.title}, {"updated", summary.updatedMs},
                                     {"running", running}, {"open", open}, {"waiting", waiting},
                                     {"done", !running && !waiting && open && m_done.contains(summary.id)}};
@@ -974,6 +1007,7 @@ private:
             state.insert("git", QJsonObject{{"folder", sessionFolder(m_sid)}, {"action", m_gitAction}, {"text", m_gitText}});
         }
         send(state);
+        showApproval();
         sendSide(s);
     }
 
@@ -1026,6 +1060,18 @@ private:
             if (ev.kind == TimelineEventKind::AssistantText && m_streamed.contains(id) && !ev.meta.value("whole").toBool()) return;
             if (const QJsonObject o = shown(ev); !o.isEmpty()) send({{"type", "item"}, {"item", o}});
         });
+        orch->setCanAsk(m_socket->property("ask").toBool());
+        connect(orch, &HarnessOrchestrator::permissionAsked, this,
+                [this](const QString &session, const QString &request, const QString &tool, const QJsonObject &input) {
+            const QString command = input.value("command").toString();
+            m_approvals << Approval{session, request,
+                                    QStringLiteral("Claude asks to use %1%2").arg(tool, input.contains("description")
+                                        ? QStringLiteral(": ") + input.value("description").toString() : QString()),
+                                    !command.isEmpty() ? command
+                                                       : QString::fromUtf8(QJsonDocument(input).toJson(QJsonDocument::Indented))};
+            m_stateTimer.start();
+        });
+        connect(orch, &HarnessOrchestrator::askWithdrawn, this, [this] { m_stateTimer.start(); });
         connect(orch, &HarnessOrchestrator::routeProposed, this, [this](const QString &id, const RouteProposal &proposal) {
             // Answered from the event loop, after the orchestrator has finished proposing.
             QTimer::singleShot(0, this, [this, id, proposal] {
@@ -1071,6 +1117,11 @@ private:
     QSet<QString> m_existing;
     QSet<QString> m_opened; // sessions shown since this chat started
     QSet<QString> m_streamed;
+    struct Approval {
+        QString session, request, question, detail;
+    };
+    QList<Approval> m_approvals;
+    QString m_shownAsk; // the request on the card
     QSet<QString> m_done; // finished while another was shown, and not looked at since
     QMap<QString, QString> m_partial; // the reply being written, per session
     QMap<QString, QList<Queued>> m_queue;

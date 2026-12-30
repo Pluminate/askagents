@@ -432,7 +432,9 @@ void HarnessOrchestrator::startStep(const QString &sessionId, int index, const S
         }
     }
 
+    opts.canAsk = m_canAsk && route->provider == CliAgent::Claude;
     auto *proc = new AiProcess(this);
+    watchAsks(proc, sessionId);
     work.run.process = proc;
     work.run.phase = RunPhase::Execute;
     work.run.route = *route;

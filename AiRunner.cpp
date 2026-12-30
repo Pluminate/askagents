@@ -177,6 +177,8 @@ void AiProcess::start(CliAgent cli, const AiRunOptions &opts) {
     m_finished = false;
     m_lastUsage = AiUsage();
     m_pendingUsage = AiUsage();
+    m_asked.clear();
+    m_refused.clear();
 
     if (AiMockBackend::enabled()) {
         startMock(opts);
@@ -208,7 +210,9 @@ void AiProcess::start(CliAgent cli, const AiRunOptions &opts) {
     // interactive stdin. `opencode run` reads stdin to EOF even when the prompt
     // is passed on the command line, so an open QProcess stdin pipe makes it
     // hang forever at 0% CPU with no output.
-    m_process->setStandardInputFile(QProcess::nullDevice());
+    // Claude asking for approvals is the exception: the prompt and the answers go over that pipe.
+    const bool asks = opts.canAsk && cli == CliAgent::Claude;
+    if (!asks) m_process->setStandardInputFile(QProcess::nullDevice());
 
 #if defined(Q_OS_UNIX)
     m_process->setChildProcessModifier([] {
@@ -228,6 +232,45 @@ void AiProcess::start(CliAgent cli, const AiRunOptions &opts) {
     m_process->start(AiRunner::resolveLoginShell(), {QStringLiteral("-lc"), buildCommandLine(cli, opts)});
 #endif
     m_pgid = m_process->processId();
+    if (asks) write({{"type", "user"}, {"message", QJsonObject{{"role", "user"}, {"content", opts.prompt}}}});
+}
+
+void AiProcess::write(const QJsonObject &message) {
+    if (m_process) m_process->write(QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n');
+}
+
+void AiProcess::answer(const QString &requestId, bool allow) {
+    if (!m_asked.contains(requestId)) return;
+    const QJsonObject request = m_asked.take(requestId);
+    if (!allow) m_refused << request.value("tool_use_id").toString();
+    const QJsonObject response = allow ? QJsonObject{{"behavior", "allow"}, {"updatedInput", request.value("input")}}
+                                       : QJsonObject{{"behavior", "deny"}, {"message", "The user said no."}};
+    write({{"type", "control_response"},
+           {"response", QJsonObject{{"subtype", "success"}, {"request_id", requestId}, {"response", response}}}});
+}
+
+void AiProcess::handleControl(const QJsonObject &message) {
+    const QString type = message.value("type").toString(), id = message.value("request_id").toString();
+    if (type == "control_cancel_request") {
+        if (m_asked.remove(id)) emit askWithdrawn();
+        return;
+    }
+    const QJsonObject request = message.value("request").toObject();
+    const QString tool = request.value("tool_name").toString();
+    const auto refuse = [this, id](const QString &why) {
+        const QJsonObject response{{"behavior", "deny"}, {"message", why}};
+        const QJsonObject body{{"subtype", "success"}, {"request_id", id}, {"response", response}};
+        write({{"type", "control_response"}, {"response", body}});
+    };
+    if (request.value("subtype").toString() != "can_use_tool") {
+        write({{"type", "control_response"},
+               {"response", QJsonObject{{"subtype", "error"}, {"request_id", id}, {"error", "Not supported."}}}});
+    } else if (tool == "AskUserQuestion") {
+        refuse("There is no question dialog here. Ask in plain text and wait for the reply.");
+    } else {
+        m_asked.insert(id, request);
+        emit permissionAsked(id, tool, request.value("input").toObject());
+    }
 }
 
 void AiProcess::startMock(const AiRunOptions &opts) {
@@ -273,6 +316,7 @@ void AiProcess::cancel() {
         m_finished = true;
         emit finished(QStringLiteral("Cancelled"), true, AiUsage());
     }
+    m_asked.clear();
     if (!m_process) return;
 
     if (m_process->state() != QProcess::NotRunning) {
@@ -315,6 +359,9 @@ void AiProcess::handleReadyReadStandardError() {
 }
 
 void AiProcess::processLine(const QString &line) {
+    if (m_cli == CliAgent::Claude && line.startsWith(QLatin1String("{\"type\":\"control_"))) {
+        return handleControl(QJsonDocument::fromJson(line.toUtf8()).object());
+    }
     const auto evOpt = parseLine(m_cli, line);
     if (evOpt.has_value()) handleEvent(evOpt.value());
 }
@@ -352,7 +399,12 @@ void AiProcess::handleEvent(const AiEvent &ev) {
         m_pendingUsage = AiUsage();
         m_finished = true;
         m_lastUsage = usage;
-        if (!ev.tool.isEmpty()) emit permissionDenied(ev.tool, ev.detail);
+        // What you refused yourself is not news.
+        const bool yours = std::any_of(m_refused.begin(), m_refused.end(),
+                                       [&ev](const QString &use) { return !use.isEmpty() && ev.detail.contains(use); });
+        if (!ev.tool.isEmpty() && !yours) emit permissionDenied(ev.tool, ev.detail);
+        m_asked.clear();
+        if (m_process) m_process->closeWriteChannel(); // or it waits for another message
         emit finished(ev.text, ev.isError, usage);
         break;
     }

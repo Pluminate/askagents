@@ -947,6 +947,24 @@ void HarnessOrchestrator::markSessionRead(const QString &sessionId) {
     }
 }
 
+void HarnessOrchestrator::watchAsks(AiProcess *process, const QString &sessionId) {
+    connect(process, &AiProcess::permissionAsked, this,
+            [this, sessionId, process](const QString &requestId, const QString &tool, const QJsonObject &input) {
+        m_asks.insert(requestId, process);
+        emit permissionAsked(sessionId, requestId, tool, input);
+    });
+    connect(process, &AiProcess::askWithdrawn, this, &HarnessOrchestrator::askWithdrawn);
+}
+
+void HarnessOrchestrator::answerPermission(const QString &requestId, bool allow) {
+    if (const QPointer<AiProcess> process = m_asks.take(requestId)) process->answer(requestId, allow);
+}
+
+bool HarnessOrchestrator::isAsking(const QString &requestId) const {
+    const QPointer<AiProcess> process = m_asks.value(requestId);
+    return process && process->isAsking(requestId);
+}
+
 void HarnessOrchestrator::setSlashCommand(const QString &sessionId, const QString &expanded, const QString &typed) {
     static const QRegularExpression command(QStringLiteral("^/(?:skills\\s+)?(\\S+)(.*)$"),
                                             QRegularExpression::DotMatchesEverythingOption);
@@ -2103,6 +2121,7 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
     AiRunOptions opts;
     opts.prompt = finalPrompt;
     opts.appendSystemPrompt = appendSystemPrompt;
+    opts.canAsk = m_canAsk && route.provider == CliAgent::Claude && (phase == RunPhase::Execute || phase == RunPhase::Fix);
     opts.cwd = s->effectiveCwd().isEmpty() ? QDir::currentPath() : s->effectiveCwd();
     opts.cliSessionId = (phase == RunPhase::Review) ? QString() : cliSessionId;
     opts.model = route.model;
@@ -2116,6 +2135,7 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
         : permissionModeFromString(QSettings().value("ai/permissionMode", "autoEdit").toString());
 
     auto *proc = new AiProcess(this);
+    watchAsks(proc, sessionId);
     ActiveRun run;
     run.process = proc;
     run.hold = holdSession(sessionId);

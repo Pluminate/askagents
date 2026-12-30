@@ -41,6 +41,7 @@ struct AiRunOptions {
     QString model;
     ReasoningEffort reasoningEffort = ReasoningEffort::Default;
     QString apiKey;
+    bool canAsk = false; // Claude only: approvals it needs are asked for over stdin, and the run waits
     bool showThinking = false; // asks the agents that keep their thinking to themselves
 };
 

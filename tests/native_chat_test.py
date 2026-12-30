@@ -11,7 +11,7 @@ def fail(message):
 
 
 class Host:
-    def __init__(self, work, welcome=True, mode="auto", args="", queue=False, env=None):
+    def __init__(self, work, welcome=True, mode="auto", args="", queue=False, env=None, ask=False):
         self.path = tempfile.mktemp(prefix="plchat-")  # short: a socket path has little room
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(self.path)
@@ -30,7 +30,7 @@ class Host:
         if hello != {"type": "hello", "v": 1, "token": "token-1"}:
             fail(f"hello: {hello}")
         if welcome:
-            self.send(type="welcome", v=1, queue=queue)
+            self.send(type="welcome", v=1, queue=queue, ask=ask)
 
     def send(self, **message):
         self.peer.sendall(json.dumps(message).encode() + b"\n")
@@ -301,6 +301,63 @@ def commands_reach_claude_as_typed(work):
     host.chat.leave("")
 
 
+# A Claude that needs an approval: it asks, then waits on stdin for the answer.
+ASKING_CLAUDE = r'''#!/usr/bin/env python3
+import json, os, sys
+work = os.path.dirname(os.path.abspath(sys.argv[0])) + "/.."
+def say(**m):
+    print(json.dumps(m, separators=(",", ":")), flush=True)
+say(type="system", subtype="init", session_id="s1", model="m")
+answer = "not asked"
+if "--permission-prompt-tool" in sys.argv:
+    sys.stdin.readline()  # the prompt
+    say(type="control_request", request_id="r1", request={"subtype": "can_use_tool", "tool_name": "Bash",
+        "tool_use_id": "t1", "input": {"command": "git push", "description": "Push"}})
+    answer = json.loads(sys.stdin.readline())["response"]["response"]["behavior"]
+    open(work + "/answers", "a").write(answer + "\n")
+say(type="result", subtype="success", is_error=False, result="It was " + answer + ".", session_id="s1")
+sys.stdin.read()  # ends only when its input is closed
+'''
+
+
+def claude_asks_and_you_answer(work):
+    with open(work + "/bin/claude", "w") as f:
+        f.write(ASKING_CLAUDE)
+    os.chmod(work + "/bin/claude", 0o755)
+
+    def listed(message):
+        return message["sessions"][0] if message.get("sessions") else {}
+
+    host = Host(work, ask=True)
+    host.send(type="set", key="cli", value="claude")
+    for text, yes, expected in (("push it", False, "deny"), ("tidy the readme", True, "allow")):
+        host.send(type="send", text=text)
+        host.expect(lambda m: m["type"] == "state" and listed(m).get("waiting") and not listed(m).get("running"))
+        asked = host.expect(lambda m: m["type"] == "ask" and m.get("id"))
+        if asked["detail"] != "git push" or asked["yes"] != "Allow":
+            fail(f"the request: {asked}")
+        host.send(type="answer", yes=True, id="another")  # not this request
+        host.send(type="answer", yes=yes, id=asked["id"])
+        host.idle()
+        if open(work + "/answers").read().split()[-1] != expected:
+            fail("the answer did not reach Claude")
+    host.send(type="send", text="and again")
+    host.expect(lambda m: m["type"] == "ask" and m.get("id"))
+    host.send(type="stop")  # takes the request away, unanswered
+    host.expect(lambda m: m["type"] == "ask" and not m["question"])
+    if len(open(work + "/answers").read().split()) != 2:
+        fail("something was answered that nobody clicked")
+    host.send(type="close")
+    host.chat.leave("")
+
+    host = Host(work)  # a terminal that cannot ask is left as before
+    host.send(type="set", key="cli", value="claude")
+    host.send(type="send", text="push it")
+    host.expect(lambda m: m["type"] == "delta" or (m["type"] == "item" and "not asked" in m["item"].get("body", "")))
+    host.send(type="close")
+    host.chat.leave("")
+
+
 def back_to_a_reply_being_written(work):
     host = Host(work)
     host.send(type="send", text="explain this")
@@ -527,6 +584,6 @@ def options_are_remembered(work):
 
 for scenario in (history, pull_and_push, side_pane, no_repository, options_are_remembered, conversation, asks_when_told_to, terminal_goes_away, stop_while_scouting, stop_keeps_what_was_queued,
                  queued_can_be_edited_and_dropped, queued_can_be_sent_at_once, sessions_say_when_they_are_done, commands_reach_claude_as_typed,
-                 back_to_a_reply_being_written, prompt_on_the_command_line, no_such_session, no_welcome, voice):
+                 back_to_a_reply_being_written, prompt_on_the_command_line, no_such_session, no_welcome, voice, claude_asks_and_you_answer):
     scenario(t.folder())
     print("PASS", scenario.__name__)

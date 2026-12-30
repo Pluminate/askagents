@@ -1,9 +1,9 @@
 # CODEMAP — pluminate-ai
 
-_Grep this to locate code — do NOT read it whole (7 files, 110 symbols):_
+_Grep this to locate code — do NOT read it whole (7 files, 112 symbols):_
 _  `grep -n 'SymbolName' CODEMAP.md`  ·  `grep -nA20 '^### dir/path' CODEMAP.md`_
 _The '## Main flows' block below is short — read that directly for call paths._
-_Generated 2026-12-30T11:20:18+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
+_Generated 2026-12-30T11:51:07+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
 
 <!-- HAND-WRITTEN: edit freely — regeneration keeps this block -->
 ## Main flows (fill this in — a few lines, updated rarely)
@@ -123,21 +123,23 @@ _Generated 2026-12-30T11:20:18+04:00 by `gen_codemap.sh`. Regenerate: `gen_codem
   - def conversation()  (61)
   - def asks_when_told_to()  (108)
   - def voice()  (120)
-  - def terminal_goes_away()  (163)
-  - def stop_while_scouting()  (174)
-  - def stop_keeps_what_was_queued()  (189)
-  - def queued_can_be_edited_and_dropped()  (201)
-  - def queued_can_be_sent_at_once()  (217)
-  - def sessions_say_when_they_are_done()  (233)
-  - def commands_reach_claude_as_typed()  (249)
-  - def back_to_a_reply_being_written()  (296)
-  - def prompt_on_the_command_line()  (311)
-  - def no_such_session()  (319)
-  - def no_welcome()  (328)
-  - def history()  (334)
-  - def git()  (389)
-  - def repository()  (395)
-  - def pull_and_push()  (409)
-  - def side_pane()  (455)
-  - def no_repository()  (469)
-  - def options_are_remembered()  (477)
+  - def terminal_goes_away()  (171)
+  - def stop_while_scouting()  (182)
+  - def stop_keeps_what_was_queued()  (197)
+  - def queued_can_be_edited_and_dropped()  (209)
+  - def queued_can_be_sent_at_once()  (225)
+  - def sessions_say_when_they_are_done()  (241)
+  - def commands_reach_claude_as_typed()  (257)
+  - def say()  (308)
+  - def claude_asks_and_you_answer()  (323)
+  - def back_to_a_reply_being_written()  (361)
+  - def prompt_on_the_command_line()  (376)
+  - def no_such_session()  (384)
+  - def no_welcome()  (393)
+  - def history()  (399)
+  - def git()  (454)
+  - def repository()  (460)
+  - def pull_and_push()  (474)
+  - def side_pane()  (520)
+  - def no_repository()  (534)
+  - def options_are_remembered()  (542)

@@ -2,6 +2,8 @@
 
 #include "AiAdapters.h"
 #include "AiMockBackend.h"
+#include <QJsonObject>
+#include <QHash>
 #include <QObject>
 #include <QProcess>
 #include <QString>
@@ -24,8 +26,13 @@ public:
 
     void start(CliAgent cli, const AiRunOptions &opts);
     void cancel();
+    // The answer to permissionAsked. Nothing is ever allowed without one.
+    void answer(const QString &requestId, bool allow);
+    bool isAsking(const QString &requestId) const { return m_asked.contains(requestId); }
 
 signals:
+    void permissionAsked(const QString &requestId, const QString &tool, const QJsonObject &input);
+    void askWithdrawn();
     void textDelta(const QString &text);
     void reasoningDelta(const QString &text);
     void toolUsed(const QString &tool, const QString &detail, const QString &display);
@@ -42,6 +49,10 @@ private slots:
 
 private:
     void processLine(const QString &line);
+    void handleControl(const QJsonObject &message);
+    void write(const QJsonObject &message);
+    QHash<QString, QJsonObject> m_asked; // by request id, what it asked about
+    QStringList m_refused;               // tool uses you said no to
     void handleEvent(const AiEvent &ev);
     void startMock(const AiRunOptions &opts);
     void playMockStep();

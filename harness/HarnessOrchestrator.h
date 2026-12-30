@@ -11,6 +11,8 @@
 #include "../FastHttpClient.h"
 #include "../GoalWorkflow.h"
 
+#include <QJsonObject>
+#include <QPointer>
 #include <QFile>
 #include <QLockFile>
 #include <QMap>
@@ -155,6 +157,10 @@ public:
     // The "/name args" that was typed, behind the prompt it was expanded into. Claude is given it as typed,
     // so that its own command runs, and with it any hook that watches for it. Call before submitPrompt.
     void setSlashCommand(const QString &sessionId, const QString &expanded, const QString &typed);
+    // Set by a UI that can put Claude's approval requests to you; without one they are refused, as before.
+    void setCanAsk(bool can) { m_canAsk = can; }
+    void answerPermission(const QString &requestId, bool allow);
+    bool isAsking(const QString &requestId) const;
 
 signals:
     void sessionsListChanged();
@@ -169,6 +175,8 @@ signals:
     void fileEditDetected(const AiAgent::AiFileEditEvent &event);
     void runFinished(const QString &sessionId);
     void sessionSettled(const QString &sessionId);
+    void permissionAsked(const QString &sessionId, const QString &requestId, const QString &tool, const QJsonObject &input);
+    void askWithdrawn();
 
 private:
     enum class RunPhase {
@@ -314,6 +322,9 @@ private:
     // Shared with the hold tokens, which can outlive this object's members.
     // Counts the stops per session, so that work still under way for an earlier request starts nothing.
     QMap<QString, int> m_stops;
+    void watchAsks(AiProcess *process, const QString &sessionId);
+    bool m_canAsk = false;
+    QMap<QString, QPointer<AiProcess>> m_asks; // by request id
     QMap<QString, std::pair<QString, QString>> m_slash; // by session: the expanded prompt, and the command
     std::shared_ptr<QMap<QString, int>> m_holds = std::make_shared<QMap<QString, int>>();
     std::map<QString, std::unique_ptr<QLockFile>> m_locks;
