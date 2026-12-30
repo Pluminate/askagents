@@ -1,9 +1,9 @@
 # CODEMAP — pluminate-ai
 
-_Grep this to locate code — do NOT read it whole (7 files, 97 symbols):_
+_Grep this to locate code — do NOT read it whole (7 files, 105 symbols):_
 _  `grep -n 'SymbolName' CODEMAP.md`  ·  `grep -nA20 '^### dir/path' CODEMAP.md`_
 _The '## Main flows' block below is short — read that directly for call paths._
-_Generated 2026-12-29T19:53:15+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
+_Generated 2026-12-30T07:29:33+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
 
 <!-- HAND-WRITTEN: edit freely — regeneration keeps this block -->
 ## Main flows (fill this in — a few lines, updated rarely)
@@ -119,12 +119,20 @@ _Generated 2026-12-29T19:53:15+04:00 by `gen_codemap.sh`. Regenerate: `gen_codem
 **native_chat_test.py**
   - def fail()  (9)
   - class Host  (13)
-  - def conversation()  (59)
-  - def asks_when_told_to()  (103)
-  - def terminal_goes_away()  (115)
-  - def stop_while_scouting()  (123)
-  - def stop_keeps_what_was_queued()  (138)
-  - def back_to_a_reply_being_written()  (150)
-  - def prompt_on_the_command_line()  (165)
-  - def no_such_session()  (173)
-  - def no_welcome()  (179)
+  - def conversation()  (61)
+  - def asks_when_told_to()  (108)
+  - def terminal_goes_away()  (120)
+  - def stop_while_scouting()  (128)
+  - def stop_keeps_what_was_queued()  (143)
+  - def queued_can_be_edited_and_dropped()  (155)
+  - def back_to_a_reply_being_written()  (171)
+  - def prompt_on_the_command_line()  (186)
+  - def no_such_session()  (194)
+  - def no_welcome()  (200)
+  - def history()  (206)
+  - def git()  (257)
+  - def repository()  (263)
+  - def pull_and_push()  (277)
+  - def side_pane()  (323)
+  - def no_repository()  (337)
+  - def options_are_remembered()  (345)

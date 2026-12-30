@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # The chat drawn by the terminal (cli/NativeChat.h): this plays PlumTerm over its socket, with a fake agy.
-import json, os, socket, sys, tempfile, time
+import json, os, socket, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import composer_test as t
@@ -11,14 +11,16 @@ def fail(message):
 
 
 class Host:
-    def __init__(self, work, welcome=True, mode="auto", args=""):
+    def __init__(self, work, welcome=True, mode="auto", args="", queue=False):
         self.path = tempfile.mktemp(prefix="plchat-")  # short: a socket path has little room
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(self.path)
         self.server.listen(1)
         self.server.settimeout(20)
-        with open(work + "/settings/Pluminate/Pluminate.ini", "w") as f:
-            f.write(f"[ai]\nharness\\orchestratorMode={mode}\nharness\\autoRunOptIn=true\n")
+        ini = work + "/settings/Pluminate/Pluminate.ini"
+        if "orchestratorMode=" + mode not in open(ini).read():
+            with open(ini, "w") as f:
+                f.write(f"[ai]\nharness\\orchestratorMode={mode}\nharness\\autoRunOptIn=true\n")
         self.chat = t.Chat(work, extra=args, more={"PLUMTERM_CHAT": self.path, "PLUMTERM_PANE": "token-1", "STY": ""})
         # The harness sets STY for the drawn chat; a value here would rule the terminal out.
         self.peer, _ = self.server.accept()
@@ -28,7 +30,7 @@ class Host:
         if hello != {"type": "hello", "v": 1, "token": "token-1"}:
             fail(f"hello: {hello}")
         if welcome:
-            self.send(type="welcome", v=1)
+            self.send(type="welcome", v=1, queue=queue)
 
     def send(self, **message):
         self.peer.sendall(json.dumps(message).encode() + b"\n")
@@ -82,6 +84,9 @@ def conversation(work):
     items = host.expect(lambda m: m["type"] == "reset" and m["items"])["items"]
     if [i["kind"] for i in items if i["kind"] in ("user", "assistant")] != ["user", "assistant"]:
         fail(f"transcript: {items}")
+
+    if not any(m["type"] == "side" and m["activity"] for m in host.seen):
+        fail("the pane was told of nothing")
 
     host.send(type="send", text="/voice")
     if "--tui" not in host.item("note")["title"]:
@@ -147,6 +152,22 @@ def stop_keeps_what_was_queued(work):
     host.chat.leave("")
 
 
+def queued_can_be_edited_and_dropped(work):
+    host = Host(work, queue=True)
+    host.send(type="send", text="SLOW")
+    host.expect(lambda m: m["type"] == "delta")
+    host.send(type="send", text="first")
+    host.send(type="send", text="second")
+    waiting = host.expect(lambda m: m["type"] == "state" and len(m["queue"]) == 2)["queue"]
+    host.send(type="unqueue", id=waiting[0]["id"], edit=True)
+    if host.expect(lambda m: m["type"] == "draft")["text"] != "first":
+        fail("the queued prompt did not come back to be edited")
+    host.send(type="unqueue", id=waiting[1]["id"])
+    host.expect(lambda m: m["type"] == "state" and m["queue"] == [])
+    host.send(type="close")
+    host.chat.leave("")
+
+
 def back_to_a_reply_being_written(work):
     host = Host(work)
     host.send(type="send", text="explain this")
@@ -182,7 +203,190 @@ def no_welcome(work):
     host.chat.leave("\x04")
 
 
-for scenario in (conversation, asks_when_told_to, terminal_goes_away, stop_while_scouting, stop_keeps_what_was_queued,
+def history(work):
+    def listed(message, session):
+        return next((s for s in message.get("sessions", []) if s["id"] == session), None)
+
+    def state_where(host, test):
+        return host.expect(lambda m: m["type"] == "state" and test(m))
+
+    host = Host(work)
+    host.send(type="send", text="explain this")
+    host.expect(lambda m: m["type"] == "delta")
+    state = host.idle()
+    first = state["session"]
+    if not listed(state, first)["open"]:
+        fail("the session in use is not open")
+    host.send(type="removeSession", id=first)  # it is open
+    host.send(type="new")
+    state = state_where(host, lambda m: not m["session"])
+    if not listed(state, first)["open"]:
+        fail("leaving a session must not close it")
+    host.send(type="closeSession", id=first)
+    state_where(host, lambda m: listed(m, first) and not listed(m, first)["open"])
+    host.send(type="open", id=first)
+    state_where(host, lambda m: m["session"] == first and listed(m, first)["open"])
+    host.send(type="closeSession", id=first)  # the one on screen
+    state_where(host, lambda m: not m["session"] and listed(m, first) and not listed(m, first)["open"])
+    host.expect(lambda m: m["type"] == "reset" and m["items"] == [])
+    host.send(type="open", id=first)
+    state_where(host, lambda m: m["session"] == first and listed(m, first)["open"])
+
+    host.send(type="send", text="SLOW")
+    host.expect(lambda m: m["type"] == "delta" and "still thinking" in m["text"])
+    host.send(type="closeSession", id=first)
+    if "still working" not in host.item("note")["title"]:
+        fail("a working session was closed")
+    host.send(type="stop")
+    state_where(host, lambda m: not m["running"])
+    host.send(type="close")
+    host.chat.leave("")
+
+    host = Host(work)
+    state = host.expect(lambda m: m["type"] == "state")
+    if listed(state, first)["open"]:
+        fail("an old session came back as open")
+    host.send(type="removeSession", id=first)
+    if first not in host.item("note")["title"]:
+        fail("no way back was offered")
+    state_where(host, lambda m: not listed(m, first))
+    host.send(type="close")
+    host.chat.leave("")
+
+
+def git(where, *args):
+    env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_AUTHOR_NAME="t",
+               GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+    return subprocess.run(["git", "-C", where, *args], env=env, check=True, capture_output=True, text=True).stdout
+
+
+def repository(work):
+    remote, project, other = work + "/remote.git", work + "/proj", work + "/other"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", remote], check=True)
+    git(project, "init", "-q", "-b", "main")
+    for key, value in (("user.name", "t"), ("user.email", "t@t")):
+        git(project, "config", key, value)
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "one")
+    git(project, "remote", "add", "origin", remote)
+    git(project, "push", "-qu", "origin", "main")
+    subprocess.run(["git", "clone", "-q", remote, other], check=True)
+    return remote, project, other
+
+
+def pull_and_push(work):
+    remote, project, other = repository(work)
+    slow = work + "/slow-upload"
+    with open(slow, "w") as f:
+        f.write('#!/bin/sh\nsleep 3\nexec git-upload-pack "$@"\n')
+    os.chmod(slow, 0o755)
+    host = Host(work)
+    state = host.expect(lambda m: m["type"] == "state")
+    if state.get("git", {}).get("action") != "":
+        fail(f"no git buttons in a repository: {state}")
+
+    open(project + "/mine.txt", "w").write("mine\n")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "mine")
+    host.send(type="git", action="push")
+    host.expect(lambda m: m["type"] == "state" and m["git"]["action"] == "push")
+    host.expect(lambda m: m["type"] == "state" and m["git"]["action"] == "")
+    if "mine" not in git(remote, "log", "--oneline"):
+        fail("not pushed")
+
+    git(other, "pull", "-q")
+    open(other + "/theirs.txt", "w").write("theirs\n")
+    git(other, "add", "-A")
+    git(other, "commit", "-qm", "theirs")
+    git(other, "push", "-q")
+    git(project, "config", "remote.origin.uploadpack", slow)
+    host.send(type="git", action="pull")
+    host.expect(lambda m: m["type"] == "state" and m["git"]["action"] == "pull")
+    host.send(type="send", text="explain this")  # waits for the files to be in place
+    if "Queued until the pull" not in host.item("note")["title"]:
+        fail("an agent was started during a pull")
+    host.expect(lambda m: m["type"] == "state" and m["git"]["action"] == "")
+    if not os.path.exists(project + "/theirs.txt"):
+        fail("not pulled")
+    host.expect(lambda m: m["type"] == "delta")  # and then it runs
+
+    host.send(type="stop")
+    host.send(type="send", text="SLOW")
+    host.expect(lambda m: m["type"] == "delta" and "still thinking" in m["text"])
+    host.send(type="git", action="pull")
+    if "agent is working" not in host.item("note")["title"]:
+        fail("pulled under a running agent")
+    host.send(type="close")
+    host.chat.leave("")
+
+
+def side_pane(work):
+    open(work + "/proj/shot.png", "wb").write(b"\x89PNG\r\n\x1a\n")
+    host = Host(work)
+    host.send(type="send", text="explain this", images=[work + "/proj/shot.png"])
+    side = host.expect(lambda m: m["type"] == "side" and m["media"])
+    if side["media"][0]["name"] != "shot.png" or side["media"][0]["by"] != "you":
+        fail(f"media: {side}")
+    host.idle()
+    host.send(type="new")
+    host.expect(lambda m: m["type"] == "side" and not m["media"] and not m["changes"])
+    host.send(type="close")
+    host.chat.leave("")
+
+
+def no_repository(work):
+    host = Host(work)
+    if "git" in host.expect(lambda m: m["type"] == "state"):
+        fail("git buttons outside a repository")
+    host.send(type="close")
+    host.chat.leave("")
+
+
+def options_are_remembered(work):
+    def option(state, name):
+        return next((o for o in state["options"] if o["id"] == name), None)
+
+    host = Host(work)
+    state = host.expect(lambda m: m["type"] == "state")
+    first = state["options"][0]["id"]
+    host.send(type="option", id=first, on=True)
+    host.send(type="option", id="autocompact", on=False)
+    host.send(type="addOption", name="short-answers", text="Answer in one line.")
+    host.expect(lambda m: m["type"] == "state" and option(m, "short-answers"))
+    host.send(type="close")
+    host.chat.leave("")
+
+    host = Host(work)
+    state = host.expect(lambda m: m["type"] == "state")
+    own = option(state, "short-answers")
+    if not own or not own["on"] or not own["own"] or not option(state, first)["on"] or option(state, "autocompact")["on"]:
+        fail(f"forgotten: {state['options']}")
+    host.send(type="send", text="/status")
+    host.send(type="close")
+    host.chat.leave("")
+
+    drawn = t.Chat(work)  # the chat without PlumTerm reads the same list
+    drawn.expect(r"Ask anything")
+    drawn.send("/options\r")
+    drawn.expect(r"Options for this session")
+    drawn.send("short")
+    drawn.expect(r"\[x\] short-answers")
+    drawn.send("\x1b")
+    drawn.pump(0.5)
+    drawn.send("\x1b")
+    drawn.pump(0.5)
+    drawn.leave("\x04")
+
+    host = Host(work)
+    host.expect(lambda m: m["type"] == "state")
+    host.send(type="removeOption", id="short-answers")
+    host.expect(lambda m: m["type"] == "state" and not option(m, "short-answers"))
+    host.send(type="close")
+    host.chat.leave("")
+
+
+for scenario in (history, pull_and_push, side_pane, no_repository, options_are_remembered, conversation, asks_when_told_to, terminal_goes_away, stop_while_scouting, stop_keeps_what_was_queued,
+                 queued_can_be_edited_and_dropped,
                  back_to_a_reply_being_written, prompt_on_the_command_line, no_such_session, no_welcome):
     scenario(t.folder())
     print("PASS", scenario.__name__)

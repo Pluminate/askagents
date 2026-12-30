@@ -4,9 +4,12 @@
 // environment of each pane; over it go newline-delimited JSON messages, and PlumTerm shows real lists,
 // buttons and a text box. This process stays the one in the pane and runs the engine as usual.
 //
-// To the terminal:  hello, state (the header and the lists), reset (a whole transcript), item, delta, ask
+// To the terminal:  hello, state (the header and the lists), side (changes, media, activity),
+//                   reset (a whole transcript), item, delta, ask
 // From it:          welcome, send, stop, answer, new, open, set, option, addOption, removeOption,
-//                   git (pull or push), review, close
+//                   unqueue (drop a waiting prompt, or take it back to edit), git (pull or push), review, close,
+//                   closeSession (to the history), removeSession (from it)
+// A terminal that says "queue" in its welcome lists the waiting prompts itself, from the state.
 
 #include "harness/GitActions.h"
 #include "harness/HarnessOrchestrator.h"
@@ -15,6 +18,7 @@
 #include "harness/InstructionComposer.h"
 #include "harness/SkillStore.h"
 #include "AiModelRouter.h"
+#include "SessionContent.h"
 #include "Term.h"
 #include "ToolLine.h"
 
@@ -68,6 +72,7 @@ inline std::unique_ptr<QLocalSocket> connectToTerminal() {
     }
     const QJsonObject reply = QJsonDocument::fromJson(socket->readLine()).object();
     if (reply.value("type").toString() != QLatin1String("welcome") || reply.value("v").toInt() != kProtocol) return nullptr;
+    socket->setProperty("queue", reply.value("queue").toBool());
     return socket;
 }
 
@@ -161,6 +166,10 @@ private:
             newSession();
         } else if (type == "open") {
             show(m.value("id").toString());
+        } else if (type == "closeSession") {
+            closeSession(m.value("id").toString());
+        } else if (type == "removeSession") {
+            removeSession(m.value("id").toString());
         } else if (type == "set") {
             set(m.value("key").toString(), m.value("value").toString());
         } else if (type == "option") {
@@ -169,6 +178,8 @@ private:
             addOption(m.value("name").toString(), m.value("text").toString().trimmed());
         } else if (type == "removeOption") {
             removeOption(m.value("id").toString());
+        } else if (type == "unqueue") {
+            unqueue(m.value("id").toInt(), m.value("edit").toBool());
         } else if (type == "git") {
             git(m.value("action").toString());
         } else if (type == "review") {
@@ -198,8 +209,7 @@ private:
 
     void submit(const QString &text, const QStringList &images, const QString &shownAs) {
         if (busy()) {
-            m_queue[m_sid] << Queued{text, images, shownAs};
-            return note(QStringLiteral("Queued: %1").arg(shownAs.isEmpty() ? text : shownAs));
+            return enqueue({text, images, shownAs}, QStringLiteral("Queued: %1"));
         }
         const QList<CliAgent> installed = AiRunner::detectInstalledClis();
         const bool anyOn = std::any_of(installed.begin(), installed.end(),
@@ -207,8 +217,7 @@ private:
         if (!installed.isEmpty() && !anyOn) return note("Every agent is off. Use /agents <name> on.");
         if (m_sid.isEmpty()) create();
         if (pullingIn(m_sid)) {
-            m_queue[m_sid] << Queued{text, images, shownAs};
-            return note(QStringLiteral("Queued until the pull is done: %1").arg(shownAs.isEmpty() ? text : shownAs));
+            return enqueue({text, images, shownAs}, QStringLiteral("Queued until the pull is done: %1"));
         }
         run(m_sid, Queued{text, images, shownAs});
     }
@@ -217,7 +226,29 @@ private:
         QString text;
         QStringList images;
         QString shownAs;
+        int id = 0;
     };
+
+    void enqueue(Queued q, const QString &said) {
+        q.id = ++m_lastQueued;
+        m_queue[m_sid] << q;
+        if (!m_socket->property("queue").toBool()) return note(said.arg(q.shownAs.isEmpty() ? q.text : q.shownAs));
+        sendState();
+    }
+
+    // Nothing comes back for one that has started meanwhile, so it cannot be sent twice.
+    void unqueue(int id, bool edit) {
+        QList<Queued> &waiting = m_queue[m_sid];
+        for (qsizetype i = 0; i < waiting.size(); ++i) {
+            if (waiting[i].id != id) continue;
+            const Queued q = waiting.takeAt(i);
+            if (edit) {
+                send({{"type", "draft"}, {"text", q.shownAs.isEmpty() ? q.text : q.shownAs},
+                      {"images", QJsonArray::fromStringList(q.images)}});
+            }
+            return sendState();
+        }
+    }
 
     void run(const QString &id, const Queued &q) {
         QString prompt = q.text, shown = q.shownAs;
@@ -308,7 +339,10 @@ private:
     }
 
     void show(const QString &id) {
-        if (const QString problem = open(id); !problem.isEmpty()) return note(problem);
+        if (const QString problem = open(id); !problem.isEmpty()) {
+            note(problem);
+            return sendState(); // the view has highlighted what was clicked
+        }
         sendState();
         sendTranscript();
     }
@@ -332,6 +366,50 @@ private:
         m_effort = s->manualEffort;
         listModels();
         return {};
+    }
+
+    // The stored flag outlives a run, so it alone would bring every old session back as open: only the
+    // ones shown since starting count, and the rest are history.
+    bool isOpen(const SessionSummary &s) const {
+        return s.id == m_sid || m_orch->isSessionBusy(s.id) || (m_opened.contains(s.id) && s.isOpenTab && !s.archived);
+    }
+
+    // Whether a session of this project may be closed or removed. Says why not.
+    bool idleSession(const QString &id) {
+        const HarnessSessionStore store;
+        const auto stored = store.loadSession(id);
+        if (!stored || QFileInfo(stored->projectPath).canonicalFilePath() != m_options.dir) return false;
+        if (m_orch->isSessionBusy(id) || m_asking.contains(id)) {
+            note("That session is still working. Open it and stop it first.");
+        } else if (!m_orch->session(id) && store.isSessionLocked(id)) {
+            note("That session is running in another process.");
+        } else {
+            return true;
+        }
+        return false;
+    }
+
+    // The session is kept, in the history.
+    void closeSession(const QString &id) {
+        if (!idleSession(id)) return sendState();
+        m_queue.remove(id);
+        m_partial.remove(id);
+        m_streamed.remove(id);
+        m_orch->closeSessionTab(id, false); // no blank session in its place
+        m_opened.remove(id);
+        if (id == m_sid) newSession();
+        else sendState();
+    }
+
+    // Gone from the history, though /resume can still bring it back for a while.
+    void removeSession(const QString &id) {
+        if (id != m_sid && !m_opened.contains(id) && idleSession(id)) {
+            const auto stored = HarnessSessionStore().loadSession(id);
+            if (!m_orch->softDeleteSession(id)) note("The session could not be removed.");
+            else note(QStringLiteral("Removed from history: %1 · /resume %2 brings it back for 10 days")
+                          .arg(stored ? stored->title : id, id));
+        }
+        sendState();
     }
 
     // --- Agent, model, effort, options ---
@@ -527,11 +605,7 @@ private:
             newSession();
         } else if (name == "close") {
             if (!s) note("There is no session to close yet.");
-            else {
-                m_queue.remove(m_sid);
-                m_orch->closeSessionTab(m_sid);
-                newSession();
-            }
+            else closeSession(m_sid);
         } else if (name == "resume" || name == "sessions") {
             if (!arg.isEmpty()) {
                 show(arg);
@@ -669,6 +743,7 @@ private:
     }
 
     void sendState() {
+        if (!m_sid.isEmpty()) m_opened.insert(m_sid);
         const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
         const HarnessConfig cfg = m_orch->config();
 
@@ -682,7 +757,7 @@ private:
         QJsonArray sessions;
         for (const SessionSummary &summary : std::as_const(mine)) {
             sessions << QJsonObject{{"id", summary.id}, {"title", summary.title}, {"updated", summary.updatedMs},
-                                    {"running", m_orch->isSessionBusy(summary.id)}};
+                                    {"running", m_orch->isSessionBusy(summary.id)}, {"open", isOpen(summary)}};
         }
 
         QJsonArray agents;
@@ -704,6 +779,11 @@ private:
             if (skill.userInvocable) commands << skill.name;
         }
 
+        QJsonArray queue;
+        for (const Queued &q : m_queue.value(m_sid)) {
+            queue << QJsonObject{{"id", q.id}, {"text", q.shownAs.isEmpty() ? q.text : q.shownAs}, {"images", q.images.size()}};
+        }
+
         QJsonObject state{{"type", "state"},
               {"project", m_options.dir},
               {"session", m_sid},
@@ -716,12 +796,44 @@ private:
               {"agents", agents},
               {"sessions", sessions},
               {"options", options},
-              {"commands", commands}};
+              {"commands", commands},
+              {"queue", queue}};
         // Absent outside a repository, and from a pluminate-ai that cannot do it.
         if (inRepository(sessionFolder(m_sid))) {
             state.insert("git", QJsonObject{{"folder", sessionFolder(m_sid)}, {"action", m_gitAction}, {"text", m_gitText}});
         }
         send(state);
+        sendSide(s);
+    }
+
+    // For the pane beside the conversation, sent only when the session has moved on.
+    void sendSide(const HarnessSession *s) {
+        const QString revision = !s || s->timeline.isEmpty() ? m_sid
+            : QStringLiteral("%1/%2/%3/%4").arg(m_sid).arg(s->timeline.size()).arg(s->timeline.last().id).arg(busy());
+        if (revision == m_sideRevision) return;
+        m_sideRevision = revision;
+        QJsonArray changes, media, activity;
+        if (s) {
+            qsizetype budget = 1'000'000; // of diff text, across the files
+            for (const QJsonObject &file : SessionContent::changedFiles(s)) {
+                const QString diff = file.value("diff").toString().left(std::min<qsizetype>(60000, budget));
+                budget -= diff.size();
+                changes << QJsonObject{{"path", file.value("path")}, {"ins", file.value("ins")}, {"del", file.value("del")}, {"diff", diff}};
+            }
+            for (const SessionContent::Shared &one : SessionContent::sharedMedia(*s, m_options.dir)) {
+                media << QJsonObject{{"path", one.path}, {"name", QFileInfo(one.path).fileName()}, {"by", one.by}};
+            }
+            for (qsizetype i = s->timeline.size(); i-- > 0 && activity.size() < 300;) {
+                const TimelineEvent &ev = s->timeline[i];
+                if (ev.kind == TimelineEventKind::ToolCall) {
+                    if (!ev.meta.value("quiet").toBool()) activity.prepend(Term::toolLine(ev, m_options.dir, 200, false));
+                } else if (ev.kind != TimelineEventKind::UserMessage && ev.kind != TimelineEventKind::AssistantText
+                           && ev.kind != TimelineEventKind::Reasoning && !ev.title.isEmpty()) {
+                    activity.prepend(ev.title);
+                }
+            }
+        }
+        send({{"type", "side"}, {"changes", changes}, {"media", media}, {"activity", activity}});
     }
 
     void connectOrchestrator() {
@@ -738,6 +850,7 @@ private:
         connect(orch, &HarnessOrchestrator::timelineEventAdded, this, [this](const QString &id, const TimelineEvent &ev) {
             if (ev.kind == TimelineEventKind::AssistantText) m_partial.remove(id); // the transcript has it now
             if (id != m_sid) return; // read back from the session when it is opened again
+            m_stateTimer.start();
             // Already streamed, unless other steps were at work too.
             if (ev.kind == TimelineEventKind::AssistantText && m_streamed.contains(id) && !ev.meta.value("whole").toBool()) return;
             if (const QJsonObject o = shown(ev); !o.isEmpty()) send({{"type", "item"}, {"item", o}});
@@ -778,13 +891,16 @@ private:
     std::optional<ReasoningEffort> m_effort;
     QStringList m_models;
     QSet<QString> m_existing;
+    QSet<QString> m_opened; // sessions shown since this chat started
     QSet<QString> m_streamed;
     QMap<QString, QString> m_partial; // the reply being written, per session
     QMap<QString, QList<Queued>> m_queue;
+    int m_lastQueued = 0;
     QMap<QString, std::optional<RouteProposal>> m_asking;
     QMap<QString, bool> m_pending;
     std::unique_ptr<GitActions> m_git; // after the engine, which it asks for help: destroyed first
     QString m_gitAction, m_gitFolder, m_gitText;
+    QString m_sideRevision;
     QTimer m_stateTimer;
     bool m_leaving = false;
 };

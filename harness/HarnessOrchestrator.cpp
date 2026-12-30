@@ -624,30 +624,40 @@ void HarnessOrchestrator::setShowReasoning(bool show) {
     m_config = cfg;
 }
 
+// Only the keys concerned are written: a loaded config also holds what the override file adds, and
+// saving all of it would copy that into the settings each time.
+static void savePresets(const HarnessConfig &cfg) {
+    QJsonArray list;
+    for (const InstructionPreset &p : cfg.customPresets) {
+        list.append(QJsonObject{{"id", p.id}, {"label", p.label}, {"shortChip", p.shortChip}, {"promptText", p.promptText}});
+    }
+    QSettings().setValue("ai/harness/customPresetsJson", QJsonDocument(list).toJson(QJsonDocument::Compact));
+}
+
 void HarnessOrchestrator::addCustomPreset(const QString &id, const QString &text) {
     HarnessConfig cfg = HarnessConfig::load(m_projectPath);
     auto it = std::find_if(cfg.customPresets.begin(), cfg.customPresets.end(),
                            [&id](const InstructionPreset &p) { return p.id == id; });
-    if (it == cfg.customPresets.end()) {
+    const bool added = it == cfg.customPresets.end();
+    if (added) {
         InstructionPreset preset;
         preset.id = preset.label = preset.shortChip = id;
         preset.promptText = text;
         preset.builtIn = false;
         cfg.customPresets.append(preset);
-        if (!cfg.enabledPresetIds.contains(id)) cfg.enabledPresetIds.append(id);
     } else {
         it->promptText = text;
     }
-    HarnessConfig::saveGlobal(cfg);
-    m_config = cfg;
+    savePresets(cfg);
+    if (added) setDefaultOption(id, true);
+    else m_config = cfg;
 }
 
 bool HarnessOrchestrator::removeCustomPreset(const QString &id) {
     HarnessConfig cfg = HarnessConfig::load(m_projectPath);
     if (!cfg.customPresets.removeIf([&id](const InstructionPreset &p) { return p.id == id; })) return false;
-    cfg.enabledPresetIds.removeAll(id);
-    HarnessConfig::saveGlobal(cfg);
-    m_config = cfg;
+    savePresets(cfg);
+    setDefaultOption(id, false);
     return true;
 }
 
@@ -662,7 +672,15 @@ void HarnessOrchestrator::setDefaultOption(const QString &id, bool on) {
         else if (id == QLatin1String("verify")) cfg.verifyEnabledByDefault = on;
         else if (id == QLatin1String("verify_ui")) cfg.verifyUiEnabledByDefault = on;
     }
-    HarnessConfig::saveGlobal(cfg);
+    QSettings settings;
+    if (id == QLatin1String("autocompact")) {
+        settings.setValue("ai/harness/autoCompactEnabled", on);
+    } else {
+        settings.setValue("ai/harness/enabledPresets", cfg.enabledPresetIds);
+        if (id == QLatin1String("review")) settings.setValue("ai/harness/reviewEnabledByDefault", on);
+        else if (id == QLatin1String("verify")) settings.setValue("ai/harness/verifyEnabledByDefault", on);
+        else if (id == QLatin1String("verify_ui")) settings.setValue("ai/harness/verifyUiEnabledByDefault", on);
+    }
 
     // The override file outranks the settings, so a value it holds would undo the choice.
     QFile file(AiDataPaths::configFile());

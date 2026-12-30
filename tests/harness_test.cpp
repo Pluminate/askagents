@@ -46,6 +46,31 @@ private:
     }
 
 private slots:
+    // A tick must not copy what the override file adds into the settings.
+    void savingAnOptionLeavesTheInstructionsAlone() {
+        QStandardPaths::setTestModeEnabled(true); // never the user's own override file
+        const auto restore = qScopeGuard([] {
+            QFile::remove(AiDataPaths::configFile());
+            QStandardPaths::setTestModeEnabled(false);
+        });
+        QDir().mkpath(QFileInfo(AiDataPaths::configFile()).absolutePath());
+        QFile file(AiDataPaths::configFile());
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(R"({"customInstructions":"from the file","enabledPresets":[]})");
+        file.close();
+        const QString before = QSettings().value("ai/harness/customGlobalInstructions").toString();
+
+        HarnessOrchestrator orch;
+        orch.setDefaultOption("solid", true);
+        orch.addCustomPreset("mine-test", "Be brief.");
+        orch.setDefaultOption("solid", false);
+        QCOMPARE(QSettings().value("ai/harness/customGlobalInstructions").toString(), before);
+        QVERIFY(HarnessConfig::load(QString()).enabledPresetIds.contains("mine-test"));
+        QVERIFY(orch.removeCustomPreset("mine-test"));
+        QVERIFY(!HarnessConfig::load(QString()).enabledPresetIds.contains("mine-test"));
+        QCOMPARE(QSettings().value("ai/harness/customGlobalInstructions").toString(), before);
+    }
+
     void initTestCase() {
         // Keep orchestrator tests out of the user's real ~/Library session store.
         QVERIFY(m_sessionDir.isValid());

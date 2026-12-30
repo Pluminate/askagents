@@ -120,17 +120,26 @@ terminal. It is not yet bundled, signed or licence-gated in releases.
 
 ## In PlumTerm
 
-Run `pluminate-ai` in a PlumTerm pane and the chat opens as a native view over it; **Back to terminal** (or `/exit`)
+Run `pluminate-ai` in a PlumTerm pane and the chat opens as a native view over it; the **✕** button (which asks first) or `/exit`
 returns to the shell. Enter sends, Shift-Enter adds a line, Esc stops a run, `/` lists commands, and images can be
 dropped or pasted onto the box. `--tui` keeps the drawn view. So do tmux, screen and ssh, and a PlumTerm too old to
 offer the native one.
 
-Not in the native view yet: `/memory`, `/voice`, `/media` and `/thinking` (use `--tui`), the git buttons and other
+Not in the native view yet: `/memory`, `/voice`, `/media` and `/thinking` (use `--tui`), and other
 projects' panes of the drawn view. In other terminals, `/plumterm` opens the chat in an installed PlumTerm;
 `PL_AI_PLUMTERM_TIP=off` hides the line that says so.
 
 The view talks to `pluminate-ai` over a local socket that only your user can open, whose name and token PlumTerm gives
 each pane's shell (`cli/NativeChat.h` lists the messages).
+
+The view also has:
+
+- **Pull, Commit, Push** in a Git repository. Pull and Push run as in the drawn chat; Commit opens PlumTerm's commit
+  dialog. In a narrow view the three sit under one **Git** button.
+- **Options** you tick are what new sessions start with, in this view and in the drawn chat. **Add option…** saves an
+  instruction of your own, the same as `/options add`; **Remove option** drops it.
+- A **side pane** (◫) with the session's changed files and their diffs, shared media, and activity.
+- Runs of tool calls fold into one line; click it to read them.
 
 ## Memory
 
