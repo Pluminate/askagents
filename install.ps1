@@ -141,7 +141,7 @@
     $build = Join-Path $SrcDir "build-install"
     Invoke-Checked "cmake" @("-S", $SrcDir, "-B", $build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
                              "-DCMAKE_CXX_COMPILER=cl", "-DCMAKE_PREFIX_PATH=$qt")
-    Invoke-Checked "cmake" @("--build", $build, "--target", "pluminate-ai")
+    Invoke-Checked "cmake" @("--build", $build, "--target", "pluminate-ai", "pluminate-voice")
 
     Say "Installing into $InstallDir"
     if (Test-Path $InstallDir) {
@@ -150,6 +150,24 @@
     }
     New-Item -ItemType Directory -Path (Join-Path $InstallDir "scripts") -Force | Out-Null
     Copy-Item (Join-Path $build "pluminate-ai.exe") $InstallDir
+    Copy-Item (Join-Path $build "pluminate-voice.exe") $InstallDir
+    # whisper.cpp writes down what is said, on this computer. Without it everything but voice works.
+    try {
+        $zip = Join-Path $env:TEMP "pluminate-whisper.zip"
+        $unpacked = Join-Path $env:TEMP "pluminate-whisper"
+        Invoke-WebRequest -UseBasicParsing -OutFile $zip `
+            -Uri "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip"
+        if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b") {
+            throw "the download is not the file expected"
+        }
+        if (Test-Path $unpacked) { Remove-Item $unpacked -Recurse -Force }
+        Expand-Archive $zip $unpacked
+        New-Item -ItemType Directory -Path (Join-Path $InstallDir "whisper") -Force | Out-Null
+        foreach ($file in "whisper-cli.exe", "whisper.dll", "ggml*.dll") {
+            Copy-Item (Join-Path $unpacked "Release\$file") (Join-Path $InstallDir "whisper")
+        }
+        Remove-Item $zip, $unpacked -Recurse -Force
+    } catch { Write-Warning "Voice input is not set up: $_" }
     Copy-Item (Join-Path $SrcDir "scripts\verify_ui.py") (Join-Path $InstallDir "scripts")
     $exe = Join-Path $InstallDir "pluminate-ai.exe"
     Invoke-Checked (Join-Path $qt "bin\windeployqt.exe") @("--release", "--no-translations", $exe)

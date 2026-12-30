@@ -93,6 +93,28 @@ build_and_install() {
   chmod +x "$BIN_DIR/pluminate-ai.new"
   mv -f "$BIN_DIR/pluminate-ai.new" "$BIN_DIR/pluminate-ai"
   "$BIN_DIR/pluminate-ai" --help >/dev/null || die "the installed program does not start"
+  install_whisper || warn "voice input is not set up: could not fetch whisper.cpp"
+}
+
+# whisper.cpp writes down what is said, on this computer. Without it everything but voice works.
+install_whisper() {
+  local arch sum tmp
+  case "$(uname -m)" in
+    x86_64) arch=x64 sum=a6199027fe5b4239c84171d2bca4c0ff44ec86a515494d5a39b237b212d429bd ;;
+    aarch64 | arm64) arch=arm64 sum=da2e86ac058e1db0281167355428665b82c0d92e4506d186a3894bec55ceefef ;;
+    *) return 1 ;;
+  esac
+  tmp="$(mktemp -d)" || return 1
+  curl -fsSL -o "$tmp/whisper.tar.gz" \
+    "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-ubuntu-$arch.tar.gz" &&
+    echo "$sum  $tmp/whisper.tar.gz" | sha256sum -c --quiet - &&
+    tar -xzf "$tmp/whisper.tar.gz" -C "$tmp" &&
+    rm -rf "$LIB_DIR/whisper" && mkdir -p "$LIB_DIR/whisper" &&
+    cp -P "$tmp/whisper-bin-ubuntu-$arch"/whisper-cli "$tmp/whisper-bin-ubuntu-$arch"/lib*.so* "$LIB_DIR/whisper/" &&
+    "$LIB_DIR/whisper/whisper-cli" --help >/dev/null 2>&1
+  local status=$?
+  rm -rf "$tmp"
+  return $status
 }
 
 # offer NAME COMMAND INSTALL-COMMAND DEFAULT
@@ -111,12 +133,13 @@ offer_extras() {
 
   say "Optional: voice input and reading text in screenshots"
   local missing="" p
-  for p in sox libsox-fmt-all tesseract-ocr; do installed "$p" || missing="$missing $p"; done
+  for p in sox libsox-fmt-all alsa-utils tesseract-ocr; do installed "$p" || missing="$missing $p"; done
   if [ -n "$missing" ] && ask "Do you want to install$missing?" n; then
     # shellcheck disable=SC2086
     apt_install $missing || warn "could not install$missing"
   fi
-  have whisper-cli || echo "Voice input also needs whisper.cpp's whisper-cli; /voice in the chat says how to get it."
+  # Recording needs one of these two.
+  have sox || have arecord || echo "Voice input needs sox or alsa-utils: sudo apt install sox libsox-fmt-all"
 }
 
 add_to_path() {

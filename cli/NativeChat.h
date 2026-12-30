@@ -9,13 +9,19 @@
 // From it:          welcome, send, stop, answer, new, open, set, option, addOption, removeOption,
 //                   unqueue (drop a waiting prompt, or take it back to edit), sendNow (stop the
 //                   run and send a waiting prompt at once), git (pull or push), review, close,
-//                   closeSession (to the history), removeSession (from it), renameSession
+//                   closeSession (to the history), removeSession (from it), renameSession,
+//                   voice (action: start, stop, cancel or download the speech model)
+// A state that says "voice" comes from a chat that takes voice, and answers with voice messages:
+// status recording, transcribing, downloading (percent) or idle, and then text, or problem (with
+// "download" when the model is all that is missing).
 // An "error" item may name a "command" that the failure asks for, to offer as a button.
 // A listed session may say "waiting" (it needs an answer) or "done" (it finished while another was shown).
 // A state that says "rename" comes from a chat that takes renameSession, "sendNow" likewise.
 // A terminal that says "queue" in its welcome lists the waiting prompts itself, from the state.
 
 #include "harness/GitActions.h"
+#include "harness/SpeechToText.h"
+#include "harness/VoiceRecorder.h"
 #include "harness/HarnessOrchestrator.h"
 #include "harness/HarnessSessionStore.h"
 #include "harness/Images.h"
@@ -87,6 +93,7 @@ public:
         for (const SessionSummary &s : HarnessSessionStore().listAllSessions()) m_existing.insert(s.id);
         openEngine();
         openGit();
+        openVoice();
         // Updates come in bursts.
         m_stateTimer.setSingleShot(true);
         m_stateTimer.setInterval(100);
@@ -127,6 +134,7 @@ public:
     // Agents run in their own process groups, so they are stopped by hand.
     void leave() {
         if (std::exchange(m_leaving, true)) return;
+        cancelVoice(); // no microphone left on while a merge is being undone
         if (m_git->busy()) m_git->cancel();
         m_orch->stopAllSessions();
         m_socket->flush();
@@ -193,6 +201,8 @@ private:
             unqueue(m.value("id").toInt(), m.value("edit").toBool());
         } else if (type == "sendNow") {
             sendNow(m.value("id").toInt());
+        } else if (type == "voice") {
+            voice(m.value("action").toString());
         } else if (type == "git") {
             git(m.value("action").toString());
         } else if (type == "review") {
@@ -203,6 +213,60 @@ private:
     }
 
     bool busy() const { return !m_sid.isEmpty() && m_orch->isSessionBusy(m_sid); }
+
+    // --- Voice: recorded and written down here, shown by the terminal ---
+
+    void openVoice() {
+        connect(&m_recorder, &VoiceRecorder::finished, this, [this](const QString &wavPath) {
+            voiceIs("transcribing"); // the recorder also stops by itself, at its limit
+            m_speech.transcribe(wavPath);
+        });
+        connect(&m_recorder, &VoiceRecorder::failed, this, [this](const QString &why) { voiceIs("idle", {{"problem", why}}); });
+        connect(&m_speech, &SpeechToText::failed, this, [this](const QString &why) { voiceIs("idle", {{"problem", why}}); });
+        connect(&m_speech, &SpeechToText::done, this, [this](const QString &text) { voiceIs("idle", {{"text", text}}); });
+        connect(&m_speech, &SpeechToText::downloadProgress, this, [this](qint64 received, qint64 total) {
+            const int percent = total > 0 ? int(received * 100 / total) : 0;
+            if (percent != std::exchange(m_percent, percent)) voiceIs("downloading", {{"percent", percent}});
+        });
+        connect(&m_speech, &SpeechToText::downloaded, this, [this] { voiceIs("idle", {{"downloaded", true}}); });
+    }
+
+    void voiceIs(const char *status, QJsonObject more = {}) {
+        m_voice = QLatin1String(status);
+        more.insert("type", "voice");
+        more.insert("status", m_voice);
+        send(more);
+    }
+
+    void voice(const QString &action) {
+        if (action == "cancel") {
+            cancelVoice();
+            voiceIs("idle");
+        } else if (action == "stop") {
+            if (m_voice != "recording") return;
+            voiceIs("transcribing");
+            m_recorder.stop();
+        } else if (action == "start" && m_voice == "idle") {
+            if (const QString missing = SpeechToText::setupProblem(); !missing.isEmpty()) {
+                const bool model = !SpeechToText::findTool().isEmpty() && qEnvironmentVariableIsEmpty("PL_AI_WHISPER_MODEL")
+                    && !QFileInfo::exists(SpeechToText::modelPath());
+                return voiceIs("idle", {{"problem", missing}, {"download", model}});
+            }
+            QString why;
+            if (!m_recorder.start(&why)) return voiceIs("idle", {{"problem", why}});
+            voiceIs("recording");
+        } else if (action == "download" && m_voice == "idle") {
+            m_percent = 0;
+            voiceIs("downloading", {{"percent", 0}});
+            m_speech.downloadModel();
+        }
+    }
+
+    void cancelVoice() {
+        m_recorder.cancel();
+        m_speech.cancel();
+        m_voice = QStringLiteral("idle");
+    }
 
     // --- What was typed ---
 
@@ -666,7 +730,7 @@ private:
                  "/cli, /model, /effort <value> — or use the menus above\n/options — switch instructions on and off\n"
                  "/review [focus] — have the changes reviewed\n/diff — show the last changes\n/status, /usage\n"
                  "/skills — list skills; /<skill> [arguments] runs one\n/budget <off|level>, /agents <name> on|off, /steps on|off\n"
-                 "/exit — back to the terminal\n\nFor /memory, /voice, /media and /thinking, run: pluminate-ai --tui");
+                 "/exit — back to the terminal\n\nThe microphone beside Send takes what you say.\nFor /memory, /media and /thinking, run: pluminate-ai --tui");
         } else if (name == "plumterm") {
             note("This chat is already in PlumTerm.");
         } else if (name == "new" || name == "clear") {
@@ -737,7 +801,9 @@ private:
                 m_orch->setPlanSteps(arg == "on");
                 note(QStringLiteral("Steps are %1.").arg(arg));
             }
-        } else if (name == "memory" || name == "voice" || name == "media" || name == "thinking" || name == "image") {
+        } else if (name == "voice") {
+            note("Use the microphone beside Send.");
+        } else if (name == "memory" || name == "media" || name == "thinking" || name == "image") {
             note(name == "image" ? QStringLiteral("Use the attach button, or drop an image on the box.")
                                  : QStringLiteral("/%1 is not in this view yet. Run: pluminate-ai --tui").arg(name));
         } else {
@@ -888,6 +954,7 @@ private:
               {"commands", commands},
               {"queue", queue},
               {"rename", true},
+              {"voice", true},
               {"sendNow", true}};
         // Absent outside a repository, and from a pluminate-ai that cannot do it.
         if (inRepository(sessionFolder(m_sid))) {
@@ -976,6 +1043,10 @@ private:
     }
 
     Options m_options;
+    VoiceRecorder m_recorder;
+    SpeechToText m_speech;
+    QString m_voice = QStringLiteral("idle");
+    int m_percent = 0;
     std::unique_ptr<QLocalSocket> m_socket;
     std::unique_ptr<HarnessOrchestrator> m_orch;
     QString m_sid; // empty until the first prompt, so leaving at once leaves nothing behind

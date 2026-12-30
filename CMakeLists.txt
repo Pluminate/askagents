@@ -56,6 +56,12 @@ if(APPLE)
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
     LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/harness/SpeechHelper.plist)
   add_dependencies(pluminate_harness pluminate-voice)
+elseif(WIN32)
+  # Records the microphone, so that voice input needs no SoX.
+  add_executable(pluminate-voice harness/Recorder_win.cpp)
+  target_link_libraries(pluminate-voice PRIVATE winmm)
+  set_target_properties(pluminate-voice PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+  add_dependencies(pluminate_harness pluminate-voice)
 endif()
 
 # Universal UI verification script, looked up beside the executables.

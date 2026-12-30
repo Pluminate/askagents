@@ -2,6 +2,7 @@
 
 #include "SpeechToText.h"
 
+#include <QCoreApplication>
 #include <QDataStream>
 #include <QDir>
 #include <QFile>
@@ -20,8 +21,20 @@ constexpr int kBytesPerSample = 2; // mono, 16 bits
 constexpr int kMaxSeconds = 5 * 60;
 constexpr qsizetype kMaxBytes = qsizetype(kSampleRate) * kBytesPerSample * kMaxSeconds;
 
+// The program that only records, beside this one. Transcribing is another matter: see nativeHelper().
+QString recorderHelper() {
+#ifdef Q_OS_WIN
+    if (qEnvironmentVariable("PL_AI_SPEECH_HELPER") == QLatin1String("off")) return {};
+    const QString helper = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("pluminate-voice.exe"));
+    return QFileInfo(helper).isExecutable() ? helper : QString();
+#else
+    return {};
+#endif
+}
+
 QStringList recordArguments(const QString &tool) {
-    if (tool == SpeechToText::nativeHelper()) return {QStringLiteral("record")};
+    if (tool == SpeechToText::nativeHelper() || (!tool.isEmpty() && tool == recorderHelper()))
+        return {QStringLiteral("record")};
     const QString rate = QString::number(kSampleRate);
     if (QFileInfo(tool).completeBaseName() == QLatin1String("arecord")) {
         return {QStringLiteral("-q"), QStringLiteral("-t"), QStringLiteral("raw"), QStringLiteral("-f"),
@@ -109,6 +122,7 @@ VoiceRecorder::~VoiceRecorder() {
 
 QString VoiceRecorder::findTool() {
     if (const QString helper = SpeechToText::nativeHelper(); !helper.isEmpty()) return helper;
+    if (const QString helper = recorderHelper(); !helper.isEmpty()) return helper;
     QString tool = QStandardPaths::findExecutable(QStringLiteral("sox"));
 #ifdef Q_OS_LINUX
     if (tool.isEmpty()) tool = QStandardPaths::findExecutable(QStringLiteral("arecord"));

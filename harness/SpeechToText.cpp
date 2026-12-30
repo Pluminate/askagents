@@ -77,7 +77,10 @@ QString SpeechToText::nativeHelper() {
 
 QString SpeechToText::findTool() {
     const QString name = QStringLiteral("whisper-cli");
-    QString tool = QStandardPaths::findExecutable(name);
+    // The one the installer put beside this program comes first.
+    const QString program = QFileInfo(QCoreApplication::applicationFilePath()).canonicalFilePath();
+    QString tool = QStandardPaths::findExecutable(name, {QFileInfo(program).dir().filePath(QStringLiteral("whisper"))});
+    if (tool.isEmpty()) tool = QStandardPaths::findExecutable(name);
 #ifndef Q_OS_WIN
     // An app started from the desktop gets a short PATH without Homebrew.
     if (tool.isEmpty())

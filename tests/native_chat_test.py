@@ -11,7 +11,7 @@ def fail(message):
 
 
 class Host:
-    def __init__(self, work, welcome=True, mode="auto", args="", queue=False):
+    def __init__(self, work, welcome=True, mode="auto", args="", queue=False, env=None):
         self.path = tempfile.mktemp(prefix="plchat-")  # short: a socket path has little room
         self.server = socket.socket(socket.AF_UNIX)
         self.server.bind(self.path)
@@ -21,7 +21,7 @@ class Host:
         if "orchestratorMode=" + mode not in open(ini).read():
             with open(ini, "w") as f:
                 f.write(f"[ai]\nharness\\orchestratorMode={mode}\nharness\\autoRunOptIn=true\n")
-        self.chat = t.Chat(work, extra=args, more={"PLUMTERM_CHAT": self.path, "PLUMTERM_PANE": "token-1", "STY": ""})
+        self.chat = t.Chat(work, extra=args, more={"PLUMTERM_CHAT": self.path, "PLUMTERM_PANE": "token-1", "STY": "", **(env or {})})
         # The harness sets STY for the drawn chat; a value here would rule the terminal out.
         self.peer, _ = self.server.accept()
         self.peer.settimeout(0.1)
@@ -88,7 +88,7 @@ def conversation(work):
     if not any(m["type"] == "side" and m["activity"] for m in host.seen):
         fail("the pane was told of nothing")
 
-    host.send(type="send", text="/voice")
+    host.send(type="send", text="/memory")
     if "--tui" not in host.item("note")["title"]:
         fail("a command with no native form must say so")
     host.send(type="send", text="/nosuchthing")
@@ -115,6 +115,49 @@ def asks_when_told_to(work):
         fail("cancel")
     host.send(type="close")
     host.chat.leave("")
+
+
+def voice(work):
+    for name, text in (("sox", t.FAKE_SOX), ("whisper-cli", t.FAKE_WHISPER)):
+        t.script(work, name, text)
+        os.system(f"'{work}/bin/{name}' < /dev/null")
+    with open(work + "/said", "w") as f:
+        f.write("explain the build\n")
+    with open(work + "/model.bin", "w") as f:
+        f.write("dummy")
+    host = Host(work, env={"PL_AI_WHISPER_MODEL": work + "/model.bin"})
+    if not host.expect(lambda m: m["type"] == "state")["voice"]:
+        fail("voice was not offered")
+
+    def voice_is(status):
+        return host.expect(lambda m: m["type"] == "voice" and m["status"] == status)
+
+    host.send(type="voice", action="start")
+    voice_is("recording")
+    host.chat.pump(1.0)  # the fake has to have written something
+    host.send(type="voice", action="stop")
+    voice_is("transcribing")
+    heard = voice_is("idle")
+    if heard.get("text") != "explain the build":
+        fail(f"heard: {heard}")
+    if any(m["type"] == "item" and m["item"]["kind"] == "user" for m in host.seen):
+        fail("what was said was sent without being asked to")
+    host.send(type="voice", action="start")
+    voice_is("recording")
+    host.send(type="voice", action="cancel")
+    if "text" in voice_is("idle"):
+        fail("a cancelled recording was written down")
+    host.send(type="voice", action="start")
+    voice_is("recording")
+    host.send(type="close")  # while the microphone is on
+    host.chat.leave("")
+    for _ in range(30):
+        pids = open(work + "/pids").read().split()
+        if not any(os.system(f"kill -0 {pid} 2>/dev/null") == 0 for pid in pids):
+            break
+        time.sleep(0.1)
+    else:
+        fail("a recorder is still running")
 
 
 def terminal_goes_away(work):
@@ -476,6 +519,6 @@ def options_are_remembered(work):
 
 for scenario in (history, pull_and_push, side_pane, no_repository, options_are_remembered, conversation, asks_when_told_to, terminal_goes_away, stop_while_scouting, stop_keeps_what_was_queued,
                  queued_can_be_edited_and_dropped, queued_can_be_sent_at_once, sessions_say_when_they_are_done, commands_reach_claude_as_typed,
-                 back_to_a_reply_being_written, prompt_on_the_command_line, no_such_session, no_welcome):
+                 back_to_a_reply_being_written, prompt_on_the_command_line, no_such_session, no_welcome, voice):
     scenario(t.folder())
     print("PASS", scenario.__name__)
