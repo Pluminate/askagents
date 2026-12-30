@@ -168,6 +168,35 @@ echo '{"event":"result","result":{"status":"SUCCESS"}}'
     t.script(work, "agy", usual)
 
 
+def pull_request(work):
+    gh = """#!/bin/sh
+[ "$3" = 2877 ] || exit 1
+echo '{"number":2877,"title":"Wait for the lock","state":"OPEN","url":"https://github.com/acme/app/pull/2877","statusCheckRollup":[{"context":"Sonar","state":"FAILURE"}]}'
+"""
+    t.script(work, "gh", gh)
+    os.system(f"'{work}/bin/gh' < /dev/null")
+    project = work + "/proj"
+    os.system(f"git -C '{project}' init -q; git -C '{project}' remote add origin git@github.com:acme/app.git")
+    host = Host(work)
+    host.send(type="send", text="explain this")
+    host.idle()
+    host.send(type="send", text="look at PR 2877")
+    pr = host.expect(lambda m: m["type"] == "state" and "pr" in m)["pr"]
+    if pr["number"] != "#2877" or pr["title"] != "Wait for the lock" or "Sonar" not in pr["line"] or not pr["bad"]:
+        fail(f"pr: {pr}")
+    host.idle()
+    host.send(type="new")
+    if "pr" in host.expect(lambda m: m["type"] == "state" and m["session"] == ""):
+        fail("the last session's pull request stayed")
+    host.send(type="send", text="explain PR 5")  # gh cannot read this one
+    pr = host.expect(lambda m: m["type"] == "state" and "pr" in m)["pr"]
+    if pr["url"] != "https://github.com/acme/app/pull/5" or "signed in" not in pr["line"]:
+        fail(f"a link and the reason: {pr}")
+    host.send(type="close")
+    host.chat.leave("")
+    os.system(f"rm -rf '{project}/.git'; rm -f '{work}/bin/gh'")
+
+
 def terminal_goes_away(work):
     host = Host(work)
     host.send(type="send", text="SLOW")
@@ -624,6 +653,6 @@ def options_are_remembered(work):
 for scenario in (history, pull_and_push, side_pane, no_repository, options_are_remembered, conversation, asks_when_told_to, terminal_goes_away, stop_while_scouting, stop_keeps_what_was_queued,
                  queued_can_be_edited_and_dropped, queued_can_be_sent_at_once, sessions_say_when_they_are_done, commands_reach_claude_as_typed,
                  back_to_a_reply_being_written, prompt_on_the_command_line, no_such_session, no_welcome, voice, claude_asks_and_you_answer,
-                 a_dictated_message_is_marked_for_the_agent):
+                 a_dictated_message_is_marked_for_the_agent, pull_request):
     scenario(t.folder())
     print("PASS", scenario.__name__)

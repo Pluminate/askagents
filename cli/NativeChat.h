@@ -17,6 +17,7 @@
 // A terminal that says "ask" in its welcome is given Claude's approval requests: an "ask" with an "id",
 // a "detail" and the two button labels, answered with that id. An "ask" with no question takes it away.
 // An "error" item may name a "command" that the failure asks for, to offer as a button.
+// A state may carry "pr", the pull request the session is about: number, title, line, detail, url, bad.
 // A listed session may say "waiting" (it needs an answer) or "done" (it finished while another was shown).
 // A state that says "rename" comes from a chat that takes renameSession, "sendNow" likewise.
 // A terminal that says "queue" in its welcome lists the waiting prompts itself, from the state.
@@ -24,6 +25,7 @@
 #include "harness/GitActions.h"
 #include "harness/SpeechToText.h"
 #include "harness/VoiceRecorder.h"
+#include "PullRequest.h"
 #include "harness/HarnessOrchestrator.h"
 #include "harness/HarnessSessionStore.h"
 #include "harness/Images.h"
@@ -97,6 +99,7 @@ public:
         openEngine();
         openGit();
         openVoice();
+        m_prs.changed = [this] { m_stateTimer.start(); };
         // Updates come in bursts.
         m_stateTimer.setSingleShot(true);
         m_stateTimer.setInterval(100);
@@ -137,6 +140,7 @@ public:
     // Agents run in their own process groups, so they are stopped by hand.
     void leave() {
         if (std::exchange(m_leaving, true)) return;
+        m_prs.cancel();
         cancelVoice(); // no microphone left on while a merge is being undone
         if (m_git->busy()) m_git->cancel();
         m_orch->stopAllSessions();
@@ -724,6 +728,7 @@ private:
         connect(m_git.get(), &GitActions::finished, this, [this](bool ok, const QString &summary) {
             m_gitAction.clear();
             m_gitText.clear();
+            m_prs.refresh(); // a push may have changed the pull request
             if (m_leaving) return QCoreApplication::exit(0);
             if (const QString command = ok ? QString() : commandIn(summary); !command.isEmpty()) {
                 aside({{"kind", "error"}, {"title", "Git"}, {"body", summary}, {"command", command}});
@@ -1012,6 +1017,16 @@ private:
         if (inRepository(sessionFolder(m_sid))) {
             state.insert("git", QJsonObject{{"folder", sessionFolder(m_sid)}, {"action", m_gitAction}, {"text", m_gitText}});
         }
+        // The pull request this session is about, once its host has answered.
+        if (std::exchange(m_prBusy, busy()) && !busy()) m_prs.refresh();
+        if (s) {
+            QStringList said;
+            for (const TimelineEvent &ev : s->timeline) {
+                if (ev.kind == TimelineEventKind::UserMessage) said << ev.body.left(2000);
+            }
+            m_prs.look(sessionFolder(m_sid), s->title, said);
+            if (const QJsonObject pr = m_prs.current(); !pr.isEmpty()) state.insert("pr", pr);
+        }
         send(state);
         showApproval();
         sendSide(s);
@@ -1110,6 +1125,8 @@ private:
     Options m_options;
     VoiceRecorder m_recorder;
     SpeechToText m_speech;
+    PullRequest::Watcher m_prs;
+    bool m_prBusy = false;
     QString m_voice = QStringLiteral("idle");
     int m_percent = 0;
     int m_voiceRun = 0; // tells a late correction from the one awaited

@@ -105,7 +105,7 @@ if(PROJECT_IS_TOP_LEVEL)
   endif()
 endif()
 
-foreach(name aiadapters goalworkflow aimodelrouter harness voice gitactions)
+foreach(name aiadapters goalworkflow aimodelrouter harness voice gitactions pullrequest)
   qt_add_executable(${name}_test tests/${name}_test.cpp)
   target_link_libraries(${name}_test PRIVATE pluminate_harness Qt6::Test)
   set_target_properties(${name}_test PROPERTIES MACOSX_BUNDLE FALSE)
