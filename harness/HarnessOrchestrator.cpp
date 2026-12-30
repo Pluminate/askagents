@@ -2180,8 +2180,15 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
 
     connect(proc, &AiProcess::textDelta, this, [this, sessionId](const QString &delta) {
         if (m_activeRuns.contains(sessionId)) {
-            m_activeRuns[sessionId].textAccum += delta;
-            if (m_activeRuns[sessionId].phase != RunPhase::Plan) emit liveTextDelta(sessionId, delta); // it answers in JSON
+            ActiveRun &run = m_activeRuns[sessionId];
+            // What was said before a tool and after it came as separate messages, with nothing between.
+            QString words = delta;
+            if (std::exchange(run.toolSinceText, false) && !run.textAccum.isEmpty() && !run.textAccum.endsWith(QLatin1String("\n\n"))
+                && run.phase != RunPhase::Plan) {
+                words.prepend(run.textAccum.endsWith(QLatin1Char('\n')) ? QStringLiteral("\n") : QStringLiteral("\n\n"));
+            }
+            run.textAccum += words;
+            if (run.phase != RunPhase::Plan) emit liveTextDelta(sessionId, words); // it answers in JSON
         }
     });
 
@@ -2194,6 +2201,7 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
 
     connect(proc, &AiProcess::toolUsed, this, [this, sessionId](const QString &tool, const QString &detail, const QString &display) {
         if (!m_activeRuns.contains(sessionId)) return;
+        m_activeRuns[sessionId].toolSinceText = true;
         if (auto *sess = mutableSession(sessionId)) noteTool(*sess, m_activeRuns[sessionId], tool, detail, display);
     });
 

@@ -197,6 +197,26 @@ echo '{"number":2877,"title":"Wait for the lock","state":"OPEN","url":"https://g
     os.system(f"rm -rf '{project}/.git'; rm -f '{work}/bin/gh'")
 
 
+def words_around_a_tool(work):
+    with open(work + "/bin/agy") as f:
+        usual = f.read()
+    step = lambda body: "echo '" + json.dumps({"event": "step_update", "step_update": body}) + "'\n"
+    t.script(work, "agy", "#!/bin/sh\necho '{\"event\":\"init\",\"conversation_id\":\"fake\"}'\n"
+             + step({"step_type": "agent_response", "text_delta": "I will look."})
+             + step({"step_type": "tool", "state": "DONE", "tool_name": "run", "tool_info": {"parameters": {"c": "ls"}}})
+             + step({"step_type": "agent_response", "text_delta": "It is there."})
+             + "echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\"}}'\n")
+    host = Host(work)
+    host.send(type="send", text="explain this")
+    host.idle()
+    said = "".join(m["text"] for m in host.seen if m["type"] == "delta")
+    if said != "I will look.\n\nIt is there.":
+        fail(f"the words ran together: {said!r}")
+    host.send(type="close")
+    host.chat.leave("")
+    t.script(work, "agy", usual)
+
+
 def terminal_goes_away(work):
     host = Host(work)
     host.send(type="send", text="SLOW")
@@ -653,6 +673,6 @@ def options_are_remembered(work):
 for scenario in (history, pull_and_push, side_pane, no_repository, options_are_remembered, conversation, asks_when_told_to, terminal_goes_away, stop_while_scouting, stop_keeps_what_was_queued,
                  queued_can_be_edited_and_dropped, queued_can_be_sent_at_once, sessions_say_when_they_are_done, commands_reach_claude_as_typed,
                  back_to_a_reply_being_written, prompt_on_the_command_line, no_such_session, no_welcome, voice, claude_asks_and_you_answer,
-                 a_dictated_message_is_marked_for_the_agent, pull_request):
+                 a_dictated_message_is_marked_for_the_agent, pull_request, words_around_a_tool):
     scenario(t.folder())
     print("PASS", scenario.__name__)

@@ -205,6 +205,7 @@ private:
         RouteProposal route;
         QString userPrompt;
         QString textAccum;
+        bool toolSinceText = false; // the next words are a paragraph of their own
         QString reasoningAccum;
         QStringList toolsUsed;
         QStringList filesTouched;
