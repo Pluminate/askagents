@@ -1,6 +1,6 @@
 #pragma once
 
-// How pluminate-ai draws on a terminal: colours, a working line and Markdown.
+// How plumcode draws on a terminal: colours, a working line and Markdown.
 // Everything here is plain text when the stream is not a terminal.
 
 #include <QElapsedTimer>

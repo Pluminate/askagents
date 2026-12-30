@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end check of pluminate-ai against a fake agy. Usage: cli_test.sh <pluminate-ai>
+# End-to-end check of plumcode against a fake agy. Usage: cli_test.sh <plumcode>
 # Everything (home, settings, sessions) lives in a temporary folder, so no real agent is reached.
 coder=$1
 work=$(mktemp -d) || exit 1

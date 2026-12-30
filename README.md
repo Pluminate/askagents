@@ -1,9 +1,11 @@
-# pluminate-ai
+# PlumCode
+
+Formerly `pluminate-ai`. That command still works, and installing again moves an older install over.
 
 One terminal chat for the AI CLIs you already have: `claude`, `codex`, `agy` and `opencode`.
 
 **Agents run with no permission checks.** Every run, reviews and planning included, skips the agent CLI's approval
-prompts and sandbox, and pluminate-ai does not check tool calls itself. An agent can run any command and change or delete
+prompts and sandbox, and plumcode does not check tool calls itself. An agent can run any command and change or delete
 any file your user can, including when a file or web page it reads tells it to.
 
 ![The changed file unfolded as a diff in the right pane](docs/screenshots/diff.png)
@@ -20,34 +22,34 @@ Commands, keys and features are in [docs/USAGE.md](docs/USAGE.md).
 
 ## Install
 
-Each script builds `pluminate-ai` from source and installs it for your user. It checks what the build needs and asks
+Each script builds `plumcode` from source and installs it for your user. It checks what the build needs and asks
 before installing anything that is missing, then offers the agent CLIs you do not have. Run it again to update.
 
 macOS:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Pluminate/pluminate-ai/main/install-macos.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Pluminate/plumcode/main/install-macos.sh | bash
 ```
 
 Ubuntu (22.04 or later):
 
 ```sh
-wget -qO- https://raw.githubusercontent.com/Pluminate/pluminate-ai/main/install-ubuntu.sh | bash
+wget -qO- https://raw.githubusercontent.com/Pluminate/plumcode/main/install-ubuntu.sh | bash
 ```
 
 Windows x64, in PowerShell (the interactive chat has not been tried on Windows yet):
 
 ```powershell
-irm https://raw.githubusercontent.com/Pluminate/pluminate-ai/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Pluminate/plumcode/main/install.ps1 | iex
 ```
 
 To answer yes to what the build needs, add `-s -- --yes` after `bash` (PowerShell: set `$env:PL_YES = "1"` first).
 `--all` (`$env:PL_ALL = "1"`) also installs the agent CLIs and optional tools. Each agent CLI needs its own login. On
 Windows an agent must be a real `.exe`: script launchers such as the `.cmd` files npm creates are refused.
 
-The source is kept in `~/.local/src/pluminate-ai` (Windows: `%LOCALAPPDATA%\pluminate-ai-src`), and the program in
-`~/.local/lib/pluminate-ai` with a `pluminate-ai` command in `~/.local/bin` (Windows:
-`%LOCALAPPDATA%\Programs\pluminate-ai`). From a clone, run `./install-macos.sh`, `./install-ubuntu.sh` or
+The source is kept in `~/.local/src/plumcode` (Windows: `%LOCALAPPDATA%\plumcode-src`), and the program in
+`~/.local/lib/plumcode` with a `plumcode` command in `~/.local/bin` (Windows:
+`%LOCALAPPDATA%\Programs\plumcode`). From a clone, run `./install-macos.sh`, `./install-ubuntu.sh` or
 `powershell -ExecutionPolicy Bypass -File install.ps1` to build that checkout instead.
 
 ## Build
@@ -60,4 +62,4 @@ cmake --build build && ctest --test-dir build --output-on-failure
 ```
 
 `pluminate-pro`, the IDE edition, builds the engine and its tests from this repository, checked out next to it
-as `../pluminate-ai`.
+as `../pluminate-ai` (`git clone https://github.com/Pluminate/plumcode.git pluminate-ai`).

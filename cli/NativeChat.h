@@ -657,7 +657,7 @@ private:
         sendState();
     }
 
-    // One of the user's own instructions, sent with each prompt while it is on. "pluminate-ai --tui"
+    // One of the user's own instructions, sent with each prompt while it is on. "plumcode --tui"
     // reads the same list.
     void addOption(const QString &name, const QString &text) {
         static const QRegularExpression allowed(QStringLiteral("^[A-Za-z0-9_-]+$"));
@@ -775,7 +775,7 @@ private:
                  "/cli, /model, /effort <value> — or use the menus above\n/options — switch instructions on and off\n"
                  "/review [focus] — have the changes reviewed\n/diff — show the last changes\n/status, /usage\n"
                  "/skills — list skills; /<skill> [arguments] runs one\n/budget <off|level>, /agents <name> on|off, /steps on|off\n"
-                 "/exit — back to the terminal\n\nThe microphone beside Send takes what you say.\nFor /memory, /media and /thinking, run: pluminate-ai --tui");
+                 "/exit — back to the terminal\n\nThe microphone beside Send takes what you say.\nFor /memory, /media and /thinking, run: plumcode --tui");
         } else if (name == "plumterm") {
             note("This chat is already in PlumTerm.");
         } else if (name == "new" || name == "clear") {
@@ -850,7 +850,7 @@ private:
             note("Use the microphone beside Send.");
         } else if (name == "memory" || name == "media" || name == "thinking" || name == "image") {
             note(name == "image" ? QStringLiteral("Use the attach button, or drop an image on the box.")
-                                 : QStringLiteral("/%1 is not in this view yet. Run: pluminate-ai --tui").arg(name));
+                                 : QStringLiteral("/%1 is not in this view yet. Run: plumcode --tui").arg(name));
         } else {
             return false;
         }
@@ -1008,7 +1008,7 @@ private:
               {"rename", true},
               {"voice", true},
               {"sendNow", true}};
-        // Absent outside a repository, and from a pluminate-ai that cannot do it.
+        // Absent outside a repository, and from a plumcode that cannot do it.
         if (inRepository(sessionFolder(m_sid))) {
             state.insert("git", QJsonObject{{"folder", sessionFolder(m_sid)}, {"action", m_gitAction}, {"text", m_gitText}});
         }

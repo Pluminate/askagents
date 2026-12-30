@@ -1,7 +1,7 @@
 #!/bin/bash
-# Builds pluminate-ai from source on macOS and installs it for the current user.
+# Builds plumcode from source on macOS and installs it for the current user.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Pluminate/pluminate-ai/main/install-macos.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Pluminate/plumcode/main/install-macos.sh | bash
 #
 # Options (after `bash -s --` when piped):
 #   -y, --yes   install what the build needs without asking
@@ -10,9 +10,9 @@
 
 set -euo pipefail
 
-REPO_URL="https://github.com/Pluminate/pluminate-ai.git"
-SRC_DIR="${PL_SRC_DIR:-$HOME/.local/src/pluminate-ai}"
-LIB_DIR="$HOME/.local/lib/pluminate-ai"
+REPO_URL="https://github.com/Pluminate/plumcode.git"
+SRC_DIR="${PL_SRC_DIR:-$HOME/.local/src/plumcode}"
+LIB_DIR="$HOME/.local/lib/plumcode"
 BIN_DIR="$HOME/.local/bin"
 YES="${PL_YES:-0}"
 ALL="${PL_ALL:-0}"
@@ -93,22 +93,28 @@ build_and_install() {
   say "Building"
   cmake -S "$SRC_DIR" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="$(brew --prefix qtbase)"
-  cmake --build "$build" --target pluminate-ai
+  cmake --build "$build" --target plumcode
 
   say "Installing into $LIB_DIR"
   mkdir -p "$LIB_DIR/scripts" "$BIN_DIR"
   local f
   # Move into place: overwriting a signed program that has run gets it killed on its next start.
-  for f in pluminate-ai pluminate-voice; do
+  for f in plumcode pluminate-voice; do
     cp "$build/$f" "$LIB_DIR/$f.new"
     mv -f "$LIB_DIR/$f.new" "$LIB_DIR/$f"
   done
   cp "$SRC_DIR/scripts/verify_ui.py" "$LIB_DIR/scripts/"
-  # Moved into place: writing through an existing symlink would overwrite what it points to.
-  printf '#!/bin/sh\nexec "%s" "$@"\n' "$LIB_DIR/pluminate-ai" >"$BIN_DIR/pluminate-ai.new"
-  chmod +x "$BIN_DIR/pluminate-ai.new"
-  mv -f "$BIN_DIR/pluminate-ai.new" "$BIN_DIR/pluminate-ai"
-  "$BIN_DIR/pluminate-ai" --help >/dev/null || die "the installed program does not start"
+  # The old name keeps working: PlumTerm and people's scripts start the program by it.
+  ln -sfn plumcode "$LIB_DIR/pluminate-ai"
+  local name
+  for name in plumcode pluminate-ai; do
+    # Moved into place: writing through an existing symlink would overwrite what it points to.
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$LIB_DIR/plumcode" >"$BIN_DIR/$name.new"
+    chmod +x "$BIN_DIR/$name.new"
+    mv -f "$BIN_DIR/$name.new" "$BIN_DIR/$name"
+  done
+  "$BIN_DIR/plumcode" --help >/dev/null || die "the installed program does not start"
+  rm -rf "$HOME/.local/lib/pluminate-ai" # installed under the old name
 }
 
 # offer NAME COMMAND INSTALL-COMMAND DEFAULT
@@ -119,7 +125,7 @@ offer() {
 }
 
 offer_extras() {
-  say "Agent CLIs (pluminate-ai needs at least one, each with its own login)"
+  say "Agent CLIs (plumcode needs at least one, each with its own login)"
   offer "Claude Code (claude)" claude "curl -fsSL https://claude.ai/install.sh | bash" n
   offer "Codex (codex)" codex "curl -fsSL https://chatgpt.com/codex/install.sh | sh" n
   offer "Antigravity (agy)" agy "curl -fsSL https://antigravity.google/cli/install.sh | bash" n
@@ -132,12 +138,12 @@ add_to_path() {
   case "${SHELL:-}" in */bash) rc="$HOME/.bash_profile" ;; esac
   local line='export PATH="$HOME/.local/bin:$PATH"'
   if grep -qxF "$line" "$rc" 2>/dev/null; then
-    say "Open a new terminal before running pluminate-ai."
+    say "Open a new terminal before running plumcode."
     return 0
   fi
   if ask "$BIN_DIR is not on your PATH. Do you want to add it to $rc?" y; then
     printf '\n%s\n' "$line" >>"$rc"
-    say "Added. Open a new terminal before running pluminate-ai."
+    say "Added. Open a new terminal before running plumcode."
   else
     warn "add $BIN_DIR to your PATH yourself"
   fi
@@ -165,11 +171,11 @@ main() {
   add_to_path
 
   local found
-  found="$(command -v pluminate-ai || true)"
-  if [ -n "$found" ] && [ "$found" != "$BIN_DIR/pluminate-ai" ]; then
-    warn "another pluminate-ai comes first on your PATH: $found (Homebrew: brew uninstall pluminate-ai)"
+  found="$(command -v plumcode || true)"
+  if [ -n "$found" ] && [ "$found" != "$BIN_DIR/plumcode" ]; then
+    warn "another plumcode comes first on your PATH: $found (Homebrew: brew uninstall pluminate-ai)"
   fi
-  say "Installed. Run: pluminate-ai"
+  say "Installed. Run: plumcode"
 }
 
 main "$@"

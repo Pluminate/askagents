@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drives the chat's input box in a pseudo-terminal and checks what is on screen.
 
-Usage: composer_test.py <pluminate-ai> [--show]. Everything lives in a temporary folder, with a fake agy, and
+Usage: composer_test.py <plumcode> [--show]. Everything lives in a temporary folder, with a fake agy, and
 for voice input a fake sox and whisper-cli, so no microphone or speech model is needed.
 """
 import codecs
@@ -211,7 +211,7 @@ def fail(message):
 def child_of_chat(chat):
     for line in os.popen("ps -axo pid=,ppid=,command=").read().splitlines():
         pid, parent, command = line.split(None, 2)
-        if int(parent) == chat.pid and "pluminate-ai" in command:
+        if int(parent) == chat.pid and "plumcode" in command:
             return int(pid)
     fail("the chat process was not found")
 
@@ -408,7 +408,7 @@ def parallel(work):
     chat.expect(r"next prompt starts a new session")
     chat.expect_pane(SPINNER + r" [^\n]*×")
     chat.expect(r"has finished", 30)
-    if b"\x1b]9;pluminate-ai: " not in chat.raw:
+    if b"\x1b]9;plumcode: " not in chat.raw:
         fail("no alert when the other tab finished")
     chat.expect_pane(r" ● ")
     run("SLOW one")
@@ -1320,7 +1320,7 @@ def scrolling(work):
     if held[10:12] != bottom[0:2] or chat.screen.pane() != pane:
         fail("the wheel did not move the conversation by itself")
     chat.send("\x1b[5;2~" * 9)
-    chat.expect(r"^✻ pluminate-ai")
+    chat.expect(r"^✻ plumcode")
     drag(chat, "Manages", "computer")
     text = copied_text(chat, work)
     if text != "Manages the AI CLIs installed on this computer":
