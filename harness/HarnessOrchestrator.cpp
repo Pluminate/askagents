@@ -965,6 +965,18 @@ bool HarnessOrchestrator::isAsking(const QString &requestId) const {
     return process && process->isAsking(requestId);
 }
 
+void HarnessOrchestrator::setDictated(const QString &sessionId, bool dictated) {
+    if (dictated) m_dictated.insert(sessionId);
+    else m_dictated.remove(sessionId);
+}
+
+// Added where the agent's prompt is put together, so it changes neither the routing nor what you see.
+QString HarnessOrchestrator::dictationNote(const QString &sessionId) const {
+    if (!m_dictated.contains(sessionId)) return {};
+    return QStringLiteral("\n\n[The message above was dictated and turned into text by speech recognition, so some words "
+                          "or names may be wrong. Go by what was most likely meant, and ask if that is unclear.]");
+}
+
 void HarnessOrchestrator::setSlashCommand(const QString &sessionId, const QString &expanded, const QString &typed) {
     static const QRegularExpression command(QStringLiteral("^/(?:skills\\s+)?(\\S+)(.*)$"),
                                             QRegularExpression::DotMatchesEverythingOption);
@@ -2086,6 +2098,7 @@ void HarnessOrchestrator::startExecution(const QString &sessionId,
             appendSystemPrompt = InstructionComposer::assemblePrompt({}, preamble, packet).trimmed();
         } else {
             finalPrompt = InstructionComposer::assemblePrompt(sent, preamble, packet);
+            if (phase == RunPhase::Execute) finalPrompt += dictationNote(sessionId);
         }
         preambleChars = preamble.size();
         packetChars = packet.size();

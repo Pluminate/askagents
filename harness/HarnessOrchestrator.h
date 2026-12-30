@@ -157,6 +157,8 @@ public:
     // The "/name args" that was typed, behind the prompt it was expanded into. Claude is given it as typed,
     // so that its own command runs, and with it any hook that watches for it. Call before submitPrompt.
     void setSlashCommand(const QString &sessionId, const QString &expanded, const QString &typed);
+    // Whether the next prompt was spoken: the agent is then told that words may be misheard.
+    void setDictated(const QString &sessionId, bool dictated);
     // Set by a UI that can put Claude's approval requests to you; without one they are refused, as before.
     void setCanAsk(bool can) { m_canAsk = can; }
     void answerPermission(const QString &requestId, bool allow);
@@ -325,6 +327,8 @@ private:
     void watchAsks(AiProcess *process, const QString &sessionId);
     bool m_canAsk = false;
     QMap<QString, QPointer<AiProcess>> m_asks; // by request id
+    QString dictationNote(const QString &sessionId) const;
+    QSet<QString> m_dictated;
     QMap<QString, std::pair<QString, QString>> m_slash; // by session: the expanded prompt, and the command
     std::shared_ptr<QMap<QString, int>> m_holds = std::make_shared<QMap<QString, int>>();
     std::map<QString, std::unique_ptr<QLockFile>> m_locks;

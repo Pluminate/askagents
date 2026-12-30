@@ -177,7 +177,7 @@ private:
             for (const QJsonValue &v : m.value("images").toArray()) {
                 if (isImageFile(v.toString()) && QFileInfo(v.toString()).isFile()) images << v.toString();
             }
-            typed(m.value("text").toString().trimmed(), images);
+            typed(m.value("text").toString().trimmed(), images, m.value("voice").toBool());
         } else if (type == "stop") {
             stop();
         } else if (type == "answer") {
@@ -287,7 +287,7 @@ private:
 
     // --- What was typed ---
 
-    void typed(const QString &text, const QStringList &images) {
+    void typed(const QString &text, const QStringList &images, bool dictated = false) {
         if (text.isEmpty() && images.isEmpty()) return;
         static const QRegularExpression command(QStringLiteral("^/([a-zA-Z0-9][a-zA-Z0-9_:-]*)(?:\\s+(.*))?$"),
                                                 QRegularExpression::DotMatchesEverythingOption);
@@ -299,7 +299,7 @@ private:
             keepOnClaude(text);
             return submit(SkillStore::expand(*skill, arg), images, text);
         }
-        submit(text, images, {});
+        submit(text, images, {}, dictated);
     }
 
     // A command and the answers that follow it belong to one agent, and it is Claude's to run.
@@ -322,9 +322,9 @@ private:
         return {};
     }
 
-    void submit(const QString &text, const QStringList &images, const QString &shownAs) {
+    void submit(const QString &text, const QStringList &images, const QString &shownAs, bool dictated = false) {
         if (busy()) {
-            return enqueue({text, images, shownAs}, QStringLiteral("Queued: %1"));
+            return enqueue({text, images, shownAs, 0, dictated}, QStringLiteral("Queued: %1"));
         }
         const QList<CliAgent> installed = AiRunner::detectInstalledClis();
         const bool anyOn = std::any_of(installed.begin(), installed.end(),
@@ -332,9 +332,9 @@ private:
         if (!installed.isEmpty() && !anyOn) return note("Every agent is off. Use /agents <name> on.");
         if (m_sid.isEmpty()) create();
         if (pullingIn(m_sid)) {
-            return enqueue({text, images, shownAs}, QStringLiteral("Queued until the pull is done: %1"));
+            return enqueue({text, images, shownAs, 0, dictated}, QStringLiteral("Queued until the pull is done: %1"));
         }
-        run(m_sid, Queued{text, images, shownAs});
+        run(m_sid, Queued{text, images, shownAs, 0, dictated});
     }
 
     struct Queued {
@@ -342,6 +342,7 @@ private:
         QStringList images;
         QString shownAs;
         int id = 0;
+        bool dictated = false;
     };
 
     void enqueue(Queued q, const QString &said) {
@@ -359,7 +360,7 @@ private:
             const Queued q = waiting.takeAt(i);
             if (edit) {
                 send({{"type", "draft"}, {"text", q.shownAs.isEmpty() ? q.text : q.shownAs},
-                      {"images", QJsonArray::fromStringList(q.images)}});
+                      {"images", QJsonArray::fromStringList(q.images)}, {"voice", q.dictated}});
             }
             return sendState();
         }
@@ -389,6 +390,7 @@ private:
         m_streamed.remove(id);
         m_partial.remove(id);
         if (q.images.isEmpty()) m_orch->setSlashCommand(id, prompt, shown);
+        m_orch->setDictated(id, q.dictated);
         if (!m_orch->submitPrompt(id, prompt, 0, q.images, {}, shown)) note("The prompt was not sent.");
         sendState();
     }

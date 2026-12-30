@@ -375,6 +375,27 @@ def claude_asks_and_you_answer(work):
     host.chat.leave("")
 
 
+def a_dictated_message_is_marked_for_the_agent(work):
+    with open(work + "/bin/claude", "w") as f:
+        f.write('''#!/bin/sh
+printf '%s\\0' "$@" > "$(dirname "$0")/../claude.args"
+echo '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"s1"}'
+''')
+    os.chmod(work + "/bin/claude", 0o755)
+    host = Host(work)
+    host.send(type="set", key="cli", value="claude")
+    for voice in (True, False):
+        host.send(type="send", text="explain the built", voice=voice)
+        if host.item("user")["body"] != "explain the built":
+            fail("what you see is what you said")
+        host.idle()
+        sent = open(work + "/claude.args").read()
+        if ("dictated" in sent) != voice:
+            fail(f"voice={voice}: {sent[-300:]}")
+    host.send(type="close")
+    host.chat.leave("")
+
+
 def back_to_a_reply_being_written(work):
     host = Host(work)
     host.send(type="send", text="explain this")
@@ -601,6 +622,7 @@ def options_are_remembered(work):
 
 for scenario in (history, pull_and_push, side_pane, no_repository, options_are_remembered, conversation, asks_when_told_to, terminal_goes_away, stop_while_scouting, stop_keeps_what_was_queued,
                  queued_can_be_edited_and_dropped, queued_can_be_sent_at_once, sessions_say_when_they_are_done, commands_reach_claude_as_typed,
-                 back_to_a_reply_being_written, prompt_on_the_command_line, no_such_session, no_welcome, voice, claude_asks_and_you_answer):
+                 back_to_a_reply_being_written, prompt_on_the_command_line, no_such_session, no_welcome, voice, claude_asks_and_you_answer,
+                 a_dictated_message_is_marked_for_the_agent):
     scenario(t.folder())
     print("PASS", scenario.__name__)

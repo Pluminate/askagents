@@ -1994,6 +1994,7 @@ private:
 
     // Into the box, for the user to read over, unless Enter asked for it to be sent.
     void writeDictation(const QString &text) {
+        if (!text.trimmed().isEmpty()) m_spoke = true;
         m_voice = Voice::Off;
         const bool send = std::exchange(m_voiceSend, false);
         const QString said = Term::sanitized(text);
@@ -2198,6 +2199,7 @@ private:
         QStringList unused = attached;
         const QString shown = skill ? withImages(prompt, unused) : QString();
         m_budget.reset(); // read again now
+        m_orch->setDictated(id, std::exchange(m_spoke, false));
         if (skill && files.isEmpty()) m_orch->setSlashCommand(id, text, shown);
         return m_orch->submitPrompt(id, text, 0, files, {}, shown);
     }
@@ -3419,6 +3421,7 @@ private:
     Term::Composer m_box;
     VoiceRecorder m_recorder;
     SpeechToText m_speech;
+    bool m_spoke = false; // the message being written has dictated words in it
     Voice m_voice = Voice::Off;
     bool m_voiceReady = false;
     bool m_voiceSend = false; // Enter ended the recording

@@ -411,7 +411,7 @@ void HarnessOrchestrator::startStep(const QString &sessionId, int index, const S
     const QString preamble = InstructionComposer::composePreamble(m_config, s->activePresetIds, !s->worktreePath.isEmpty(),
                                                                   MemoryStore(s->projectPath).promptText(),
                                                                   SkillStore(s->projectPath).promptText());
-    opts.prompt = InstructionComposer::assemblePrompt(prompt, preamble, packet);
+    opts.prompt = InstructionComposer::assemblePrompt(prompt, preamble, packet) + dictationNote(sessionId);
     opts.cwd = cwd;
     opts.model = route->model;
     opts.reasoningEffort = route->effort;
