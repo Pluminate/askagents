@@ -974,9 +974,18 @@ private:
 
         const HarnessSessionStore store;
         QList<SessionSummary> mine;
-        for (const SessionSummary &summary : store.listAllSessions()) {
-            if (summary.turnCount > 0 && summary.deletedAtMs == 0
-                && QFileInfo(summary.projectPath).canonicalFilePath() == m_options.dir) mine << summary;
+        for (SessionSummary summary : store.listAllSessions()) {
+            if (summary.deletedAtMs != 0 || QFileInfo(summary.projectPath).canonicalFilePath() != m_options.dir) continue;
+            // A turn is recorded only when the agent starts, and a scout can hold that up for seconds. What you
+            // have sent is listed at once, under the name it has here.
+            if (summary.turnCount == 0) {
+                const HarnessSession *live = m_orch->session(summary.id);
+                if (!live || std::none_of(live->timeline.cbegin(), live->timeline.cend(),
+                                          [](const TimelineEvent &ev) { return ev.kind == TimelineEventKind::UserMessage; })) continue;
+                summary.title = live->title;
+                summary.updatedMs = live->updatedMs;
+            }
+            mine << summary;
         }
         std::sort(mine.begin(), mine.end(), [](const SessionSummary &a, const SessionSummary &b) { return a.updatedMs > b.updatedMs; });
         QJsonArray sessions;

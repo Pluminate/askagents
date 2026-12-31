@@ -258,7 +258,10 @@ def terminal_goes_away(work):
 def stop_while_scouting(work):
     host = Host(work)
     host.send(type="send", text="please implement a retry feature in file.txt")
-    host.expect(lambda m: m["type"] == "state" and m["running"])
+    state = host.expect(lambda m: m["type"] == "state" and m["running"])
+    # A new session is listed as soon as it is sent, not only once the scout has answered.
+    if not any(s["id"] == state["session"] and s["running"] and s["open"] for s in state["sessions"]):
+        fail(f"the new session is not listed while scouting: {state['sessions']}")
     host.send(type="stop")
     host.expect(lambda m: m["type"] == "item" and m["item"]["title"] == "Stopped.")
     host.chat.pump(5)  # the scout answers after a second; nothing may follow it
