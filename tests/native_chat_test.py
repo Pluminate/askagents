@@ -671,6 +671,29 @@ def settings_are_kept(work):
     host.send(type="close")
     host.chat.leave("")
 
+    drawn = t.Chat(work)  # the chat without CoderTerm has its own list of the same switches
+    drawn.expect(r"Ask anything")
+    drawn.send("/settings\r")
+    drawn.expect(r"\[x\] Budget: saver")
+    drawn.send("Steps")
+    drawn.expect(r"\[ \] Steps")
+    drawn.send("\r")
+    drawn.expect(r"\[x\] Steps")
+    drawn.send("\x1b")
+    drawn.pump(0.5)
+    drawn.send("\x1b")
+    drawn.pump(0.5)
+    drawn.leave("\x04")
+
+    host = Host(work)
+    state = host.expect(lambda m: m["type"] == "state")
+    if not value(state, "steps"):
+        fail(f"the drawn list did not save: {state['settings']}")
+    host.send(type="setting", id="steps", value=False)
+    host.expect(lambda m: m["type"] == "state" and not value(m, "steps"))
+    host.send(type="close")
+    host.chat.leave("")
+
     host = Host(work)
     state = host.expect(lambda m: m["type"] == "state")
     if value(state, "steps") or value(state, "budget") != "saver":

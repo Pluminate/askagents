@@ -2325,6 +2325,17 @@ private:
                    [this, cli] { return m_orch->config().isProviderEnabled(cli); },
                    [this, cli](bool on) { m_orch->setProviderEnabled(cli, on); });
         }
+        QStringList levels{QString()};
+        levels << HarnessConfig::budgetLevels();
+        for (const QString &level : std::as_const(levels)) {
+            const QString name = level.isEmpty() ? QStringLiteral("off") : level;
+            choices << Term::Choice{QStringLiteral("Budget: %1").arg(name), QStringLiteral("/budget %1").arg(name),
+                                    [this, level] {
+                                        HarnessConfig::saveBudget(level);
+                                        m_orch->reloadConfig();
+                                    },
+                                    [this, level] { return m_orch->config().budget == level; }};
+        }
         const QString font = QStringLiteral("  The font is your terminal app's setting (in CoderTerm: Settings).");
         if (composer) {
             err(Term::paint(font, "2"));
