@@ -657,6 +657,31 @@ def no_repository(work):
     host.chat.leave("")
 
 
+def settings_are_kept(work):
+    def value(state, name):
+        setting = next(s for s in state["settings"] if s["id"] == name)
+        return setting.get("on", setting.get("value"))
+
+    host = Host(work)
+    host.expect(lambda m: m["type"] == "state")
+    host.send(type="setting", id="steps", value=False)
+    host.send(type="setting", id="budget", value="saver")
+    host.send(type="setting", id="budget", value="nonsense")
+    host.expect(lambda m: m["type"] == "state" and value(m, "budget") == "saver")
+    host.send(type="close")
+    host.chat.leave("")
+
+    host = Host(work)
+    state = host.expect(lambda m: m["type"] == "state")
+    if value(state, "steps") or value(state, "budget") != "saver":
+        fail(f"forgotten: {state['settings']}")
+    host.send(type="setting", id="steps", value=True)
+    host.send(type="setting", id="budget", value="")
+    host.expect(lambda m: m["type"] == "state" and value(m, "steps") and value(m, "budget") == "")
+    host.send(type="close")
+    host.chat.leave("")
+
+
 def options_are_remembered(work):
     def option(state, name):
         return next((o for o in state["options"] if o["id"] == name), None)
@@ -700,7 +725,7 @@ def options_are_remembered(work):
     host.chat.leave("")
 
 
-for scenario in (history, pull_and_push, side_pane, no_repository, options_are_remembered, conversation, asks_when_told_to, terminal_goes_away, stop_while_scouting, stop_keeps_what_was_queued,
+for scenario in (history, pull_and_push, side_pane, no_repository, options_are_remembered, settings_are_kept, conversation, asks_when_told_to, terminal_goes_away, stop_while_scouting, stop_keeps_what_was_queued,
                  queued_can_be_edited_and_dropped, queued_can_be_sent_at_once, sessions_say_when_they_are_done, commands_reach_claude_as_typed,
                  back_to_a_reply_being_written, prompt_on_the_command_line, no_such_session, no_welcome, voice, claude_asks_and_you_answer,
                  a_dictated_message_is_marked_for_the_agent, pull_request, words_around_a_tool):

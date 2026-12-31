@@ -7,6 +7,7 @@
 // To the terminal:  hello, state (the header and the lists), side (changes, media, activity),
 //                   reset (a whole transcript), item, delta, ask
 // From it:          welcome, send, stop, answer, new, open, set, option, addOption, removeOption,
+//                   setting (change one of the state's "settings": id and value),
 //                   unqueue (drop a waiting prompt, or take it back to edit), sendNow (stop the
 //                   run and send a waiting prompt at once), git (pull or push), review, close,
 //                   closeSession (to the history), removeSession (from it), renameSession,
@@ -20,6 +21,8 @@
 // A state may carry "pr", the pull request the session is about: number, title, line, detail, url, bad.
 // A listed session may say "waiting" (it needs an answer) or "done" (it finished while another was shown).
 // A state that says "rename" comes from a chat that takes renameSession, "sendNow" likewise.
+// A state's "settings" are the switches kept between sessions: id, label, and either "on", or "value" with
+// "choices" (id, label). A terminal that says "settings" in its welcome shows them when asked to "pick" them.
 // A terminal that says "queue" in its welcome lists the waiting prompts itself, from the state.
 
 #include "harness/GitActions.h"
@@ -30,6 +33,7 @@
 #include "harness/HarnessSessionStore.h"
 #include "harness/Images.h"
 #include "harness/InstructionComposer.h"
+#include "harness/MemoryStore.h"
 #include "harness/SkillStore.h"
 #include "AiModelRouter.h"
 #include "SessionContent.h"
@@ -88,6 +92,7 @@ inline std::unique_ptr<QLocalSocket> connectToTerminal() {
     if (reply.value("type").toString() != QLatin1String("welcome") || reply.value("v").toInt() != kProtocol) return nullptr;
     socket->setProperty("queue", reply.value("queue").toBool());
     socket->setProperty("ask", reply.value("ask").toBool());
+    socket->setProperty("settings", reply.value("settings").toBool());
     return socket;
 }
 
@@ -217,6 +222,8 @@ private:
             addOption(m.value("name").toString(), m.value("text").toString().trimmed());
         } else if (type == "removeOption") {
             removeOption(m.value("id").toString());
+        } else if (type == "setting") {
+            changeSetting(m.value("id").toString(), m.value("value"));
         } else if (type == "unqueue") {
             unqueue(m.value("id").toInt(), m.value("edit").toBool());
         } else if (type == "sendNow") {
@@ -785,6 +792,42 @@ private:
         sendState();
     }
 
+    // --- Settings ---
+
+    QJsonArray settings(const HarnessConfig &cfg) const {
+        const auto toggle = [](const QString &id, const QString &label, bool on) {
+            return QJsonObject{{"id", id}, {"label", label}, {"on", on}};
+        };
+        QJsonArray list{toggle("steps", "Split large requests into steps", cfg.planSteps),
+                        toggle("memory", "Suggest memories automatically", MemoryStore::automatic())};
+        for (const CliAgent cli : AiRunner::detectInstalledClis()) {
+            list << toggle(QStringLiteral("agent.") + cliId(cli), QStringLiteral("Use %1").arg(cliLabel(cli)), cfg.isProviderEnabled(cli));
+        }
+        QJsonArray budgets{QJsonObject{{"id", QString()}, {"label", "Off"}}};
+        for (const QString &level : HarnessConfig::budgetLevels()) {
+            budgets << QJsonObject{{"id", level}, {"label", level.left(1).toUpper() + level.mid(1)}};
+        }
+        list << QJsonObject{{"id", "budget"}, {"label", "Budget"}, {"value", cfg.budget}, {"choices", budgets}};
+        return list;
+    }
+
+    void changeSetting(const QString &id, const QJsonValue &value) {
+        if (id == "steps" && value.isBool()) {
+            m_orch->setPlanSteps(value.toBool());
+        } else if (id == "memory" && value.isBool()) {
+            MemoryStore::setAutomatic(value.toBool());
+        } else if (id == "budget" && value.isString()
+                   && (value.toString().isEmpty() || HarnessConfig::budgetLevels().contains(value.toString()))) {
+            HarnessConfig::saveBudget(value.toString());
+            m_orch->reloadConfig();
+        } else if (id.startsWith("agent.") && value.isBool()) {
+            const QString agent = id.mid(6);
+            if (cliId(cliFromId(agent)) != agent) return;
+            m_orch->setProviderEnabled(cliFromId(agent), value.toBool());
+        }
+        sendState();
+    }
+
     // --- Commands ---
 
     bool runCommand(const QString &name, const QString &arg) {
@@ -795,7 +838,7 @@ private:
             item("card", "Commands",
                  "/new, /clear — start a new session\n/close — close this session\n/resume — pick a session in the list\n"
                  "/cli, /model, /effort <value> — or use the menus above\n/options — switch instructions on and off\n"
-                 "/review [focus] — have the changes reviewed\n/diff — show the last changes\n/status, /usage\n"
+                 "/settings — steps, memory, agents and budget\n/review [focus] — have the changes reviewed\n/diff — show the last changes\n/status, /usage\n"
                  "/skills — list skills; /<skill> [arguments] runs one\n/budget <off|level>, /agents <name> on|off, /steps on|off\n"
                  "/exit — back to the terminal\n\nThe microphone beside Send takes what you say.\nFor /memory, /media and /thinking, run: askagents --tui");
         } else if (name == "coderterm") {
@@ -816,6 +859,9 @@ private:
             else set(name, arg);
         } else if (name == "options") {
             send({{"type", "pick"}, {"what", "options"}});
+        } else if (name == "settings") {
+            if (m_socket->property("settings").toBool()) send({{"type", "pick"}, {"what", "settings"}});
+            else note("Update CoderTerm to change settings here, or use /steps, /agents and /budget.");
         } else if (name == "review") {
             review(arg);
         } else if (name == "diff") {
@@ -1009,7 +1055,7 @@ private:
             options << QJsonObject{{"id", id}, {"label", label}, {"on", optionOn(id)}, {"own", own}};
         }
         QJsonArray commands;
-        for (const char *name : {"new", "close", "resume", "cli", "model", "effort", "options", "review", "diff", "status",
+        for (const char *name : {"new", "close", "resume", "cli", "model", "effort", "options", "settings", "review", "diff", "status",
                                  "skills", "budget", "agents", "steps", "help", "exit"}) {
             commands << QString::fromLatin1(name);
         }
@@ -1034,6 +1080,7 @@ private:
               {"agents", agents},
               {"sessions", sessions},
               {"options", options},
+              {"settings", settings(cfg)},
               {"commands", commands},
               {"queue", queue},
               {"rename", true},

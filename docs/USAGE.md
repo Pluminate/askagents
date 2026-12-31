@@ -16,7 +16,7 @@ askagents -p "explain this repo"               # one task, then exit (also: run)
 askagents sessions                             # --all for every project
 ```
 
-In chat, `/resume`, `/new`, `/clear`, `/review`, `/steps`, `/cli`, `/model`, `/effort`, `/status`, `/agents`, `/memory`, `/options` and `/exit` are available
+In chat, `/resume`, `/new`, `/clear`, `/review`, `/steps`, `/cli`, `/model`, `/effort`, `/status`, `/agents`, `/memory`, `/options`, `/settings` and `/exit` are available
 (`/help` lists them). On a terminal, chat keeps an input box at the bottom: you can type while an agent
 works (Enter queues the message; `/` commands run at once, and the options, agent, model, effort or budget they change hold from the next message), Ctrl-J or Alt-Enter adds a line, ↑↓ recalls earlier prompts, Tab
 completes a command, and Esc or Ctrl-C stops a run. `/options` (or Ctrl-O) switches review, verify, worktree, auto-compact and the
@@ -142,6 +142,8 @@ each pane's shell (`cli/NativeChat.h` lists the messages).
 
 The view also has:
 
+- **Settings** (⚙, or `/settings`): font and appearance (CoderTerm's own settings), splitting into steps, memory
+  suggestions, which agents are used, and the budget. These are kept between sessions and shared with the IDE.
 - **Pull, Commit, Push** in a Git repository. Pull and Push run as in the drawn chat; Commit opens CoderTerm's commit
   dialog. In a narrow view the three sit under one **Git** button.
 - **Options** you tick are what new sessions start with, in this view and in the drawn chat. **Add option…** saves an

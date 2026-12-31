@@ -120,6 +120,7 @@ const QList<Term::Command> chatCommands = {
     {"memory", "[add|update|…]", "what is remembered about how you work"},
     {"skills", "[name]", "list or run Claude skills"},
     {"options", "[id on|off]", "turn review, verify and more on or off; add your own"},
+    {"settings", "", "thinking, steps, memory, agents and budget"},
     {"help", "", "commands and keys"},
     {"coderterm", "", "open this chat in CoderTerm"},
     {"exit", "", "leave (also Ctrl-D)"},
@@ -979,6 +980,8 @@ private:
             voiceCommand(arg);
         } else if (name == QLatin1String("media")) {
             mediaCommand();
+        } else if (name == QLatin1String("settings")) {
+            settingsCommand();
         } else if (name == QLatin1String("thinking")) {
             thinkingCommand(arg);
         } else if (name == QLatin1String("steps")) {
@@ -2302,6 +2305,36 @@ private:
         if (files.isEmpty()) files = pastedImages(QDir(m_req.dir).absoluteFilePath(arg)); // named from the project
         if (files.isEmpty()) err(QStringLiteral("Not an image file: %1").arg(arg));
         else attach(files);
+    }
+
+    // The switches kept between sessions, in one list. Without the box, it says how each stands.
+    void settingsCommand() {
+        QList<Term::Choice> choices;
+        const auto toggle = [&choices](const QString &label, const QString &hint, std::function<bool()> on,
+                                       std::function<void(bool)> set) {
+            choices << Term::Choice{label, hint, [on, set] { set(!on()); }, on};
+        };
+        toggle(QStringLiteral("Thinking"), QStringLiteral("/thinking on|off"), [this] { return m_orch->config().showReasoning; },
+               [this](bool on) { m_orch->setShowReasoning(on); });
+        toggle(QStringLiteral("Steps"), QStringLiteral("/steps on|off"), [this] { return m_orch->config().planSteps; },
+               [this](bool on) { m_orch->setPlanSteps(on); });
+        toggle(QStringLiteral("Automatic memory"), QStringLiteral("/memory auto on|off"), [] { return MemoryStore::automatic(); },
+               [](bool on) { MemoryStore::setAutomatic(on); });
+        for (const CliAgent cli : AiRunner::detectInstalledClis()) {
+            toggle(cliLabel(cli), QStringLiteral("/agents %1 on|off").arg(cliId(cli)),
+                   [this, cli] { return m_orch->config().isProviderEnabled(cli); },
+                   [this, cli](bool on) { m_orch->setProviderEnabled(cli, on); });
+        }
+        const QString font = QStringLiteral("  The font is your terminal app's setting (in CoderTerm: Settings).");
+        if (composer) {
+            err(Term::paint(font, "2"));
+            m_box.pick(QStringLiteral("Settings"), choices, 0);
+            return;
+        }
+        for (const Term::Choice &choice : std::as_const(choices)) {
+            err(QStringLiteral("  %1 %2  (%3)").arg(choice.checked() ? QStringLiteral("on ") : QStringLiteral("off"), choice.label, choice.hint));
+        }
+        err(Term::paint(font, "2"));
     }
 
     void thinkingCommand(const QString &arg) {
