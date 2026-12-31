@@ -60,7 +60,7 @@ cmake --build build && ctest --test-dir build --output-on-failure
 ```
 
 `pluminate-pro`, the IDE edition, builds the engine and its tests from this repository, checked out next to it
-as `../pluminate-ai` (`git clone https://github.com/Pluminate/askagents.git pluminate-ai`).
+as `../askagents` (`git clone https://github.com/Pluminate/askagents.git`).
 
 ## Moving from the old name
 
