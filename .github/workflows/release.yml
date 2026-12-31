@@ -1,4 +1,4 @@
-# Builds plumcode for each platform with the same install scripts users run, and attaches the archives to
+# Builds askagents for each platform with the same install scripts users run, and attaches the archives to
 # the release of a pushed v* tag. A manual run only builds, and keeps the archives as workflow artifacts.
 # GitHub-hosted runners are free for this public repository.
 name: Release
@@ -27,14 +27,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: ./${{ matrix.script }} --yes
-      - run: ~/.local/bin/plumcode --help
+      - run: ~/.local/bin/askagents --help
       # Qt is not inside: Homebrew's (qtbase) or the distribution's must be installed to run it.
       - name: Package
         run: |
           version="${GITHUB_REF_NAME#v}"
           [ "$GITHUB_REF_TYPE" = tag ] || version=0.0.0
           mkdir dist
-          tar -czf "dist/plumcode-$version-${{ matrix.name }}.tar.gz" -C ~/.local/lib plumcode
+          tar -czf "dist/askagents-$version-${{ matrix.name }}.tar.gz" -C ~/.local/lib askagents
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -54,7 +54,7 @@ jobs:
         run: |
           $version = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME -replace '^v' } else { "0.0.0" }
           New-Item -ItemType Directory dist | Out-Null
-          Compress-Archive -Path "$env:LOCALAPPDATA\Programs\plumcode" -DestinationPath "dist\plumcode-$version-windows-x64.zip"
+          Compress-Archive -Path "$env:LOCALAPPDATA\Programs\askagents" -DestinationPath "dist\askagents-$version-windows-x64.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64

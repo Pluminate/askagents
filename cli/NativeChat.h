@@ -1,7 +1,7 @@
 #pragma once
 
-// The chat when the terminal can draw it itself. PlumTerm names a private socket and a token in the
-// environment of each pane; over it go newline-delimited JSON messages, and PlumTerm shows real lists,
+// The chat when the terminal can draw it itself. CoderTerm names a private socket and a token in the
+// environment of each pane; over it go newline-delimited JSON messages, and CoderTerm shows real lists,
 // buttons and a text box. This process stays the one in the pane and runs the engine as usual.
 //
 // To the terminal:  hello, state (the header and the lists), side (changes, media, activity),
@@ -74,7 +74,7 @@ struct Options {
 
 // Connects and greets. Null when no terminal is offering to draw the chat, which is the usual case.
 inline std::unique_ptr<QLocalSocket> connectToTerminal() {
-    const QString server = qEnvironmentVariable("PLUMTERM_CHAT"), token = qEnvironmentVariable("PLUMTERM_PANE");
+    const QString server = qEnvironmentVariable("CODERTERM_CHAT"), token = qEnvironmentVariable("CODERTERM_PANE");
     // A multiplexer keeps the variables but draws somewhere else than the pane they name.
     if (server.isEmpty() || token.isEmpty() || !qEnvironmentVariableIsEmpty("TMUX") || !qEnvironmentVariableIsEmpty("STY")) return nullptr;
     auto socket = std::make_unique<QLocalSocket>();
@@ -678,7 +678,7 @@ private:
         sendState();
     }
 
-    // One of the user's own instructions, sent with each prompt while it is on. "plumcode --tui"
+    // One of the user's own instructions, sent with each prompt while it is on. "askagents --tui"
     // reads the same list.
     void addOption(const QString &name, const QString &text) {
         static const QRegularExpression allowed(QStringLiteral("^[A-Za-z0-9_-]+$"));
@@ -797,9 +797,9 @@ private:
                  "/cli, /model, /effort <value> — or use the menus above\n/options — switch instructions on and off\n"
                  "/review [focus] — have the changes reviewed\n/diff — show the last changes\n/status, /usage\n"
                  "/skills — list skills; /<skill> [arguments] runs one\n/budget <off|level>, /agents <name> on|off, /steps on|off\n"
-                 "/exit — back to the terminal\n\nThe microphone beside Send takes what you say.\nFor /memory, /media and /thinking, run: plumcode --tui");
-        } else if (name == "plumterm") {
-            note("This chat is already in PlumTerm.");
+                 "/exit — back to the terminal\n\nThe microphone beside Send takes what you say.\nFor /memory, /media and /thinking, run: askagents --tui");
+        } else if (name == "coderterm") {
+            note("This chat is already in CoderTerm.");
         } else if (name == "new" || name == "clear") {
             newSession();
         } else if (name == "close") {
@@ -872,7 +872,7 @@ private:
             note("Use the microphone beside Send.");
         } else if (name == "memory" || name == "media" || name == "thinking" || name == "image") {
             note(name == "image" ? QStringLiteral("Use the attach button, or drop an image on the box.")
-                                 : QStringLiteral("/%1 is not in this view yet. Run: plumcode --tui").arg(name));
+                                 : QStringLiteral("/%1 is not in this view yet. Run: askagents --tui").arg(name));
         } else {
             return false;
         }
@@ -1030,7 +1030,7 @@ private:
               {"rename", true},
               {"voice", true},
               {"sendNow", true}};
-        // Absent outside a repository, and from a plumcode that cannot do it.
+        // Absent outside a repository, and from an askagents that cannot do it.
         if (inRepository(sessionFolder(m_sid))) {
             state.insert("git", QJsonObject{{"folder", sessionFolder(m_sid)}, {"action", m_gitAction}, {"text", m_gitText}});
         }

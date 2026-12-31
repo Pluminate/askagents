@@ -1,4 +1,4 @@
-// plumcode: PlumCode from a terminal. It drives the same engine as the IDE and
+// askagents: AskAgents from a terminal. It drives the same engine as the IDE and
 // shares its settings and sessions, which is why it takes the IDE's application names.
 
 #include "harness/AiDataPaths.h"
@@ -16,7 +16,7 @@
 #include "Composer.h"
 #include "NativeChat.h"
 #include "SessionContent.h"
-#include "PlumTerm.h"
+#include "CoderTerm.h"
 #include "Term.h"
 #include "ToolLine.h"
 
@@ -121,7 +121,7 @@ const QList<Term::Command> chatCommands = {
     {"skills", "[name]", "list or run Claude skills"},
     {"options", "[id on|off]", "turn review, verify and more on or off; add your own"},
     {"help", "", "commands and keys"},
-    {"plumterm", "", "open this chat in PlumTerm"},
+    {"coderterm", "", "open this chat in CoderTerm"},
     {"exit", "", "leave (also Ctrl-D)"},
 };
 
@@ -338,7 +338,7 @@ public:
             if (code != Ok) return code;
         }
         if (m_orch->config().orchestratorMode == OrchestratorMode::Suggest && !m_req.yes && !m_interactive) {
-            err(QStringLiteral("PlumCode asks before running a route. Pass --yes when there is no terminal."));
+            err(QStringLiteral("AskAgents asks before running a route. Pass --yes when there is no terminal."));
             cleanUp();
             return Usage;
         }
@@ -566,7 +566,7 @@ private:
     int resume(const QString &id) {
         const auto stored = HarnessSessionStore().loadSession(id);
         if (!stored) {
-            err(QStringLiteral("No session '%1'. See: plumcode sessions --all").arg(id));
+            err(QStringLiteral("No session '%1'. See: askagents sessions --all").arg(id));
             cleanUp();
             return Usage;
         }
@@ -933,12 +933,12 @@ private:
             leave(m_lastCode);
             return;
         }
-        if (name == QLatin1String("plumterm")) {
+        if (name == QLatin1String("coderterm")) {
             if (m_state != State::Idle || othersRunning()) {
-                err(QStringLiteral("Wait for the current run to finish before moving to PlumTerm."));
+                err(QStringLiteral("Wait for the current run to finish before moving to CoderTerm."));
             } else {
                 const HarnessSession *s = m_sid.isEmpty() ? nullptr : m_orch->session(m_sid);
-                const QString problem = PlumTerm::open(m_req.dir, s && !s->turns.isEmpty() ? m_sid : QString());
+                const QString problem = CoderTerm::open(m_req.dir, s && !s->turns.isEmpty() ? m_sid : QString());
                 if (problem.isEmpty()) return leave(m_lastCode); // one writer for the session
                 err(problem);
             }
@@ -1033,11 +1033,11 @@ private:
     void header() {
         QString dir = m_req.dir;
         if (dir.startsWith(QDir::homePath())) dir.replace(0, QDir::homePath().size(), QLatin1Char('~'));
-        err(Term::paint(QStringLiteral("✻ plumcode"), "1;36") + Term::paint(QStringLiteral("  ") + dir, "2"));
+        err(Term::paint(QStringLiteral("✻ askagents"), "1;36") + Term::paint(QStringLiteral("  ") + dir, "2"));
         err(Term::paint(QStringLiteral("  Manages the AI CLIs installed on this computer, with your instructions"), "2"));
         err(Term::paint(QStringLiteral("  ") + setup(), "2"));
         err(Term::paint(QStringLiteral("  /help for commands · Esc stops a run · Ctrl-D leaves"), "2"));
-        if (const QString tip = PlumTerm::tip(); !tip.isEmpty()) err(Term::paint(QStringLiteral("  ") + tip, "35"));
+        if (const QString tip = CoderTerm::tip(); !tip.isEmpty()) err(Term::paint(QStringLiteral("  ") + tip, "35"));
     }
 
     void status() {
@@ -1288,7 +1288,7 @@ private:
     }
 
     void pickAgent() {
-        QList<Term::Choice> choices{{QStringLiteral("auto"), QStringLiteral("let PlumCode choose"),
+        QList<Term::Choice> choices{{QStringLiteral("auto"), QStringLiteral("let AskAgents choose"),
                                      [this] { cliCommand(QStringLiteral("auto")); }}};
         int current = 0;
         for (const CliAgent cli : enabledClis()) {
@@ -1315,7 +1315,7 @@ private:
                 found->insert(i, models);
                 if (found->size() < agents.size()) return;
                 if (!composer || m_sid != asked) return; // another session is on screen by now
-                QList<Term::Choice> choices{{QStringLiteral("auto"), QStringLiteral("let PlumCode choose the model"),
+                QList<Term::Choice> choices{{QStringLiteral("auto"), QStringLiteral("let AskAgents choose the model"),
                                              [this] { useModel(m_cli, QString()); }}};
                 int current = 0;
                 for (int a = 0; a < agents.size(); ++a) {
@@ -2339,7 +2339,7 @@ private:
         if (!QProcess::startDetached(opener, {path})) err(QStringLiteral("Could not open %1").arg(path));
     }
 
-    // Where Pluminate is installed, matching PlumTerm's launch.rs.
+    // Where Pluminate is installed, matching CoderTerm's launch.rs.
     static QString findPluminate(bool allowLite = true) {
         QStringList candidates;
 #ifdef __APPLE__
@@ -2890,7 +2890,7 @@ private:
         if (!composer) return;
         const HarnessSession *s = m_orch->session(id);
         const QString title = Term::sanitized(s ? s->title : id).simplified();
-        std::fputs(QStringLiteral("\x1b]9;plumcode: “%1” %2\x07\x07").arg(title, what).toUtf8().constData(), stderr);
+        std::fputs(QStringLiteral("\x1b]9;askagents: “%1” %2\x07\x07").arg(title, what).toUtf8().constData(), stderr);
         std::fflush(stderr);
     }
 
@@ -3499,12 +3499,12 @@ int main(int argc, char **argv) {
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral(
-        "PlumCode in your terminal. It manages the AI CLIs already installed on\n"
+        "AskAgents in your terminal. It manages the AI CLIs already installed on\n"
         "this computer (claude, codex, agy, opencode), with your own instructions.\n\n"
-        "  plumcode [prompt]        chat, optionally starting with a prompt\n"
-        "  plumcode -p <prompt>     run one task and exit (also: run; \"-\" reads stdin)\n"
-        "  plumcode resume <id>     chat in an earlier session (-p: one more prompt)\n"
-        "  plumcode sessions        list this project's sessions"));
+        "  askagents [prompt]       chat, optionally starting with a prompt\n"
+        "  askagents -p <prompt>    run one task and exit (also: run; \"-\" reads stdin)\n"
+        "  askagents resume <id>    chat in an earlier session (-p: one more prompt)\n"
+        "  askagents sessions       list this project's sessions"));
     parser.addHelpOption();
     parser.addPositionalArgument(QStringLiteral("prompt"), QStringLiteral("A first prompt, or a command above."), QStringLiteral("[prompt]"));
     const QCommandLineOption dirOpt({QStringLiteral("C"), QStringLiteral("dir")}, QStringLiteral("Project folder."), QStringLiteral("path"), QStringLiteral("."));
@@ -3519,7 +3519,7 @@ int main(int argc, char **argv) {
     const QCommandLineOption jsonOpt(QStringLiteral("json"), QStringLiteral("One JSON object per line on stdout."));
     const QCommandLineOption printOpt({QStringLiteral("p"), QStringLiteral("print")}, QStringLiteral("Run one prompt and exit."));
     const QCommandLineOption continueOpt({QStringLiteral("c"), QStringLiteral("continue")}, QStringLiteral("Use this project's latest session."));
-    const QCommandLineOption tuiOpt(QStringLiteral("tui"), QStringLiteral("Draw the chat in the terminal, also in PlumTerm."));
+    const QCommandLineOption tuiOpt(QStringLiteral("tui"), QStringLiteral("Draw the chat in the terminal, also in CoderTerm."));
     const QCommandLineOption allOpt(QStringLiteral("all"), QStringLiteral("sessions: every project."));
     parser.addOptions({dirOpt, sessionOpt, cliOpt, modelOpt, effortOpt, imageOpt, reviewOpt, verifyOpt, yesOpt, jsonOpt, printOpt, continueOpt, tuiOpt, allOpt});
     parser.process(app);
@@ -3537,9 +3537,9 @@ int main(int argc, char **argv) {
         return listSessions(dir.canonicalFilePath(), parser.isSet(allOpt), parser.isSet(jsonOpt));
     }
 
-    // PlumTerm marks the shell beside its chat, where a second chat would sit inside the first.
-    if (qEnvironmentVariableIsSet("PLUMTERM_NO_AI")) {
-        err(QStringLiteral("plumcode doesn't start in this terminal. Use the chat beside it, or a new tab."));
+    // CoderTerm marks the shell beside its chat, where a second chat would sit inside the first.
+    if (qEnvironmentVariableIsSet("CODERTERM_NO_AI")) {
+        err(QStringLiteral("askagents doesn't start in this terminal. Use the chat beside it, or a new tab."));
         return Usage;
     }
 
@@ -3559,7 +3559,7 @@ int main(int argc, char **argv) {
     } else if (command == QLatin1String("resume")) {
         args.removeFirst();
         if (args.isEmpty()) {
-            err(QStringLiteral("resume needs a session id. See: plumcode sessions"));
+            err(QStringLiteral("resume needs a session id. See: askagents sessions"));
             return Usage;
         }
         req.sessionId = args.takeFirst();
@@ -3631,7 +3631,7 @@ int main(int argc, char **argv) {
     ::sigaction(SIGWINCH, &action, nullptr);
 #endif
 
-    // PlumTerm can draw the chat itself; anywhere else it is drawn here.
+    // CoderTerm can draw the chat itself; anywhere else it is drawn here.
     if (req.chat && !req.json && !parser.isSet(tuiOpt) && Term::isTty(STDIN_FILENO) && Term::isTty(STDERR_FILENO)) {
         if (auto socket = NativeChat::connectToTerminal()) {
             NativeChat::Options o{req.dir, req.sessionId, req.prompt, req.images, req.cli, req.model, req.effort, req.review, req.verify, req.yes};

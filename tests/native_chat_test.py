@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# The chat drawn by the terminal (cli/NativeChat.h): this plays PlumTerm over its socket, with a fake agy.
+# The chat drawn by the terminal (cli/NativeChat.h): this plays CoderTerm over its socket, with a fake agy.
 import json, os, socket, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -21,7 +21,7 @@ class Host:
         if "orchestratorMode=" + mode not in open(ini).read():
             with open(ini, "w") as f:
                 f.write(f"[ai]\nharness\\orchestratorMode={mode}\nharness\\autoRunOptIn=true\n")
-        self.chat = t.Chat(work, extra=args, more={"PLUMTERM_CHAT": self.path, "PLUMTERM_PANE": "token-1", "STY": "", **(env or {})})
+        self.chat = t.Chat(work, extra=args, more={"CODERTERM_CHAT": self.path, "CODERTERM_PANE": "token-1", "STY": "", **(env or {})})
         # The harness sets STY for the drawn chat; a value here would rule the terminal out.
         self.peer, _ = self.server.accept()
         self.peer.settimeout(0.1)
@@ -677,7 +677,7 @@ def options_are_remembered(work):
     host.send(type="close")
     host.chat.leave("")
 
-    drawn = t.Chat(work)  # the chat without PlumTerm reads the same list
+    drawn = t.Chat(work)  # the chat without CoderTerm reads the same list
     drawn.expect(r"Ask anything")
     drawn.send("/options\r")
     drawn.expect(r"Options for this session")

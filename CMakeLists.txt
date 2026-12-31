@@ -1,7 +1,7 @@
-# PlumCode: the engine (a static library without widgets) and its command line.
+# AskAgents: the engine (a static library without widgets) and its command line.
 # Builds on its own; pluminate-pro adds it as a submodule with add_subdirectory().
 cmake_minimum_required(VERSION 3.21)
-project(plumcode LANGUAGES CXX)
+project(askagents LANGUAGES CXX)
 if(APPLE)
   enable_language(OBJCXX)
 endif()
@@ -69,37 +69,38 @@ configure_file(scripts/verify_ui.py ${CMAKE_BINARY_DIR}/scripts/verify_ui.py COP
 
 # The command line is built only from this repository: the IDE uses just the engine.
 if(PROJECT_IS_TOP_LEVEL)
-  qt_add_executable(plumcode cli/main.cpp)
+  qt_add_executable(askagents cli/main.cpp)
   if(APPLE)
-    target_sources(plumcode PRIVATE cli/Clipboard_mac.mm)
-    target_link_libraries(plumcode PRIVATE "-framework CoreGraphics")
+    target_sources(askagents PRIVATE cli/Clipboard_mac.mm)
+    target_link_libraries(askagents PRIVATE "-framework CoreGraphics")
   elseif(WIN32)
-    target_link_libraries(plumcode PRIVATE user32)
+    target_link_libraries(askagents PRIVATE user32)
   endif()
-  target_link_libraries(plumcode PRIVATE pluminate_harness)
+  target_link_libraries(askagents PRIVATE pluminate_harness)
   if(NOT WIN32)
     # Line editing and history in chat. Without it long pasted lines are cut off on macOS.
     find_library(PL_LIBEDIT edit)
     find_path(PL_LIBEDIT_INCLUDE editline/readline.h)
     if(PL_LIBEDIT AND PL_LIBEDIT_INCLUDE)
-      target_link_libraries(plumcode PRIVATE ${PL_LIBEDIT})
-      target_compile_definitions(plumcode PRIVATE PL_HAVE_LIBEDIT)
+      target_link_libraries(askagents PRIVATE ${PL_LIBEDIT})
+      target_compile_definitions(askagents PRIVATE PL_HAVE_LIBEDIT)
     endif()
   endif()
-  set_target_properties(plumcode PROPERTIES
+  set_target_properties(askagents PROPERTIES
+    OUTPUT_NAME askagents
     MACOSX_BUNDLE FALSE
     WIN32_EXECUTABLE FALSE # a console program: a GUI one gets no terminal on Windows
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
   if(NOT WIN32)
-    add_test(NAME harness_cli COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_test.sh $<TARGET_FILE:plumcode>)
+    add_test(NAME harness_cli COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_test.sh $<TARGET_FILE:askagents>)
     set_tests_properties(harness_cli PROPERTIES TIMEOUT 180)
   endif()
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
-    add_test(NAME harness_composer COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/composer_test.py $<TARGET_FILE:plumcode>)
+    add_test(NAME harness_composer COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/composer_test.py $<TARGET_FILE:askagents>)
     set_tests_properties(harness_composer PROPERTIES TIMEOUT 180)
     if(NOT WIN32)
-      add_test(NAME harness_native_chat COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_chat_test.py $<TARGET_FILE:plumcode>)
+      add_test(NAME harness_native_chat COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/native_chat_test.py $<TARGET_FILE:askagents>)
       set_tests_properties(harness_native_chat PROPERTIES TIMEOUT 180)
     endif()
   endif()

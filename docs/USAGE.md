@@ -1,6 +1,7 @@
-# Using plumcode
+# Using askagents
+
 **Agents run with no permission checks.** Every run, reviews and planning included, skips the agent CLI's approval
-prompts and sandbox, and plumcode does not check tool calls itself. An agent can run any command and change or delete
+prompts and sandbox, and askagents does not check tool calls itself. An agent can run any command and change or delete
 any file your user can, including when a file or web page it reads tells it to.
 
 Pluminate's AI window, in your terminal. It manages the AI CLIs already installed on your computer (`claude`,
@@ -8,11 +9,11 @@ Pluminate's AI window, in your terminal. It manages the AI CLIs already installe
 shares the IDE's settings and sessions. A session runs in one process at a time.
 
 ```sh
-plumcode                                       # chat in the current folder (/new, /exit, /help)
-plumcode "fix the failing parser test"         # chat, starting with a prompt
-plumcode -c                                    # chat in the latest session (or: resume <id>)
-plumcode -p "explain this repo"                # one task, then exit (also: run)
-plumcode sessions                              # --all for every project
+askagents                                      # chat in the current folder (/new, /exit, /help)
+askagents "fix the failing parser test"        # chat, starting with a prompt
+askagents -c                                   # chat in the latest session (or: resume <id>)
+askagents -p "explain this repo"               # one task, then exit (also: run)
+askagents sessions                             # --all for every project
 ```
 
 In chat, `/resume`, `/new`, `/clear`, `/review`, `/steps`, `/cli`, `/model`, `/effort`, `/status`, `/agents`, `/memory`, `/options` and `/exit` are available
@@ -57,7 +58,7 @@ it. Esc or Ctrl-C cancels voice input; switching tabs or leaving cancels it too.
 work, what is missing if not, and these keys.
 
 On macOS there is nothing to install: it records and transcribes with the system's own speech recognition, on this Mac
-only (`pluminate-voice`, built beside `plumcode`). The first use asks to allow the microphone and speech recognition
+only (`pluminate-voice`, built beside `askagents`). The first use asks to allow the microphone and speech recognition
 for your terminal app. It listens for one language, the system's; set `PL_AI_VOICE_LOCALE` for another,
 such as `ar-SA`.
 
@@ -79,7 +80,7 @@ tried on Windows yet.
 
 The agents' thinking is shown as they work, where they report it (AGY does not); `/thinking off` hides it. This setting is
 shared with the IDE. Files an agent changed are listed after its reply, and `/diff` shows the changes: each file against the
-last commit, so edits of your own that are not committed are in there too. While another tab, or another plumcode, is working in the same folder,
+last commit, so edits of your own that are not committed are in there too. While another tab, or another askagents, is working in the same folder,
 only what an agent wrote with its edit tools is listed, not what it changed through shell commands. Every turn ends with a line saying how it went:
 `✓ Done`, `▲` finished with something open, `■ Stopped` or `✗ Failed`.
 
@@ -114,20 +115,20 @@ goes back to routing by task difficulty. Change a level with `/budget saver orde
 `-C` picks the project; `--cli`, `--model`, `--effort`, `--review` and `--verify` apply to the sessions used.
 
 `--json` prints one JSON object per line. Exit codes: 0 done, 1 failed, 2 usage, 3 session busy,
-4 review findings or incomplete verification, 130 stopped. Prompts run straight away. If you set PlumCode to
+4 review findings or incomplete verification, 130 stopped. Prompts run straight away. If you set AskAgents to
 ask before running a route (`ai/harness/orchestratorMode` = `suggest` in its settings), pass `--yes` when there is no
 terminal. It is not yet bundled, signed or licence-gated in releases.
 
-## In PlumTerm
+## In CoderTerm
 
-Run `plumcode` in a PlumTerm pane and the chat opens as a native view over it; the **✕** button (which asks first) or `/exit`
+Run `askagents` in a CoderTerm pane and the chat opens as a native view over it; the **✕** button (which asks first) or `/exit`
 returns to the shell. Enter sends, Shift-Enter adds a line, Esc stops a run, `/` lists commands, and images can be
-dropped or pasted onto the box. `--tui` keeps the drawn view. So do tmux, screen and ssh, and a PlumTerm too old to
+dropped or pasted onto the box. `--tui` keeps the drawn view. So do tmux, screen and ssh, and a CoderTerm too old to
 offer the native one.
 
 Not in the native view yet: `/memory`, `/voice`, `/media` and `/thinking` (use `--tui`), and other
-projects' panes of the drawn view. In other terminals, `/plumterm` opens the chat in an installed PlumTerm;
-`PL_AI_PLUMTERM_TIP=off` hides the line that says so.
+projects' panes of the drawn view. In other terminals, `/coderterm` opens the chat in an installed CoderTerm;
+`PL_AI_CODERTERM_TIP=off` hides the line that says so.
 
 When a session is about a pull request (its title or a message names one, such as "PR 2877", or the branch has one open),
 the header shows its title, state, checks and review, and on GitHub how many comments bots and
@@ -136,12 +137,12 @@ with its own command line, which must be installed and signed in: `gh` (GitHub),
 It is read again after each run and push, and every 10 minutes.
 Bitbucket has none: set `PL_BITBUCKET_TOKEN` (and `PL_BITBUCKET_EMAIL` for an account's API token).
 
-The view talks to `plumcode` over a local socket that only your user can open, whose name and token PlumTerm gives
+The view talks to `askagents` over a local socket that only your user can open, whose name and token CoderTerm gives
 each pane's shell (`cli/NativeChat.h` lists the messages).
 
 The view also has:
 
-- **Pull, Commit, Push** in a Git repository. Pull and Push run as in the drawn chat; Commit opens PlumTerm's commit
+- **Pull, Commit, Push** in a Git repository. Pull and Push run as in the drawn chat; Commit opens CoderTerm's commit
   dialog. In a narrow view the three sit under one **Git** button.
 - **Options** you tick are what new sessions start with, in this view and in the drawn chat. **Add option…** saves an
   instruction of your own, the same as `/options add`; **Remove option** drops it.

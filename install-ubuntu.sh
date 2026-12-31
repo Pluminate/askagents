@@ -1,7 +1,7 @@
 #!/bin/bash
-# Builds plumcode from source on Ubuntu (22.04 or later) and installs it for the current user.
+# Builds askagents from source on Ubuntu (22.04 or later) and installs it for the current user.
 #
-#   wget -qO- https://raw.githubusercontent.com/Pluminate/plumcode/main/install-ubuntu.sh | bash
+#   wget -qO- https://raw.githubusercontent.com/Pluminate/askagents/main/install-ubuntu.sh | bash
 #
 # Options (after `bash -s --` when piped):
 #   -y, --yes   install what the build needs without asking
@@ -10,9 +10,9 @@
 
 set -euo pipefail
 
-REPO_URL="https://github.com/Pluminate/plumcode.git"
-SRC_DIR="${PL_SRC_DIR:-$HOME/.local/src/plumcode}"
-LIB_DIR="$HOME/.local/lib/plumcode"
+REPO_URL="https://github.com/Pluminate/askagents.git"
+SRC_DIR="${PL_SRC_DIR:-$HOME/.local/src/askagents}"
+LIB_DIR="$HOME/.local/lib/askagents"
 BIN_DIR="$HOME/.local/bin"
 YES="${PL_YES:-0}"
 ALL="${PL_ALL:-0}"
@@ -80,25 +80,22 @@ build_and_install() {
   local build="$SRC_DIR/build-install"
   say "Building"
   cmake -S "$SRC_DIR" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release
-  cmake --build "$build" --target plumcode
+  cmake --build "$build" --target askagents
 
   say "Installing into $LIB_DIR"
   mkdir -p "$LIB_DIR/scripts" "$BIN_DIR"
   # Move into place: a running program cannot be overwritten.
-  cp "$build/plumcode" "$LIB_DIR/plumcode.new"
-  mv -f "$LIB_DIR/plumcode.new" "$LIB_DIR/plumcode"
+  cp "$build/askagents" "$LIB_DIR/askagents.new"
+  mv -f "$LIB_DIR/askagents.new" "$LIB_DIR/askagents"
   cp "$SRC_DIR/scripts/verify_ui.py" "$LIB_DIR/scripts/"
-  # The old name keeps working: PlumTerm and people's scripts start the program by it.
-  ln -sfn plumcode "$LIB_DIR/pluminate-ai"
   local name
-  for name in plumcode pluminate-ai; do
+  for name in askagents; do
     # Moved into place: writing through an existing symlink would overwrite what it points to.
-    printf '#!/bin/sh\nexec "%s" "$@"\n' "$LIB_DIR/plumcode" >"$BIN_DIR/$name.new"
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$LIB_DIR/askagents" >"$BIN_DIR/$name.new"
     chmod +x "$BIN_DIR/$name.new"
     mv -f "$BIN_DIR/$name.new" "$BIN_DIR/$name"
   done
-  "$BIN_DIR/plumcode" --help >/dev/null || die "the installed program does not start"
-  rm -rf "$HOME/.local/lib/pluminate-ai" # installed under the old name
+  "$BIN_DIR/askagents" --help >/dev/null || die "the installed program does not start"
   install_whisper || warn "voice input is not set up: could not fetch whisper.cpp"
 }
 
@@ -131,7 +128,7 @@ offer() {
 }
 
 offer_extras() {
-  say "Agent CLIs (plumcode needs at least one, each with its own login)"
+  say "Agent CLIs (askagents needs at least one, each with its own login)"
   offer "Claude Code (claude)" claude "curl -fsSL https://claude.ai/install.sh | bash" n
   offer "Codex (codex)" codex "curl -fsSL https://chatgpt.com/codex/install.sh | sh" n
   offer "Antigravity (agy)" agy "curl -fsSL https://antigravity.google/cli/install.sh | bash" n
@@ -152,12 +149,12 @@ add_to_path() {
   case ":$PATH:" in *":$BIN_DIR:"*) return 0 ;; esac
   local line='export PATH="$HOME/.local/bin:$PATH"'
   if grep -qxF "$line" "$HOME/.bashrc" 2>/dev/null; then
-    say "Open a new terminal before running plumcode."
+    say "Open a new terminal before running askagents."
     return 0
   fi
   if ask "$BIN_DIR is not on your PATH. Do you want to add it to ~/.bashrc?" y; then
     printf '\n%s\n' "$line" >>"$HOME/.bashrc"
-    say "Added. Open a new terminal before running plumcode."
+    say "Added. Open a new terminal before running askagents."
   else
     warn "add $BIN_DIR to your PATH yourself"
   fi
@@ -190,7 +187,7 @@ main() {
   # So that a CLI installed earlier into ~/.local/bin is not offered again.
   PATH="$PATH:$BIN_DIR" offer_extras
   add_to_path
-  say "Installed. Run: plumcode"
+  say "Installed. Run: askagents"
 }
 
 main "$@"

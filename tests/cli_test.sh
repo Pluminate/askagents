@@ -1,5 +1,5 @@
 #!/bin/sh
-# End-to-end check of plumcode against a fake agy. Usage: cli_test.sh <plumcode>
+# End-to-end check of askagents against a fake agy. Usage: cli_test.sh <askagents>
 # Everything (home, settings, sessions) lives in a temporary folder, so no real agent is reached.
 coder=$1
 work=$(mktemp -d) || exit 1
@@ -65,7 +65,7 @@ reply=$(run run "hi" --cli agy --yes 2>"$work/err") || fail "run exited $?: $(ca
 run run "hi" --cli agy > "$work/out" 2>&1
 [ $? = 2 ] || fail "no terminal and no --yes should be refused: $(cat "$work/out")"
 
-(export PLUMTERM_NO_AI=1; run run "hi" --cli agy --yes) > "$work/out" 2>&1 && fail "it started in the shell beside a chat"
+(export CODERTERM_NO_AI=1; run run "hi" --cli agy --yes) > "$work/out" 2>&1 && fail "it started in the shell beside a chat"
 grep -q "doesn't start in this terminal" "$work/out" || fail "no reason given: $(cat "$work/out")"
 
 # A non-trivial task is scouted first; the finished scout must not hold the session open.

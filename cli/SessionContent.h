@@ -1,7 +1,7 @@
 #pragma once
 
 // What a session has to browse beside its conversation: the files it changed and the media it shared.
-// The drawn chat and the one PlumTerm draws both read it from here.
+// The drawn chat and the one CoderTerm draws both read it from here.
 
 #include "harness/HarnessTypes.h"
 #include "harness/Images.h"

@@ -1,6 +1,6 @@
-# Builds plumcode from source on Windows (x64) and installs it for the current user.
+# Builds askagents from source on Windows (x64) and installs it for the current user.
 #
-#   irm https://raw.githubusercontent.com/Pluminate/plumcode/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Pluminate/askagents/main/install.ps1 | iex
 #
 # Options:  .\install.ps1 -Yes   install what the build needs without asking
 #           .\install.ps1 -All   also install the missing agent CLIs without asking
@@ -13,12 +13,12 @@
 
     $ErrorActionPreference = "Stop"
 
-    $RepoUrl = "https://github.com/Pluminate/plumcode.git"
+    $RepoUrl = "https://github.com/Pluminate/askagents.git"
     $QtVersion = "6.8.2"
     $QtArch = "msvc2022_64"
     $QtRoot = Join-Path $env:LOCALAPPDATA "pluminate-qt"
-    $SrcDir = if ($env:PL_SRC_DIR) { $env:PL_SRC_DIR } else { Join-Path $env:LOCALAPPDATA "plumcode-src" }
-    $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\plumcode"
+    $SrcDir = if ($env:PL_SRC_DIR) { $env:PL_SRC_DIR } else { Join-Path $env:LOCALAPPDATA "askagents-src" }
+    $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\askagents"
     $All = ($env:PL_ALL -eq "1") -or ($Options -contains "-All")
     $Yes = $All -or ($env:PL_YES -eq "1") -or ($Options -contains "-Yes")
 
@@ -141,15 +141,15 @@
     $build = Join-Path $SrcDir "build-install"
     Invoke-Checked "cmake" @("-S", $SrcDir, "-B", $build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
                              "-DCMAKE_CXX_COMPILER=cl", "-DCMAKE_PREFIX_PATH=$qt")
-    Invoke-Checked "cmake" @("--build", $build, "--target", "plumcode", "pluminate-voice")
+    Invoke-Checked "cmake" @("--build", $build, "--target", "askagents", "pluminate-voice")
 
     Say "Installing into $InstallDir"
     if (Test-Path $InstallDir) {
         try { Remove-Item -Path $InstallDir -Recurse -Force }
-        catch { throw "Could not replace $InstallDir. Close any running plumcode and run this again." }
+        catch { throw "Could not replace $InstallDir. Close any running askagents and run this again." }
     }
     New-Item -ItemType Directory -Path (Join-Path $InstallDir "scripts") -Force | Out-Null
-    Copy-Item (Join-Path $build "plumcode.exe") $InstallDir
+    Copy-Item (Join-Path $build "askagents.exe") $InstallDir
     Copy-Item (Join-Path $build "pluminate-voice.exe") $InstallDir
     # whisper.cpp writes down what is said, on this computer. Without it everything but voice works.
     try {
@@ -169,24 +169,12 @@
         Remove-Item $zip, $unpacked -Recurse -Force
     } catch { Write-Warning "Voice input is not set up: $_" }
     Copy-Item (Join-Path $SrcDir "scripts\verify_ui.py") (Join-Path $InstallDir "scripts")
-    $exe = Join-Path $InstallDir "plumcode.exe"
+    $exe = Join-Path $InstallDir "askagents.exe"
     Invoke-Checked (Join-Path $qt "bin\windeployqt.exe") @("--release", "--no-translations", $exe)
     Invoke-Checked $exe @("--help") | Out-Null
-    # The old name keeps working, from the same folder so that it finds the same libraries.
-    Copy-Item $exe (Join-Path $InstallDir "pluminate-ai.exe")
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $entries = @($userPath -split ";" | Where-Object { $_ })
-    # An install under the old name would be found first, and is out of date.
-    $oldDir = Join-Path $env:LOCALAPPDATA "Programs\pluminate-ai"
-    if (Test-Path $oldDir) {
-        try {
-            Remove-Item -Path $oldDir -Recurse -Force
-            $entries = @($entries | Where-Object { $_ -ne $oldDir })
-            [Environment]::SetEnvironmentVariable("Path", ($entries -join ";"), "User")
-            $env:Path = (@($env:Path -split ";" | Where-Object { $_ -ne $oldDir }) -join ";")
-        } catch { Write-Warning "Close any running pluminate-ai, delete $oldDir and run this again." }
-    }
     if ($entries -notcontains $InstallDir) {
         [Environment]::SetEnvironmentVariable("Path", (($entries + $InstallDir) -join ";"), "User")
         Write-Host "Added $InstallDir to your user PATH."
@@ -194,7 +182,7 @@
     if (($env:Path -split ";") -notcontains $InstallDir) { $env:Path = "$env:Path;$InstallDir" }
 
     # --- agent CLIs ----------------------------------------------------------
-    Say "Agent CLIs (plumcode needs at least one, each with its own login)"
+    Say "Agent CLIs (askagents needs at least one, each with its own login)"
     $agents = @(
         @{ Name = "Claude Code (claude)"; Command = "claude"; Url = "https://claude.ai/install.ps1" },
         @{ Name = "Codex (codex)"; Command = "codex"; Url = "https://chatgpt.com/codex/install.ps1" },
@@ -211,5 +199,5 @@
         Write-Host "OpenCode (opencode) has no installer for Windows; see https://opencode.ai/docs/"
     }
 
-    Say "Installed. Open a new terminal and run: plumcode"
+    Say "Installed. Open a new terminal and run: askagents"
 } -Options $args -ScriptDir $PSScriptRoot

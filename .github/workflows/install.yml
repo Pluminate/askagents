@@ -16,24 +16,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      # An install from before the rename, to be moved over.
-      - run: |
-          git clone --depth 1 --branch v0.3.0 https://github.com/${{ github.repository }} /tmp/before
-          /tmp/before/install-ubuntu.sh --yes
-          test -x ~/.local/lib/pluminate-ai/pluminate-ai
       - run: ./install-ubuntu.sh --yes
       - run: |
-          ~/.local/bin/plumcode --help
-          ~/.local/bin/pluminate-ai --help | grep plumcode
-          test ! -e ~/.local/lib/pluminate-ai
+          ~/.local/bin/askagents --help
 
   macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - run: ./install-macos.sh --yes
-      - run: ~/.local/bin/plumcode --help
-      - run: ~/.local/bin/pluminate-ai --help
+      - run: ~/.local/bin/askagents --help
 
   windows:
     runs-on: windows-latest
@@ -45,8 +37,8 @@ jobs:
       - shell: powershell
         timeout-minutes: 2
         run: |
-          foreach ($name in "plumcode", "pluminate-ai") {
-            & "$env:LOCALAPPDATA\Programs\plumcode\$name.exe" --help
+          foreach ($name in "askagents") {
+            & "$env:LOCALAPPDATA\Programs\askagents\$name.exe" --help
             if ($LASTEXITCODE -ne 0) { throw "$name --help failed" }
           }
       # One prompt end to end, against the built-in mock instead of a real agent.
@@ -60,7 +52,7 @@ jobs:
           Set-Content mock\hello.json '{"fixtures":[{"steps":[{"text":"MOCK-REPLY"}]}]}'
           $env:PL_AI_MOCK = "$PWD\mock"
           $env:Path = "$PWD\fakebin;$env:Path"
-          $out = & "$env:LOCALAPPDATA\Programs\plumcode\plumcode.exe" --yes -p "hello" 2>&1 | Out-String
+          $out = & "$env:LOCALAPPDATA\Programs\askagents\askagents.exe" --yes -p "hello" 2>&1 | Out-String
           Write-Host $out
           if ($LASTEXITCODE -ne 0 -or $out -notmatch "MOCK-REPLY") { throw "no reply (exit code $LASTEXITCODE)" }
       # The real launch path, with a stand-in agent that records the arguments it was given.
@@ -68,7 +60,7 @@ jobs:
         timeout-minutes: 3
         run: |
           $ErrorActionPreference = "Continue"
-          $app = "$env:LOCALAPPDATA\Programs\plumcode\plumcode.exe"
+          $app = "$env:LOCALAPPDATA\Programs\askagents\askagents.exe"
           New-Item -ItemType Directory -Force agent, script | Out-Null
           $code = @'
           class Agent {

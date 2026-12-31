@@ -1,4 +1,4 @@
-// The pull request a session is about, for the chat PlumTerm draws. The host is told by the folder's git
+// The pull request a session is about, for the chat CoderTerm draws. The host is told by the folder's git
 // remote and asked through its own command line: gh for GitHub, glab for GitLab, az for Azure DevOps.
 // Without that tool nothing is shown. Bitbucket has none, so it is read over its API when
 // PL_BITBUCKET_TOKEN is set (with PL_BITBUCKET_EMAIL for an account's API token). Everything is asked

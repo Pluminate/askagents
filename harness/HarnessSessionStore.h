@@ -54,7 +54,7 @@ public:
     // Hide a session from history while keeping it resumable for kDeletedSessionRetentionMs.
     bool softDeleteSession(const QString &sessionId, qint64 deletedAtMs = 0) const;
 
-    // Ownership of a session while it runs, across processes (IDE, pluminate-ai).
+    // Ownership of a session while it runs, across processes (IDE, askagents).
     // Null when someone else holds it. A crashed holder's lock is taken over.
     std::unique_ptr<QLockFile> lockSession(const QString &sessionId, int waitMs = 0) const;
     bool isSessionLocked(const QString &sessionId) const;
