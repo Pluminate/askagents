@@ -37,7 +37,10 @@ inline QString installed() {
 // One line for the chat's banner; empty when there is nothing to say.
 inline QString tip() {
     if (qEnvironmentVariable("PL_AI_CODERTERM_TIP") == QLatin1String("off")) return {};
-    if (qEnvironmentVariable("TERM_PROGRAM") == QLatin1String("CoderTerm")) {
+    const QString program = qEnvironmentVariable("TERM_PROGRAM");
+    // Pluminate's terminal is the CoderTerm engine: it draws the chat too, so it needs no hint.
+    if (program == QLatin1String("Pluminate") && qEnvironmentVariableIsSet("CODERTERM_CHAT")) return {};
+    if (program == QLatin1String("CoderTerm")) {
         // A CoderTerm that can draw the chat says so in the environment; --tui or tmux chose this view.
         if (qEnvironmentVariableIsSet("CODERTERM_CHAT")) return {};
         return QStringLiteral("Update CoderTerm for a native chat view: %1").arg(QLatin1String(downloadUrl()));
