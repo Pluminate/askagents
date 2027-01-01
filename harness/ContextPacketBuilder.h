@@ -25,15 +25,15 @@ public:
     static QString buildForProvider(const HarnessSession &session,
                                     CliAgent targetCli,
                                     const QString &gitDiffStat = QString(),
-                                    int maxPacketChars = 6000);
+                                    int maxPacketChars = 9000);
 
-    // Small packet (<= ~4000 chars) for a *proactive* fresh-session handoff: summary of earlier
+    // Small packet (<= ~4000 chars, more when it carries a model-written summary) for a *proactive* fresh-session handoff: summary of earlier
     // work, the last two turns trimmed, files touched and open findings. Measured: resuming a
     // 5-turn CLI session cost ~4x the input of a fresh session seeded with a short summary.
     static QString buildCompactHandoff(const HarnessSession &session,
                                        CliAgent targetCli,
                                        const QString &gitDiffStat = QString(),
-                                       int maxChars = 4000);
+                                       int maxChars = 6500);
 
     // Build a prompt asking a Fast-tier model to summarize older turns into a rolling summary.
     // Returns empty string if there are not enough uncompacted turns beyond keepLastTurns.
@@ -42,10 +42,17 @@ public:
     // Apply a generated summary to the session: marks older turns compacted, updates rollingSummary,
     // invalidates native CLI session IDs (so next run starts clean with compact summary),
     // and appends a CompactionMarker timeline event. Returns the number of turns compacted.
-    static int applyCompaction(HarnessSession &session, const QString &newSummary, int keepLastTurns);
+    static int applyCompaction(HarnessSession &session, const QString &newSummary, int keepLastTurns,
+                               bool excerptsOnly = false); // no model answered: the marker says so
 
     // Fallback deterministic local summary when no LLM is available for compaction.
     static QString buildLocalFallbackSummary(const HarnessSession &session, int keepLastTurns);
+
+    // A long paste, each line numbered, for a cheap model to choose from. Past maxChars the middle is left out.
+    static QString buildPastePrompt(const QString &text, int maxChars);
+    // The lines of text named in reply ("1-4, 9"), exactly as they were, with a note where others were.
+    // Empty when the reply names none, or nothing would be saved.
+    static QString keepPastedLines(const QString &text, const QString &reply);
 
     // Restore all compacted turns back into active context (for "Reinject full history").
     static void reinjectFullHistory(HarnessSession &session);

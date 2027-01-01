@@ -1527,6 +1527,52 @@ private slots:
         QVERIFY(c1.contains(QStringLiteral("<session_handoff>")));
         QVERIFY(!c1.contains(QStringLiteral("--conversation")));
         QVERIFY(c1.contains(QStringLiteral("Now double it.")));
+
+        // Turn 3: there is now enough behind to summarise, so the summarizer is asked before the handoff.
+        runTurn(orch, sid, QStringLiteral("And triple it."));
+        const QString summarising = readCall(2), c3 = readCall(3);
+        QVERIFY2(summarising.contains(QStringLiteral("## Turns to Compact")), qPrintable(summarising.left(1500)));
+        QVERIFY2(c3.contains(QStringLiteral("## Session Summary\nok")), qPrintable(c3.left(1500)));
+        QVERIFY(c3.contains(QStringLiteral("And triple it.")));
+        QVERIFY(!c3.contains(QStringLiteral("--conversation")));
+        s = orch.session(sid);
+        QVERIFY(std::any_of(s->timeline.cbegin(), s->timeline.cend(), [](const TimelineEvent &ev) {
+            return ev.kind == TimelineEventKind::CompactionMarker && ev.title.contains(QStringLiteral("turns summarized"));
+        }));
+    }
+
+    void testPastedLinesAreKeptAsWritten() {
+        const QString text = QStringLiteral("Boom: null\n  at very.long.library.frame.Dispatcher.invoke(Dispatcher.java:112)\n  at very.long.library.frame.Executor.run(Executor.java:48)\n  at app.Main(Main.kt:7)\n  at lib.c");
+        const QString kept = ContextPacketBuilder::keepPastedLines(text, QStringLiteral("Here are 2 lines:\n1, 4, 90-95"));
+        QCOMPARE(kept, QStringLiteral("Boom: null\n… (2 lines left out)\n  at app.Main(Main.kt:7)\n… (1 line left out)"));
+        QVERIFY(ContextPacketBuilder::keepPastedLines(text, QStringLiteral("I cannot tell.")).isEmpty());
+        QVERIFY(ContextPacketBuilder::keepPastedLines(text, QStringLiteral("1-5")).isEmpty()); // nothing saved
+
+        QStringList many;
+        for (int i = 1; i <= 500; ++i) many << QStringLiteral("line %1").arg(i);
+        const QString prompt = ContextPacketBuilder::buildPastePrompt(many.join(QLatin1Char('\n')), 1000);
+        QVERIFY(prompt.contains(QStringLiteral("1| line 1\n")));
+        QVERIFY(prompt.contains(QStringLiteral("500| line 500\n")));
+        QVERIFY(prompt.contains(QStringLiteral("are not shown")));
+        QVERIFY(prompt.size() < 2200);
+    }
+
+    void testModelSummaryGetsRoomAndFallbackSaysSo() {
+        HarnessSession s;
+        for (int i = 0; i < 4; ++i) {
+            SessionTurn t;
+            t.role = i % 2 ? QStringLiteral("assistant") : QStringLiteral("user");
+            t.text = QStringLiteral("Turn %1").arg(i);
+            s.turns << t;
+        }
+        const QString summary = QString(3500, QLatin1Char('s')) + QStringLiteral(" NEXT-STEP");
+        HarnessSession excerpts = s;
+        ContextPacketBuilder::applyCompaction(s, summary, 2);
+        QVERIFY(ContextPacketBuilder::buildForProvider(s, CliAgent::Claude).contains(QStringLiteral("NEXT-STEP")));
+        QVERIFY(ContextPacketBuilder::buildCompactHandoff(s, CliAgent::Claude).contains(QStringLiteral("NEXT-STEP")));
+        QVERIFY(!s.timeline.last().title.contains(QStringLiteral("no summarizer answer")));
+        ContextPacketBuilder::applyCompaction(excerpts, QStringLiteral("x"), 2, true);
+        QVERIFY(excerpts.timeline.last().title.contains(QStringLiteral("no summarizer answer")));
     }
 
     void testEveryPhaseIsToldOfOtherSessions() {

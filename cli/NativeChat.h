@@ -49,6 +49,7 @@
 #include <QJsonObject>
 #include <QLocalSocket>
 #include <QRegularExpression>
+#include <QSettings>
 #include <QSocketNotifier>
 #include <QTimer>
 
@@ -128,6 +129,7 @@ public:
 
     // False when the session asked for cannot be shown.
     bool start() {
+        listPasteModels();
         if (!m_options.sessionId.isEmpty()) {
             if (const QString problem = open(m_options.sessionId); !problem.isEmpty()) {
                 std::fputs(problem.toUtf8() + "\n", stderr); // the view goes with us, so say it here
@@ -196,6 +198,8 @@ private:
                 if (isImageFile(v.toString()) && QFileInfo(v.toString()).isFile()) images << v.toString();
             }
             typed(m.value("text").toString().trimmed(), images, m.value("voice").toBool());
+        } else if (type == "compact") {
+            compactPaste(m.value("id").toInt(), m.value("text").toString(), m.value("model").toString());
         } else if (type == "stop") {
             stop();
         } else if (type == "refreshPr") {
@@ -656,6 +660,36 @@ private:
         }
         if (!m_sid.isEmpty()) m_orch->setSessionManualOverride(m_sid, m_cli, m_model, m_effort);
         sendState();
+    }
+
+    // "" is the summarizer; otherwise "cli:model", as listed to the chat.
+    void compactPaste(int id, const QString &text, const QString &choice) {
+        QSettings().setValue("ai/harness/pasteModel", choice);
+        const qsizetype colon = choice.indexOf(':');
+        const std::optional<CliAgent> cli = colon > 0 ? std::optional(cliFromId(choice.left(colon))) : std::nullopt;
+        m_orch->compactPaste(sessionFolder(m_sid), text, cli, choice.mid(colon + 1),
+                             [this, id](const QString &compacted, const QString &error) {
+            send({{"type", "compacted"}, {"id", id}, {"text", compacted}, {"error", error}});
+        });
+    }
+
+    // The cheap models of the agents installed here: what a long paste can be cut down by.
+    void listPasteModels() {
+        const QList<CliAgent> installed = AiRunner::detectInstalledClis();
+        for (const CliAgent cli : installed) {
+            if (!m_orch->config().isProviderEnabled(cli)) continue;
+            AiRunner::listModelsForCli(cli, this, [this, cli](const QStringList &models) {
+                static const QRegularExpression cheap(QStringLiteral("\\b(flash|haiku|mini|nano|lite|free|pickle)\\b"),
+                                                      QRegularExpression::CaseInsensitiveOption);
+                // Bedrock lists the same model once more for every region.
+                static const QRegularExpression regional(QStringLiteral("/(au|apac|ca|eu|global|in|jp|us)\\."));
+                for (const QString &model : models) {
+                    if (!cheap.match(model).hasMatch() || regional.match(model).hasMatch()) continue;
+                    m_pasteModels << QJsonObject{{"id", cliId(cli) + ':' + model}, {"label", cliLabel(cli) + " · " + model}};
+                }
+                sendState();
+            });
+        }
     }
 
     void listModels() {
@@ -1119,6 +1153,8 @@ private:
               {"settings", settings(cfg)},
               {"commands", commands},
               {"queue", queue},
+              {"compactModels", pasteModels()},
+              {"compactModel", QSettings().value("ai/harness/pasteModel").toString()},
               {"rename", true},
               {"fork", true},
               {"voice", true},
@@ -1252,6 +1288,12 @@ private:
     QString m_model;
     std::optional<ReasoningEffort> m_effort;
     QStringList m_models;
+    QJsonArray m_pasteModels;
+    QJsonArray pasteModels() const {
+        QJsonArray all{QJsonObject{{"id", ""}, {"label", "Default cheap model"}}};
+        for (const QJsonValue &v : m_pasteModels) all << v;
+        return all;
+    }
     QSet<QString> m_existing;
     QSet<QString> m_opened; // sessions shown since this chat started
     QSet<QString> m_streamed;

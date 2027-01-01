@@ -133,6 +133,9 @@ public:
     void runFixRemainingVerify(const QString &sessionId);
     void ignoreReviewFindings(const QString &sessionId);
     void compactNow(const QString &sessionId);
+    // Cuts a long paste down to the lines a cheap model picks. Without a cli, the summarizer is asked.
+    void compactPaste(const QString &cwd, const QString &text, std::optional<CliAgent> cli, const QString &model,
+                      std::function<void(const QString &compacted, const QString &error)> done);
     // Has a cheap model put right the words that speech recognition misheard, going by the session's last
     // turns and what is already typed. `done` gets what was heard when there is no model, or no usable answer.
     void correctTranscript(const QString &sessionId, const QString &heard, const QString &draft,
@@ -299,13 +302,16 @@ private:
                               const QStringList &attachedPaths = {}, const QString &scopedCommit = {});
     void runCheapSummarization(const QString &cwd, const QString &prompt,
                                std::function<void(const QString &summary, std::optional<CliAgent> usedCli)> done,
-                               FastHttpClient *http = nullptr);
+                               FastHttpClient *http = nullptr,
+                               std::optional<CliAgent> only = std::nullopt, const QString &model = {},
+                               int timeoutMs = 25000);
     void suggestMemoriesQuietly(const QString &sessionId);
     void summarizeSessionTitleAsync(const QString &sessionId, const QString &prompt, const QString &initialTitle);
     std::optional<CliAgent> resolveSummarizerCli() const;
     void startExecution(const QString &sessionId, const RouteProposal &proposal, const QString &prompt, RunPhase phase);
     void startCompaction(const QString &sessionId, const QString &resumePromptAfter, int resumeContextChars,
-                         const QStringList &resumeAttachedPaths = {}, const QString &resumeScopedCommit = {});
+                         const QStringList &resumeAttachedPaths = {}, const QString &resumeScopedCommit = {},
+                         int keepLastTurns = 0); // 0: the configured number
     void handleProcessFinished(const QString &sessionId, const QString &resultText, bool isError, const AiUsage &usage);
     void appendEvent(HarnessSession &s, const TimelineEvent &ev);
     void persistSession(const HarnessSession &s);

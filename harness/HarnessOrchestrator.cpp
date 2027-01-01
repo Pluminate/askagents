@@ -1111,8 +1111,15 @@ bool HarnessOrchestrator::submitPrompt(const QString &sessionId,
     appendEvent(*s, userEv);
 
     // Check auto-compact before running the new turn
-    if (ContextPacketBuilder::needsAutoCompact(*s, m_config)) {
-        startCompaction(sessionId, trimmed, contextChars, attachedPaths, scopedCommit);
+    // So too before a fresh handoff, which would otherwise carry only short excerpts: the new
+    // turn and the two before it stay as they are.
+    constexpr int kHandoffKeep = 3;
+    const bool handoff = s->autoCompactEnabled && m_config.freshHandoffContextTokens > 0
+        && s->lastContextTokens > m_config.freshHandoffContextTokens && s->lastProvider.has_value()
+        && !s->cliSessionIds.value(*s->lastProvider).isEmpty()
+        && std::count_if(s->turns.cbegin(), s->turns.cend(), [](const SessionTurn &t) { return !t.compacted; }) > kHandoffKeep;
+    if (handoff || ContextPacketBuilder::needsAutoCompact(*s, m_config)) {
+        startCompaction(sessionId, trimmed, contextChars, attachedPaths, scopedCommit, handoff ? kHandoffKeep : 0);
         return true;
     }
 
@@ -1172,10 +1179,10 @@ void HarnessOrchestrator::runCheapSummarization(
     const QString &cwd,
     const QString &prompt,
     std::function<void(const QString &summary, std::optional<CliAgent> usedCli)> done,
-    FastHttpClient *http)
+    FastHttpClient *http, std::optional<CliAgent> only, const QString &model, int timeoutMs)
 {
     const RouterConfig rcfg = AiModelRouter::loadConfig();
-    if (rcfg.fastHttp.enabled && !rcfg.fastHttp.endpoint.isEmpty() && !rcfg.fastHttp.model.isEmpty()) {
+    if (!only && rcfg.fastHttp.enabled && !rcfg.fastHttp.endpoint.isEmpty() && !rcfg.fastHttp.model.isEmpty()) {
         FastHttpRequest req;
         req.endpoint = rcfg.fastHttp.endpoint;
         req.apiKey = rcfg.fastHttp.apiKey;
@@ -1191,7 +1198,7 @@ void HarnessOrchestrator::runCheapSummarization(
         return;
     }
 
-    const std::optional<CliAgent> cli = resolveSummarizerCli();
+    const std::optional<CliAgent> cli = only ? only : resolveSummarizerCli();
     if (!cli.has_value()) {
         done(QString(), std::nullopt);
         return;
@@ -1202,7 +1209,9 @@ void HarnessOrchestrator::runCheapSummarization(
     opts.cwd = cwd.isEmpty() ? QDir::currentPath() : cwd;
     opts.permissionMode = PermissionMode::ReadOnly;
     opts.reasoningEffort = ReasoningEffort::Low;
-    if (!m_config.summarizerModel.isEmpty()) {
+    if (only) {
+        opts.model = model;
+    } else if (!m_config.summarizerModel.isEmpty()) {
         opts.model = m_config.summarizerModel;
     } else {
         const TierProfile fastProf = rcfg.tiers.value(ModelTier::Fast);
@@ -1237,10 +1246,10 @@ void HarnessOrchestrator::runCheapSummarization(
     });
 
     // Guard against hung cheap-summarizer CLIs (25s timeout)
-    QTimer::singleShot(25000, this, [self, procGuard, completed, donePtr, cli = *cli] {
+    QTimer::singleShot(timeoutMs, this, [self, procGuard, completed, donePtr, timeoutMs, cli = *cli] {
         if (*completed) return;
         *completed = true;
-        HARNESS_LOG(QStringLiteral("Cheap summarizer/scout timed out after 25s (%1); continuing without it").arg(cliLabel(cli)));
+        HARNESS_LOG(QStringLiteral("Cheap summarizer/scout timed out after %1s (%2); continuing without it").arg(timeoutMs / 1000).arg(cliLabel(cli)));
         if (procGuard) {
             procGuard->disconnect();
             procGuard->cancel();
@@ -3285,13 +3294,15 @@ void HarnessOrchestrator::startCompaction(const QString &sessionId,
                                           const QString &resumePromptAfter,
                                           int resumeContextChars,
                                           const QStringList &resumeAttachedPaths,
-                                          const QString &resumeScopedCommit) {
+                                          const QString &resumeScopedCommit,
+                                          int keepLastTurns) {
     auto *s = mutableSession(sessionId);
     if (!s) return;
     const auto hold = holdSession(sessionId);
     if (!claimSession(sessionId)) return;
 
-    const QString compactPrompt = ContextPacketBuilder::buildCompactionPrompt(*s, m_config.autoCompactKeepLastTurns);
+    const int keep = keepLastTurns > 0 ? keepLastTurns : m_config.autoCompactKeepLastTurns;
+    const QString compactPrompt = ContextPacketBuilder::buildCompactionPrompt(*s, keep);
     if (compactPrompt.isEmpty()) {
         if (!resumePromptAfter.isEmpty()) {
             preSummarizeIfNeeded(sessionId, resumePromptAfter, resumeContextChars, resumeAttachedPaths, resumeScopedCommit);
@@ -3304,13 +3315,13 @@ void HarnessOrchestrator::startCompaction(const QString &sessionId,
     s->state = SessionRunState::Compacting;
     emit sessionUpdated(sessionId);
 
-    auto finishCompact = [this, hold, sessionId, resumePromptAfter, resumeContextChars, resumeAttachedPaths, resumeScopedCommit](const QString &summaryText, std::optional<CliAgent>) {
+    auto finishCompact = [this, keep, hold, sessionId, resumePromptAfter, resumeContextChars, resumeAttachedPaths, resumeScopedCommit](const QString &summaryText, std::optional<CliAgent>) {
         auto *sess = mutableSession(sessionId);
         if (!sess) return;
         const QString effective = !summaryText.trimmed().isEmpty()
             ? summaryText.trimmed()
-            : ContextPacketBuilder::buildLocalFallbackSummary(*sess, m_config.autoCompactKeepLastTurns);
-        ContextPacketBuilder::applyCompaction(*sess, effective, m_config.autoCompactKeepLastTurns);
+            : ContextPacketBuilder::buildLocalFallbackSummary(*sess, keep);
+        ContextPacketBuilder::applyCompaction(*sess, effective, keep, summaryText.trimmed().isEmpty());
         sess->state = SessionRunState::Idle;
         persistSession(*sess);
         emit sessionUpdated(sessionId);
@@ -3321,6 +3332,25 @@ void HarnessOrchestrator::startCompaction(const QString &sessionId,
     };
 
     runCheapSummarization(s->effectiveCwd(), compactPrompt, finishCompact);
+}
+
+void HarnessOrchestrator::compactPaste(const QString &cwd, const QString &text, std::optional<CliAgent> cli,
+                                       const QString &model,
+                                       std::function<void(const QString &compacted, const QString &error)> done) {
+    // The prompt is a command line argument, which Windows and Linux keep short.
+#if defined(Q_OS_WIN)
+    constexpr int kRoom = 24000;
+#else
+    constexpr int kRoom = 90000;
+#endif
+    auto *http = new FastHttpClient(this); // a shared one would cancel a compaction's request
+    runCheapSummarization(cwd, ContextPacketBuilder::buildPastePrompt(text, kRoom),
+        [text, http = QPointer<FastHttpClient>(http), done = std::move(done)](const QString &reply, std::optional<CliAgent>) {
+            if (http) http->deleteLater();
+            if (reply.isEmpty()) return done({}, QStringLiteral("The model gave no answer. Try another one."));
+            const QString kept = ContextPacketBuilder::keepPastedLines(text, reply);
+            done(kept, kept.isEmpty() ? QStringLiteral("The model found nothing to leave out.") : QString());
+        }, http, cli, model, 90000);
 }
 
 void HarnessOrchestrator::reinjectFullHistory(const QString &sessionId) {
