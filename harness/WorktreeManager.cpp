@@ -224,7 +224,7 @@ WorkspaceDiffSummary WorktreeManager::collectDiff(const QString &cwd, int maxDif
     if (!isGitRepository(cwd)) return out;
     out.isGitRepo = true;
 
-    const CmdResult statusRes = runGit(cwd, {QStringLiteral("status"), QStringLiteral("--porcelain")});
+    const CmdResult statusRes = runGit(cwd, {QStringLiteral("status"), QStringLiteral("--porcelain"), QStringLiteral("-uall")});
     if (statusRes.exitCode != 0) return out;
 
     const CmdResult numstatRes = runGit(cwd, {QStringLiteral("diff"), QStringLiteral("HEAD"), QStringLiteral("--numstat")});
@@ -264,12 +264,29 @@ WorkspaceDiffSummary WorktreeManager::collectDiff(const QString &cwd, int maxDif
             entry.insertions = numstats[path].first;
             entry.deletions = numstats[path].second;
         } else if (entry.status == QLatin1String("?")) {
-            // Count lines in untracked file
-            QFile f(QDir(cwd).filePath(path));
-            if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            // Read untracked file and format as a proper unified diff hunk
+            const QString absPath = QDir(cwd).filePath(path);
+            QFile f(absPath);
+            if (QFileInfo(absPath).isFile() && f.open(QIODevice::ReadOnly | QIODevice::Text)) {
                 const QString content = QString::fromUtf8(f.read(32768));
-                entry.insertions = content.count('\n') + (content.isEmpty() ? 0 : 1);
-                entry.unifiedDiff = QStringLiteral("--- /dev/null\n+++ b/%1\n%2").arg(path, content);
+                if (!content.isEmpty()) {
+                    QStringList lines = content.split('\n');
+                    if (content.endsWith('\n') && !lines.isEmpty()) {
+                        lines.removeLast();
+                    }
+                    entry.insertions = lines.size();
+                    QString diffBody;
+                    diffBody.reserve(content.size() + lines.size() + 64);
+                    diffBody += QStringLiteral("--- /dev/null\n+++ b/%1\n@@ -0,0 +1,%2 @@\n")
+                                    .arg(path)
+                                    .arg(lines.size());
+                    for (const QString &ln : lines) {
+                        diffBody += '+';
+                        diffBody += ln;
+                        diffBody += '\n';
+                    }
+                    entry.unifiedDiff = diffBody;
+                }
             }
         }
         if (entry.unifiedDiff.isEmpty() && entry.status != QLatin1String("?")) {

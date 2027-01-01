@@ -1463,7 +1463,7 @@ private slots:
                 "for a in \"$@\"; do printf '%s\\n---ARG---\\n' \"$a\" >> \"$out\"; done\n"
                 "echo '{\"event\":\"init\",\"conversation_id\":\"fake-conv\"}'\n"
                 "echo '{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"text_delta\":\"ok\"}}'\n"
-                "echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"usage\":{\"input_tokens\":30000,\"output_tokens\":50,\"cache_read_tokens\":50000}}}'\n"
+                "echo '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"usage\":{\"input_tokens\":30000,\"output_tokens\":50,\"cache_read_tokens\":130000}}}'\n"
             ).arg(logs.path()).toUtf8());
             f.close();
             QFile::setPermissions(script, QFile::permissions(script) | QFileDevice::ExeUser | QFileDevice::ExeGroup | QFileDevice::ExeOther);
@@ -1517,10 +1517,10 @@ private slots:
 
         const HarnessSession *s = orch.session(sid);
         QVERIFY(s);
-        QCOMPARE(s->lastContextTokens, qint64(80000));
+        QCOMPARE(s->lastContextTokens, qint64(160000));
         QCOMPARE(s->cliSessionIds.value(CliAgent::Agy), QStringLiteral("fake-conv"));
 
-        // Turn 2: context (80k) is over the 50k threshold -> fresh session with compact handoff.
+        // Turn 2: context (160k) is over the 150k threshold -> fresh session with compact handoff.
         runTurn(orch, sid, QStringLiteral("Now double it."));
         const QString c1 = readCall(1);
         QVERIFY2(!c1.isEmpty(), "second fake agy call missing");

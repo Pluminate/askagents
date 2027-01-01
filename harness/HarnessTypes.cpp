@@ -357,7 +357,7 @@ HarnessConfig HarnessConfig::load(const QString &projectPath) {
     cfg.splitExploreEnabled = s.value("ai/harness/splitExploreEnabled", true).toBool();
     cfg.preSummarizeLargeFiles = s.value("ai/harness/preSummarizeLargeFiles", true).toBool();
     cfg.outlineLargeFiles = s.value("ai/harness/outlineLargeFiles", true).toBool();
-    cfg.freshHandoffContextTokens = qBound(0, s.value("ai/harness/freshHandoffContextTokens", 50000).toInt(), 2000000);
+    cfg.freshHandoffContextTokens = qBound(0, s.value("ai/harness/freshHandoffContextTokens", 150000).toInt(), 2000000);
     cfg.preSummarizeMinChars = qBound(1500, s.value("ai/harness/preSummarizeMinChars", 4000).toInt(), 100000);
     cfg.imageProcessingMode = imageProcessingModeFromId(s.value("ai/harness/imageProcessingMode", "hybrid").toString());
 

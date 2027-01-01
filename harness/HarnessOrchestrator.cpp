@@ -727,6 +727,54 @@ QString HarnessOrchestrator::createSession(const QString &title) {
     return s.id;
 }
 
+QString HarnessOrchestrator::forkSession(const QString &sessionId) {
+    refreshFromDisk(sessionId);
+    std::optional<HarnessSession> source;
+    if (m_sessions.contains(sessionId)) {
+        source = m_sessions.value(sessionId);
+    } else {
+        source = m_store.loadSession(sessionId);
+    }
+    if (!source.has_value()) return QString();
+
+    HarnessSession forked = *source;
+    forked.id = generateShortId(QStringLiteral("s"));
+    const QString baseTitle = source->title.trimmed().isEmpty()
+        ? QStringLiteral("New Session") : source->title.trimmed();
+    forked.title = baseTitle.endsWith(QStringLiteral(" (fork)"))
+        ? baseTitle : baseTitle + QStringLiteral(" (fork)");
+    forked.titleIsManual = true;
+    forked.createdMs = QDateTime::currentMSecsSinceEpoch();
+    forked.updatedMs = forked.createdMs;
+    forked.pinned = false;
+    forked.archived = false;
+    forked.isOpenTab = true;
+    forked.deletedAtMs = 0;
+
+    // Do not reuse the parent's worktree or native CLI sessions.
+    forked.worktreePath.clear();
+    forked.worktreeBranch.clear();
+    forked.cliSessionIds.clear();
+    forked.cliLastSyncedTurnIndex.clear();
+    forked.lastContextTokens = 0;
+
+    // Reset runtime state.
+    forked.state = SessionRunState::Idle;
+    forked.hasUnread = false;
+    forked.pendingPrompt.clear();
+    forked.pendingProposal.reset();
+    forked.pendingRouteDeadlineMs = 0;
+    forked.openReviewFindings.clear();
+    forked.openVerifyRemaining.clear();
+    forked.reviewFixCycle = 0;
+
+    m_sessions.insert(forked.id, forked);
+    m_openTabs.append(forked.id);
+    persistSession(forked);
+    emit sessionsListChanged();
+    return forked.id;
+}
+
 bool HarnessOrchestrator::openSession(const QString &sessionId) {
     refreshFromDisk(sessionId);
     if (m_sessions.contains(sessionId)) {

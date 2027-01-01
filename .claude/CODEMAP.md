@@ -1,9 +1,9 @@
 # CODEMAP — pluminate-ai
 
-_Grep this to locate code — do NOT read it whole (7 files, 112 symbols):_
+_Grep this to locate code — do NOT read it whole (7 files, 116 symbols):_
 _  `grep -n 'SymbolName' CODEMAP.md`  ·  `grep -nA20 '^### dir/path' CODEMAP.md`_
 _The '## Main flows' block below is short — read that directly for call paths._
-_Generated 2026-12-30T11:51:07+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
+_Generated 2026-12-30T15:15:08+04:00 by `gen_codemap.sh`. Regenerate: `gen_codemap.sh /Users/ahmed/Work/pluminate-ai`_
 
 <!-- HAND-WRITTEN: edit freely — regeneration keeps this block -->
 ## Main flows (fill this in — a few lines, updated rarely)
@@ -24,10 +24,10 @@ _Generated 2026-12-30T11:51:07+04:00 by `gen_codemap.sh`. Regenerate: `gen_codem
   - check_tools()  (41)
   - get_source()  (76)
   - build_and_install()  (91)
-  - offer()  (115)
-  - offer_extras()  (121)
-  - add_to_path()  (129)
-  - main()  (146)
+  - offer()  (121)
+  - offer_extras()  (127)
+  - add_to_path()  (135)
+  - main()  (152)
 
 **install-ubuntu.sh**
   - say()  (22)
@@ -41,11 +41,11 @@ _Generated 2026-12-30T11:51:07+04:00 by `gen_codemap.sh`. Regenerate: `gen_codem
   - check_tools()  (53)
   - get_source()  (64)
   - build_and_install()  (79)
-  - install_whisper()  (100)
-  - offer()  (121)
-  - offer_extras()  (127)
-  - add_to_path()  (145)
-  - main()  (160)
+  - install_whisper()  (106)
+  - offer()  (127)
+  - offer_extras()  (133)
+  - add_to_path()  (151)
+  - main()  (166)
 
 ### scripts
 
@@ -110,12 +110,13 @@ _Generated 2026-12-30T11:51:07+04:00 by `gen_codemap.sh`. Regenerate: `gen_codem
   - def scrolling()  (1302)
   - def switching()  (1369)
   - def beside()  (1465)
-  - def voice()  (1638)
-  - def skills()  (1849)
-  - def skill_menu()  (1880)
-  - def history()  (1928)
-  - def buttons()  (2006)
-  - def main()  (2089)
+  - def alt_v()  (1638)
+  - def voice()  (1647)
+  - def skills()  (1858)
+  - def skill_menu()  (1889)
+  - def history()  (1937)
+  - def buttons()  (2015)
+  - def main()  (2098)
 
 **native_chat_test.py**
   - def fail()  (9)
@@ -123,23 +124,26 @@ _Generated 2026-12-30T11:51:07+04:00 by `gen_codemap.sh`. Regenerate: `gen_codem
   - def conversation()  (61)
   - def asks_when_told_to()  (108)
   - def voice()  (120)
-  - def terminal_goes_away()  (171)
-  - def stop_while_scouting()  (182)
-  - def stop_keeps_what_was_queued()  (197)
-  - def queued_can_be_edited_and_dropped()  (209)
-  - def queued_can_be_sent_at_once()  (225)
-  - def sessions_say_when_they_are_done()  (241)
-  - def commands_reach_claude_as_typed()  (257)
-  - def say()  (308)
-  - def claude_asks_and_you_answer()  (323)
-  - def back_to_a_reply_being_written()  (361)
-  - def prompt_on_the_command_line()  (376)
-  - def no_such_session()  (384)
-  - def no_welcome()  (393)
-  - def history()  (399)
-  - def git()  (454)
-  - def repository()  (460)
-  - def pull_and_push()  (474)
-  - def side_pane()  (520)
-  - def no_repository()  (534)
-  - def options_are_remembered()  (542)
+  - def pull_request()  (171)
+  - def words_around_a_tool()  (208)
+  - def terminal_goes_away()  (228)
+  - def stop_while_scouting()  (239)
+  - def stop_keeps_what_was_queued()  (254)
+  - def queued_can_be_edited_and_dropped()  (266)
+  - def queued_can_be_sent_at_once()  (282)
+  - def sessions_say_when_they_are_done()  (298)
+  - def commands_reach_claude_as_typed()  (314)
+  - def say()  (365)
+  - def claude_asks_and_you_answer()  (383)
+  - def a_dictated_message_is_marked_for_the_agent()  (435)
+  - def back_to_a_reply_being_written()  (457)
+  - def prompt_on_the_command_line()  (472)
+  - def no_such_session()  (480)
+  - def no_welcome()  (489)
+  - def history()  (495)
+  - def git()  (550)
+  - def repository()  (556)
+  - def pull_and_push()  (570)
+  - def side_pane()  (616)
+  - def no_repository()  (630)
+  - def options_are_remembered()  (638)

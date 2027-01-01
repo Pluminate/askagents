@@ -10,7 +10,7 @@
 //                   setting (change one of the state's "settings": id and value),
 //                   unqueue (drop a waiting prompt, or take it back to edit), sendNow (stop the
 //                   run and send a waiting prompt at once), git (pull or push), review, close,
-//                   closeSession (to the history), removeSession (from it), renameSession,
+//                   closeSession (to the history), removeSession (from it), renameSession, forkSession,
 //                   voice (action: start, stop, cancel or download the speech model)
 // A state that says "voice" comes from a chat that takes voice, and answers with voice messages:
 // status recording, transcribing, downloading (percent) or idle, and then text, or problem (with
@@ -20,7 +20,7 @@
 // An "error" item may name a "command" that the failure asks for, to offer as a button.
 // A state may carry "pr", the pull request the session is about: number, title, line, detail, url, bad.
 // A listed session may say "waiting" (it needs an answer) or "done" (it finished while another was shown).
-// A state that says "rename" comes from a chat that takes renameSession, "sendNow" likewise.
+// A state that says "rename" comes from a chat that takes renameSession, "fork" and "sendNow" likewise.
 // A state's "settings" are the switches kept between sessions: id, label, and either "on", or "value" with
 // "choices" (id, label). A terminal that says "settings" in its welcome shows them when asked to "pick" them.
 // A terminal that says "queue" in its welcome lists the waiting prompts itself, from the state.
@@ -214,8 +214,16 @@ private:
             removeSession(m.value("id").toString());
         } else if (type == "renameSession") {
             renameSession(m.value("id").toString(), m.value("title").toString().simplified().left(80));
+        } else if (type == "forkSession") {
+            forkSession(m.value("id").toString());
         } else if (type == "set") {
             set(m.value("key").toString(), m.value("value").toString());
+        } else if (type == "agentEnabled") {
+            const QString id = m.value("id").toString();
+            if (const CliAgent cli = cliFromId(id); cliId(cli) == id) {
+                m_orch->setProviderEnabled(cli, m.value("on").toBool());
+                sendState();
+            }
         } else if (type == "option") {
             setOption(m.value("id").toString(), m.value("on").toBool());
         } else if (type == "addOption") {
@@ -613,6 +621,20 @@ private:
         sendState();
     }
 
+    // Branches a new session from the current context of `id`, without interrupting it.
+    void forkSession(const QString &id) {
+        const HarnessSessionStore store;
+        const auto stored = store.loadSession(id);
+        const bool here = m_orch->session(id) || (stored && QFileInfo(stored->projectPath).canonicalFilePath() == m_options.dir);
+        if (!here) return sendState();
+        const QString forked = m_orch->forkSession(id);
+        if (forked.isEmpty()) {
+            note("The session could not be forked.");
+            return sendState();
+        }
+        show(forked);
+    }
+
     // --- Agent, model, effort, options ---
 
     void set(const QString &key, const QString &value) {
@@ -1007,6 +1029,20 @@ private:
         return false;
     }
 
+    // The last turn started an async/background tool (timer or subagent) and then ended.
+    bool backgroundEnded(const QString &id) const {
+        const HarnessSession *s = m_orch->session(id);
+        if (!s) return false;
+        for (qsizetype i = s->timeline.size(); i-- > 0;) {
+            const TimelineEvent &ev = s->timeline[i];
+            if (ev.kind == TimelineEventKind::UserMessage) break;
+            if (ev.kind != TimelineEventKind::ToolCall) continue;
+            const QString tool = ev.title.section(QLatin1Char(':'), 0, 0).trimmed();
+            if (tool == QLatin1String("schedule") || tool == QLatin1String("invoke_subagent")) return true;
+        }
+        return false;
+    }
+
     void ask(const RouteProposal &p) {
         send({{"type", "ask"}, {"question", QStringLiteral("Run with %1%2?")
                                                 .arg(cliLabel(p.provider), p.model.isEmpty() ? QString() : QStringLiteral(" · ") + p.model)}});
@@ -1084,11 +1120,15 @@ private:
               {"commands", commands},
               {"queue", queue},
               {"rename", true},
+              {"fork", true},
               {"voice", true},
               {"sendNow", true}};
         // Absent outside a repository, and from an askagents that cannot do it.
         if (inRepository(sessionFolder(m_sid))) {
             state.insert("git", QJsonObject{{"folder", sessionFolder(m_sid)}, {"action", m_gitAction}, {"text", m_gitText}});
+        }
+        if (!busy() && backgroundEnded(m_sid)) {
+            state.insert("status", QStringLiteral("Turn ended — background tasks won't auto-resume; send a message to check"));
         }
         // The pull request this session is about, once its host has answered.
         if (std::exchange(m_prBusy, busy()) && !busy()) m_prs.refresh();

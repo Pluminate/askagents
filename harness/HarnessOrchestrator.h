@@ -64,6 +64,7 @@ public:
 
     // Session lifecycle (multi-session, parallel capable)
     QString createSession(const QString &title = QString());
+    QString forkSession(const QString &sessionId);
     bool openSession(const QString &sessionId);
     // With replaceLast, closing the only tab opens a blank session in its place.
     void closeSessionTab(const QString &sessionId, bool replaceLast = true, bool suggest = true);

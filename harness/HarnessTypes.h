@@ -113,7 +113,7 @@ struct HarnessConfig {
     bool outlineLargeFiles = true;
     // Start a fresh CLI session with a compact handoff once the last run's context (input + cache
     // tokens) exceeds this many tokens. 0 disables.
-    int freshHandoffContextTokens = 50000;
+    int freshHandoffContextTokens = 150000;
     int preSummarizeMinChars = 4000;
     ImageProcessingMode imageProcessingMode = ImageProcessingMode::Hybrid;
 
